@@ -2,7 +2,7 @@
 //! żądania (gRPC, gRPC-Web, Connect).
 //!
 //! Komunikat to `<powód>: <szczegół>`. Szczegół nazywa nagłówek albo regułę, nigdy wartości
-//! z żądania.
+//! z żądania. Typ treści odpowiedzi pochodzi ze stałego zbioru, nigdy wprost z żądania.
 
 use bytes::{BufMut, Bytes, BytesMut};
 use connectrpc::{ConnectError, ErrorCode};
@@ -28,24 +28,30 @@ pub enum Reason {
     DelegationRevoked,
     /// Tożsamości z delegacji nie ma na łańcuchu.
     IdentityUnknown,
-    /// Podpis wywołania nie przechodzi: podpis, kształt, łańcuch, metoda, ciało, nonce.
+    /// Podpis wywołania nie przechodzi: podpis, kształt, łańcuch, metoda, delegacja, ciało,
+    /// nonce.
     SignatureInvalid,
     /// Czas podpisu leży poza oknem.
     TimeOutsideWindow,
     /// Ten nonce już był.
     NonceUsed,
-    /// Pamięć nonce jest pełna żywych wpisów.
+    /// Przydział nonce tożsamości dzwoniącego jest pełny żywych wpisów.
     NonceMemoryFull,
-    /// Celu z podpisu nie ma na łańcuchu.
+    /// Usługi strażnika nie ma na łańcuchu.
     TargetUnknown,
-    /// Cel nie jest usługą tego typu w tej instalacji.
+    /// Cel z podpisu nie jest usługą za tym strażnikiem albo ona nie jest na łańcuchu usługą
+    /// tego typu w tej instalacji.
     TargetNotHere,
     /// Ścieżka nie jest metodą usługi za tym strażnikiem.
     ServiceNotHere,
+    /// Żądanie nie jest POST bez zapytania: metoda i zapytanie leżą poza podpisem.
+    RequestNotSupported,
     /// Ciało żądania jest za długie.
     BodyTooLarge,
     /// Ciała żądania nie da się przeczytać.
     BodyUnreadable,
+    /// Ciało żądania nie doszło w czasie.
+    BodyTooSlow,
     /// Łańcuch Mirrorboards nie odpowiada.
     ChainUnavailable,
     /// Usługa za strażnikiem nie odpowiada.
@@ -71,8 +77,10 @@ impl Reason {
             Self::TargetUnknown => "target_unknown",
             Self::TargetNotHere => "target_not_here",
             Self::ServiceNotHere => "service_not_here",
+            Self::RequestNotSupported => "request_not_supported",
             Self::BodyTooLarge => "body_too_large",
             Self::BodyUnreadable => "body_unreadable",
+            Self::BodyTooSlow => "body_too_slow",
             Self::ChainUnavailable => "chain_unavailable",
             Self::ServiceUnavailable => "service_unavailable",
         }
@@ -93,9 +101,10 @@ impl Reason {
             | Self::TimeOutsideWindow
             | Self::NonceUsed => ErrorCode::Unauthenticated,
             Self::TargetUnknown | Self::TargetNotHere => ErrorCode::PermissionDenied,
-            Self::ServiceNotHere => ErrorCode::Unimplemented,
+            Self::ServiceNotHere | Self::RequestNotSupported => ErrorCode::Unimplemented,
             Self::NonceMemoryFull | Self::BodyTooLarge => ErrorCode::ResourceExhausted,
             Self::BodyUnreadable => ErrorCode::InvalidArgument,
+            Self::BodyTooSlow => ErrorCode::DeadlineExceeded,
             Self::ChainUnavailable | Self::ServiceUnavailable => ErrorCode::Unavailable,
         }
     }
@@ -135,12 +144,18 @@ impl Refusal {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
 
-        if content_type.starts_with("application/grpc-web") {
-            trailers_only(error, content_type)
+        if content_type.starts_with("application/grpc-web-text") {
+            trailers_only(error, "application/grpc-web-text")
+        } else if content_type.starts_with("application/grpc-web+json") {
+            trailers_only(error, "application/grpc-web+json")
+        } else if content_type.starts_with("application/grpc-web") {
+            trailers_only(error, "application/grpc-web+proto")
         } else if content_type.starts_with("application/grpc") {
             trailers_only(error, "application/grpc")
+        } else if content_type.starts_with("application/connect+json") {
+            connect_end_stream(&error, "application/connect+json")
         } else if content_type.starts_with("application/connect+") {
-            connect_end_stream(&error, content_type)
+            connect_end_stream(&error, "application/connect+proto")
         } else {
             connect_unary(&error)
         }
@@ -148,22 +163,21 @@ impl Refusal {
 }
 
 /// gRPC i gRPC-Web: odpowiedź bez ciała, ze statusem w nagłówkach (trailers-only).
-fn trailers_only(error: ConnectError, content_type: &str) -> Response<Full<Bytes>> {
+fn trailers_only(error: ConnectError, content_type: &'static str) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::new()));
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, header_value(content_type));
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert("grpc-status", HeaderValue::from(error.code.grpc_code()));
+    let message = percent_encode(error.message.as_deref().unwrap_or_default());
     headers.insert(
         "grpc-message",
-        header_value(&percent_encode(
-            error.message.as_deref().unwrap_or_default(),
-        )),
+        HeaderValue::from_str(&message).expect("a percent-encoded message is a header value"),
     );
     response
 }
 
 /// Connect, strumień: status 200 i jedna wiadomość końca strumienia z błędem w JSON.
-fn connect_end_stream(error: &ConnectError, content_type: &str) -> Response<Full<Bytes>> {
+fn connect_end_stream(error: &ConnectError, content_type: &'static str) -> Response<Full<Bytes>> {
     let error = error.to_json();
     let mut end = BytesMut::with_capacity(error.len() + 16);
     end.put_slice(b"{\"error\":");
@@ -178,7 +192,7 @@ fn connect_end_stream(error: &ConnectError, content_type: &str) -> Response<Full
     let mut response = Response::new(Full::new(body.freeze()));
     response
         .headers_mut()
-        .insert(header::CONTENT_TYPE, header_value(content_type));
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     response
 }
 
@@ -194,10 +208,6 @@ fn connect_unary(error: &ConnectError) -> Response<Full<Bytes>> {
         *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
     }
     response
-}
-
-fn header_value(text: &str) -> HeaderValue {
-    HeaderValue::from_str(text).unwrap_or_else(|_| HeaderValue::from_static("application/grpc"))
 }
 
 /// Kodowanie `grpc-message`: bajty spoza 0x20–0x7E i `%` jako `%XX`.

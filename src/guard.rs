@@ -5,13 +5,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use buffa_types::google::protobuf::Timestamp;
 use bytes::Bytes;
 use connectrpc::client::{ClientTransport, Http2Connection, SharedHttp2Connection, full_body};
 use http::header::{self, HeaderMap, HeaderName};
-use http::{Request, Response, Uri, Version};
+use http::{Method, Request, Response, Uri, Version};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Limited};
 
@@ -29,6 +27,9 @@ pub type GuardBody = UnsyncBoxBody<Bytes, BoxError>;
 
 /// Przedrostek nagłówków Aury: od dzwoniącego żaden nie przechodzi (FW-184).
 const AURA_PREFIX: &str = "aura-";
+
+/// Przedrostek nagłówków pośredników: od dzwoniącego żaden nie przechodzi.
+const FORWARDED_PREFIX: &str = "x-forwarded-";
 
 /// Nagłówki połączenia, których nie przekazuje się dalej (RFC 9110, 7.6.1).
 const HOP_BY_HOP: [HeaderName; 6] = [
@@ -77,7 +78,7 @@ impl<L: Ledger> Guard<L> {
         let connection = Http2Connection::lazy_plaintext(service.clone()).shared(64);
         Self {
             inner: Arc::new(Inner {
-                nonces: Mutex::new(Nonces::new(settings.nonce_capacity)),
+                nonces: Mutex::new(Nonces::new(settings.nonces_per_identity)),
                 settings,
                 ledger,
                 service: connection,
@@ -125,6 +126,13 @@ impl<L: Ledger> Inner<L> {
         B::Error: Into<BoxError>,
     {
         let (parts, body) = request.into_parts();
+        // Metoda i zapytanie leżą poza podpisem (Connect GET niesie wiadomość w zapytaniu).
+        if parts.method != Method::POST || parts.uri.query().is_some() {
+            return Err(Refusal::new(
+                Reason::RequestNotSupported,
+                "the guard takes only POST without a query",
+            ));
+        }
         let path = parts.uri.path().to_owned();
         let service = path
             .strip_prefix('/')
@@ -138,44 +146,35 @@ impl<L: Ledger> Inner<L> {
             ));
         }
 
-        let body = Limited::new(body, self.settings.max_body_bytes)
-            .collect()
-            .await
-            .map_err(|error| {
-                if error.is::<http_body_util::LengthLimitError>() {
-                    Refusal::new(
-                        Reason::BodyTooLarge,
-                        format!(
-                            "the body has more than {} bytes",
-                            self.settings.max_body_bytes
-                        ),
-                    )
-                } else {
-                    Refusal::new(Reason::BodyUnreadable, "the body could not be read")
-                }
-            })?
-            .to_bytes();
+        let pending =
+            check::before_body(&self.settings, &self.ledger, &parts.headers, &path).await?;
 
-        let now = now();
-        let caller = check::caller(
-            &self.settings,
-            &self.ledger,
-            &self.nonces,
-            &parts.headers,
-            &path,
-            &body,
-            &now,
+        let max = self.settings.max_body_bytes;
+        let body = tokio::time::timeout(
+            self.settings.body_timeout,
+            Limited::new(body, max).collect(),
         )
-        .await?;
+        .await
+        .map_err(|_| Refusal::new(Reason::BodyTooSlow, "the body did not arrive in time"))?
+        .map_err(|error| {
+            if error.is::<http_body_util::LengthLimitError>() {
+                Refusal::new(
+                    Reason::BodyTooLarge,
+                    format!("the body has more than {max} bytes"),
+                )
+            } else {
+                Refusal::new(Reason::BodyUnreadable, "the body could not be read")
+            }
+        })?
+        .to_bytes();
+
+        let identity = pending.caller().to_owned();
+        let caller = check::after_body(pending, &body, &self.nonces)?;
 
         let mut headers = parts.headers;
         strip(&mut headers);
-        caller.write(&mut headers);
+        caller.write(&mut headers, &self.settings.guard_token);
 
-        let path_and_query = parts
-            .uri
-            .path_and_query()
-            .map_or(path.as_str(), |value| value.as_str());
         let uri = Uri::builder()
             .scheme("http")
             .authority(
@@ -184,7 +183,7 @@ impl<L: Ledger> Inner<L> {
                     .expect("the service address has an authority")
                     .clone(),
             )
-            .path_and_query(path_and_query)
+            .path_and_query(path.as_str())
             .build()
             .expect("the path of a request makes a URI");
         let mut forwarded = Request::new(full_body(body));
@@ -200,7 +199,7 @@ impl<L: Ledger> Inner<L> {
                 "the service behind the guard did not answer",
             )
         })?;
-        tracing::debug!(caller = caller.identity(), path, "forwarded");
+        tracing::debug!(caller = identity, path, "forwarded");
 
         let (mut parts, body) = response.into_parts();
         for name in &HOP_BY_HOP {
@@ -213,19 +212,31 @@ impl<L: Ledger> Inner<L> {
     }
 }
 
-/// Usuwa nagłówki połączenia i każdy nagłówek `Aura-*` od dzwoniącego, także podpis
-/// i delegację (FW-184).
+/// Usuwa nagłówki połączenia (także nazwane w `Connection`), `Forwarded`, każdy `X-Forwarded-*`
+/// i każdy nagłówek `Aura-*` od dzwoniącego, także podpis, delegację i token (FW-184). Nazwę
+/// z `_` traktuje jak z `-`: część serwerów i bibliotek ich nie rozróżnia.
 fn strip(headers: &mut HeaderMap) {
-    for name in &HOP_BY_HOP {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    for name in named.iter().chain(&HOP_BY_HOP) {
         headers.remove(name);
     }
     headers.remove(header::CONTENT_LENGTH);
-    let aura: Vec<HeaderName> = headers
+    headers.remove(header::FORWARDED);
+    let dropped: Vec<HeaderName> = headers
         .keys()
-        .filter(|name| name.as_str().starts_with(AURA_PREFIX))
+        .filter(|name| {
+            let name = name.as_str().replace('_', "-");
+            name.starts_with(AURA_PREFIX) || name.starts_with(FORWARDED_PREFIX)
+        })
         .cloned()
         .collect();
-    for name in aura {
+    for name in dropped {
         headers.remove(name);
     }
     // HTTP/2 przyjmuje tylko `te: trailers`; gRPC go wymaga, reszta go nie potrzebuje.
@@ -237,13 +248,55 @@ fn strip(headers: &mut HeaderMap) {
     }
 }
 
-fn now() -> Timestamp {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock is after 1970");
-    Timestamp {
-        seconds: i64::try_from(since.as_secs()).expect("the clock fits in i64"),
-        nanos: i32::try_from(since.subsec_nanos()).expect("nanoseconds fit in i32"),
-        ..Default::default()
+#[cfg(test)]
+mod tests {
+    use http::{HeaderMap, HeaderName, HeaderValue};
+
+    use super::strip;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn strip_keeps_only_what_the_service_may_trust() {
+        let mut map = headers(&[
+            ("connection", "keep-alive, X-Hop , x_other"),
+            ("x-hop", "1"),
+            ("x_other", "1"),
+            ("keep-alive", "timeout=5"),
+            ("content-length", "7"),
+            ("host", "guard"),
+            ("aura-caller-identity", "zosia"),
+            ("aura_caller_identity", "zosia"),
+            ("aura-guard-token", "0"),
+            ("aura-signature", "AA=="),
+            ("Aura_Anything", "x"),
+            ("forwarded", "for=10.0.0.1"),
+            ("x-forwarded-for", "10.0.0.1"),
+            ("x_forwarded_proto", "https"),
+            ("te", "trailers"),
+            ("content-type", "application/grpc"),
+            ("x-request-id", "7"),
+            ("auraless", "x"),
+        ]);
+        strip(&mut map);
+        let mut left: Vec<&str> = map.keys().map(HeaderName::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["auraless", "content-type", "te", "x-request-id"]);
+    }
+
+    #[test]
+    fn strip_drops_te_other_than_trailers() {
+        let mut map = headers(&[("te", "gzip")]);
+        strip(&mut map);
+        assert!(map.is_empty());
     }
 }

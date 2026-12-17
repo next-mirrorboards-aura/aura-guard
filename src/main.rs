@@ -1,12 +1,14 @@
-//! Proces strażnika. Konfiguracja: koperta `korea_server` (adres, dziennik, zamykanie) i koperta
-//! `aura_guard` (łańcuch Mirrorboards, instalacja, usługa za strażnikiem).
+//! Proces strażnika. Konfiguracja: koperta `korea_server` (adres, dziennik, zamykanie), koperta
+//! `aura_guard` (łańcuch Mirrorboards, instalacja, usługa za strażnikiem, czasy) i koperta
+//! `korea_caller` (token strażnika, który zna usługa za nim).
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
 
 use aura_guard::ledger::Node;
 use aura_guard::{Guard, MAX_BODY_BYTES, Settings, nonces};
-use korea::envelope::Envelope;
+use korea::caller::CallerEnvelope;
+use korea::envelope::{Envelope, NonZeroDuration};
 
 /// Koperta strażnika.
 #[derive(Debug, Clone, PartialEq, Eq, korea::Envelope)]
@@ -22,12 +24,22 @@ struct GuardEnvelope {
     service: SocketAddr,
     /// Typ usługi za strażnikiem, np. `xboards.echo.v1.Echo`.
     service_type: String,
+    /// Pełna nazwa tożsamości usługi za strażnikiem, np. `mania/echo`.
+    service_identity: String,
+    /// Najdłuższy czas na jedno pytanie łańcucha.
+    #[field(default = "5s")]
+    chain_timeout: NonZeroDuration,
+    /// Najdłuższy czas na całe ciało żądania.
+    #[field(default = "10s")]
+    body_timeout: NonZeroDuration,
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let envelope = match GuardEnvelope::from_env() {
-        Ok(envelope) => envelope,
+    let envelopes = GuardEnvelope::from_env()
+        .and_then(|guard| CallerEnvelope::from_env().map(|caller| (guard, caller.guard_token)));
+    let (envelope, guard_token) = match envelopes {
+        Ok(envelopes) => envelopes,
         Err(error) => {
             eprintln!("aura-guard: {error}");
             return ExitCode::FAILURE;
@@ -42,8 +54,12 @@ async fn main() -> ExitCode {
         chain_id: envelope.chain_id,
         installation: envelope.installation,
         service_type: envelope.service_type,
-        nonce_capacity: nonces::CAPACITY,
+        service_identity: envelope.service_identity,
+        guard_token,
+        nonces_per_identity: nonces::PER_IDENTITY,
         max_body_bytes: MAX_BODY_BYTES,
+        chain_timeout: envelope.chain_timeout.get(),
+        body_timeout: envelope.body_timeout.get(),
     };
     let guard = Guard::new(
         settings,

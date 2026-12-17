@@ -1,6 +1,7 @@
 //! Podpisane wywołanie echo przez strażnika na localnecie z `axmx localnet up` (AF-Q185):
-//! tożsamość i jej usługa `<nazwa>/echo` na łańcuchu Mirrorboards, delegacja klucza urządzenia,
-//! `Say` i `Watch` przez strażnika. Wymaga działającego localnetu, więc uruchamia się jawnie:
+//! usługa strażnika `mania/echo` na łańcuchu Mirrorboards, losowa tożsamość dzwoniącego,
+//! delegacja klucza urządzenia, `Say` i `Watch` przez strażnika. Wymaga działającego localnetu,
+//! więc uruchamia się jawnie:
 //!
 //! ```text
 //! axmx localnet up
@@ -11,7 +12,10 @@
 //! (zakres `pierwszy-ostatni` ośmiu portów w kolejności flag `up`: mirrorboards P2P, RPC, gRPC,
 //! aura P2P, RPC, gRPC, strażnik, echo); test bierze z niego gRPC Mirrorboards i strażnika.
 //!
-//! Nazwy i klucze są losowe, więc test można powtarzać na tym samym łańcuchu.
+//! Strażnik localnetu przyjmuje tylko cel `mania/echo` (`AURA_GUARD_SERVICE_IDENTITY` z `axmx`).
+//! Test używa jej, jeśli jest na łańcuchu jako echo tej instalacji; jeśli nie, zakłada `mania`
+//! stałym kluczem testowym i `mania/echo`. `mania` założona innym kluczem bez `mania/echo` to
+//! błąd testu. Dzwoniący i klucze są losowe, więc test można powtarzać na tym samym łańcuchu.
 
 mod common;
 
@@ -23,6 +27,7 @@ use connectrpc::client::{ClientConfig, Http2Connection, HttpClient, SharedHttp2C
 use connectrpc::{ErrorCode, Protocol};
 use mirrorboards_chain_sdk::chain::Chain;
 use mirrorboards_chain_sdk::delegation;
+use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
     DelegationContent, DelegationKind, MsgCreateIdentityRequest, MsgCreateOwnedIdentityRequest,
     MsgRevokeDelegationRequest, MsgSetServiceRequest, PublicService, Service,
@@ -32,6 +37,11 @@ use xboards_echo_api::{EchoClient, SayRequest, WatchRequest};
 
 const CHAIN_ID: &str = "mirrorboards-localnet";
 const INSTALLATION: &str = "aura-localnet";
+/// Przestrzeń i usługa strażnika localnetu.
+const NAMESPACE: &str = "mania";
+const SERVICE: &str = "mania/echo";
+/// Klucz `mania`, gdy zakłada ją ten test; tylko do testów na localnecie.
+const NAMESPACE_KEY: [u8; 32] = [0x6d; 32];
 
 /// Adresy gRPC łańcucha Mirrorboards i strażnika: z `AXMX_E2E_PORTS` albo domyślne.
 fn addresses() -> (http::Uri, http::Uri) {
@@ -136,10 +146,11 @@ fn say(text: &str) -> SayRequest {
 #[ignore = "needs `axmx localnet up` on this computer"]
 async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
     let chain = chain().await;
+    ensure_service(&chain).await;
+
     let identity_key = random_key();
     let device = random_key();
     let top = random_name();
-    let target = format!("{top}/echo");
     let signer = address::of_key(&public(&identity_key)).unwrap();
 
     send(
@@ -148,40 +159,6 @@ async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
         tx::message(&MsgCreateIdentityRequest {
             signer: signer.clone(),
             name: top.clone(),
-            ..Default::default()
-        }),
-    )
-    .await;
-    send(
-        &chain,
-        &identity_key,
-        tx::message(&MsgCreateOwnedIdentityRequest {
-            signer: signer.clone(),
-            owner: top.clone(),
-            label: "echo".to_owned(),
-            key: public(&random_key()),
-            ..Default::default()
-        }),
-    )
-    .await;
-    send(
-        &chain,
-        &identity_key,
-        tx::message(&MsgSetServiceRequest {
-            signer: signer.clone(),
-            name: target.clone(),
-            service: Service {
-                entry: Some(
-                    PublicService {
-                        installation: INSTALLATION.to_owned(),
-                        r#type: ECHO.to_owned(),
-                        ..Default::default()
-                    }
-                    .into(),
-                ),
-                ..Default::default()
-            }
-            .into(),
             ..Default::default()
         }),
     )
@@ -216,7 +193,7 @@ async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
     .unwrap();
     let signing = Signing {
         chain_id: CHAIN_ID.to_owned(),
-        target: target.clone(),
+        target: SERVICE.to_owned(),
         key: device,
         ..Signing::new(HttpClient::plaintext(), delegation)
     };
@@ -252,7 +229,7 @@ async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
     }
     assert_eq!(mine, 1);
 
-    // Bez podpisu i z celem, który nie jest usługą tej instalacji, strażnik odmawia.
+    // Bez podpisu i z celem, który nie jest usługą strażnika, strażnik odmawia.
     let unsigned = EchoClient::new(
         HttpClient::plaintext(),
         ClientConfig::new(addresses().1).with_protocol(Protocol::Connect),
@@ -303,4 +280,86 @@ async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
             .starts_with("delegation_revoked: "),
         "{error:?}"
     );
+}
+
+/// Zapewnia `mania/echo` jako echo tej instalacji; zakłada brakujące tożsamości kluczem
+/// [`NAMESPACE_KEY`].
+async fn ensure_service(chain: &Chain<SharedHttp2Connection>) {
+    let is_echo_here =
+        |identity: &mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity| {
+            matches!(
+                identity.service.as_option().and_then(|service| service.entry.as_ref()),
+                Some(Entry::Public(public))
+                    if public.installation == INSTALLATION && public.r#type == ECHO
+            )
+        };
+    if let Some(service) = chain.identity(SERVICE).await.unwrap() {
+        assert!(
+            is_echo_here(&service),
+            "{SERVICE} is on the chain, but not as echo of {INSTALLATION}"
+        );
+        return;
+    }
+
+    let signer = address::of_key(&public(&NAMESPACE_KEY)).unwrap();
+    match chain.identity(NAMESPACE).await.unwrap() {
+        None => {
+            send(
+                chain,
+                &NAMESPACE_KEY,
+                tx::message(&MsgCreateIdentityRequest {
+                    signer: signer.clone(),
+                    name: NAMESPACE.to_owned(),
+                    ..Default::default()
+                }),
+            )
+            .await;
+        }
+        Some(namespace) => assert_eq!(
+            namespace.key,
+            public(&NAMESPACE_KEY),
+            "{NAMESPACE} belongs to another key and has no {SERVICE}: create {SERVICE} as echo of \
+             {INSTALLATION}, or start a fresh localnet"
+        ),
+    }
+    send(
+        chain,
+        &NAMESPACE_KEY,
+        tx::message(&MsgCreateOwnedIdentityRequest {
+            signer: signer.clone(),
+            owner: NAMESPACE.to_owned(),
+            label: "echo".to_owned(),
+            key: public(&random_key()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    send(
+        chain,
+        &NAMESPACE_KEY,
+        tx::message(&MsgSetServiceRequest {
+            signer,
+            name: SERVICE.to_owned(),
+            service: Service {
+                entry: Some(
+                    PublicService {
+                        installation: INSTALLATION.to_owned(),
+                        r#type: ECHO.to_owned(),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let service = chain
+        .identity(SERVICE)
+        .await
+        .unwrap()
+        .expect("the service is on the chain");
+    assert!(is_echo_here(&service));
 }

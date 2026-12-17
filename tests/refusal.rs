@@ -43,9 +43,46 @@ fn every_reason_has_its_code() {
         (ServiceNotHere, Unimplemented),
         (BodyTooLarge, ResourceExhausted),
         (BodyUnreadable, InvalidArgument),
+        (BodyTooSlow, DeadlineExceeded),
+        (RequestNotSupported, Unimplemented),
         (ChainUnavailable, Unavailable),
         (ServiceUnavailable, Unavailable),
     ] {
         assert_eq!(reason.code(), code, "{}", reason.as_str());
+    }
+}
+
+#[test]
+fn a_refusal_names_its_content_type_from_a_fixed_set() {
+    for (request_type, response_type) in [
+        ("application/grpc", "application/grpc"),
+        ("application/grpc+proto", "application/grpc"),
+        ("application/grpc+json; x=<y>", "application/grpc"),
+        ("application/grpc-web", "application/grpc-web+proto"),
+        (
+            "application/grpc-web+proto; x=<y>",
+            "application/grpc-web+proto",
+        ),
+        ("application/grpc-web+json", "application/grpc-web+json"),
+        (
+            "application/grpc-web-text+proto",
+            "application/grpc-web-text",
+        ),
+        (
+            "application/connect+proto; x=<y>",
+            "application/connect+proto",
+        ),
+        ("application/connect+json", "application/connect+json"),
+        ("application/connect+anything", "application/connect+proto"),
+        ("application/json; x=<y>", "application/json"),
+        ("text/html", "application/json"),
+        ("", "application/json"),
+    ] {
+        let response = Refusal::new(Reason::HeaderMissing, "x").response(&request(request_type));
+        assert_eq!(
+            response.headers()["content-type"],
+            response_type,
+            "{request_type}"
+        );
     }
 }

@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,9 +14,11 @@ use aura_guard::{Guard, Settings};
 use buffa_types::google::protobuf::Timestamp;
 use bytes::Bytes;
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport, HttpClient, full_body};
+use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, Request};
 use http_body_util::BodyExt;
 use k256::ecdsa::SigningKey;
+use korea::caller::{CallerEnvelope, GuardToken};
 use korea::envelope::{Envelope, Variables};
 use korea::server::{Server, ServerEnvelope, ServerError};
 use mirrorboards_chain_sdk::call;
@@ -32,6 +34,8 @@ pub const INSTALLATION: &str = "aura-test";
 pub const ECHO: &str = "xboards.echo.v1.Echo";
 pub const SAY: &str = "/xboards.echo.v1.Echo/Say";
 pub const TARGET: &str = "mania/echo";
+/// Token strażnika tylko do testów.
+pub const TOKEN: &str = "9c3e5a7b1d2f4e6a8b0c1d3e5f7a9b2c4d6e8f0a1b3c5d7e9f2a4b6c8d0e1f3a";
 
 // Klucze tylko do testów: żadna sieć ich nie zna.
 pub const MANIA: [u8; 32] = [0x11; 32];
@@ -61,12 +65,15 @@ pub fn at(seconds: i64) -> Timestamp {
 }
 
 /// Atrapa łańcucha: `mania` (1) z usługą `mania/echo` (2) w tej instalacji, `mania/away` (3)
-/// w innej, `mania/other` (4) innego typu i `zosia` (5).
+/// w innej, `mania/other` (4) innego typu, `zosia` (5) i `zosia/echo` (6), druga usługa tego
+/// typu w tej instalacji. Liczy pytania; może nie odpowiadać albo milczeć.
 #[derive(Default)]
 pub struct FakeChain {
     identities: Vec<Identity>,
     revoked: Mutex<HashSet<(u64, Vec<u8>)>>,
     down: AtomicBool,
+    silent: AtomicBool,
+    queries: AtomicUsize,
 }
 
 fn identity(number: u64, name: &str, key: &[u8], service: Option<(&str, &str)>) -> Identity {
@@ -116,6 +123,12 @@ impl FakeChain {
                     Some((INSTALLATION, "xboards.other.v1.Other")),
                 ),
                 identity(5, "zosia", &public(&ZOSIA), None),
+                identity(
+                    6,
+                    "zosia/echo",
+                    &public(&[0x58; 32]),
+                    Some((INSTALLATION, ECHO)),
+                ),
             ],
             ..Default::default()
         })
@@ -132,7 +145,21 @@ impl FakeChain {
         self.down.store(true, Ordering::SeqCst);
     }
 
-    fn answer<T>(&self, value: T) -> Result<T, LedgerError> {
+    /// Łańcuch przestaje odpowiadać: pytania wiszą.
+    pub fn go_silent(&self) {
+        self.silent.store(true, Ordering::SeqCst);
+    }
+
+    /// Ile pytań dostał łańcuch.
+    pub fn queries(&self) -> usize {
+        self.queries.load(Ordering::SeqCst)
+    }
+
+    async fn answer<T>(&self, value: T) -> Result<T, LedgerError> {
+        self.queries.fetch_add(1, Ordering::SeqCst);
+        if self.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         if self.down.load(Ordering::SeqCst) {
             Err(LedgerError("the test chain is down".to_owned()))
         } else {
@@ -153,12 +180,12 @@ impl Ledger for SharedChain {
             .iter()
             .find(|i| i.number == number)
             .cloned();
-        self.0.answer(found)
+        self.0.answer(found).await
     }
 
     async fn identity(&self, name: &str) -> Result<Option<Identity>, LedgerError> {
         let found = self.0.identities.iter().find(|i| i.name == name).cloned();
-        self.0.answer(found)
+        self.0.answer(found).await
     }
 
     async fn revocation(&self, identity: u64, key: &[u8]) -> Result<Revocation, LedgerError> {
@@ -168,11 +195,13 @@ impl Ledger for SharedChain {
             .lock()
             .unwrap()
             .contains(&(identity, key.to_vec()));
-        self.0.answer(if revoked {
-            Revocation::Revoked
-        } else {
-            Revocation::NotRevoked
-        })
+        self.0
+            .answer(if revoked {
+                Revocation::Revoked
+            } else {
+                Revocation::NotRevoked
+            })
+            .await
     }
 }
 
@@ -209,6 +238,7 @@ pub struct Signature {
     pub chain_id: String,
     pub target: String,
     pub method: Option<String>,
+    pub delegation: Option<Vec<u8>>,
     pub body: Option<Vec<u8>>,
     pub time: Timestamp,
     pub nonce: [u8; call::NONCE_LENGTH],
@@ -221,6 +251,7 @@ impl Signature {
             chain_id: CHAIN_ID.to_owned(),
             target: TARGET.to_owned(),
             method: None,
+            delegation: None,
             body: None,
             time: now(),
             nonce: random_nonce(),
@@ -228,13 +259,14 @@ impl Signature {
         }
     }
 
-    /// Wartość nagłówka `Aura-Signature` dla ścieżki `method` i ciała `body` (o ile podpis nie
-    /// podaje innych).
-    pub fn header(&self, method: &str, body: &[u8]) -> String {
+    /// Wartość nagłówka `Aura-Signature` dla ścieżki `method`, delegacji `delegation` i ciała
+    /// `body` (o ile podpis nie podaje innych).
+    pub fn header(&self, method: &str, delegation: &[u8], body: &[u8]) -> String {
         let content = call::content(
             &self.chain_id,
             &self.target,
             self.method.as_deref().unwrap_or(method),
+            self.delegation.as_deref().unwrap_or(delegation),
             self.body.as_deref().unwrap_or(body),
             &self.time,
             &self.nonce,
@@ -289,7 +321,7 @@ impl<T: ClientTransport> ClientTransport for Signing<T> {
         Box::pin(async move {
             let (mut parts, body) = request.into_parts();
             let body = body.collect().await.expect("the request body").to_bytes();
-            let signature = signature.header(parts.uri.path(), &body);
+            let signature = signature.header(parts.uri.path(), &delegation, &body);
             parts.headers.insert(
                 "aura-delegation",
                 HeaderValue::from_str(&call::encode_header(&delegation)).unwrap(),
@@ -343,7 +375,7 @@ pub async fn echo() -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let router = xboards_echo_server::Echo::new(server.stopping()).router();
+    let router = xboards_echo_server::Echo::new(server.stopping(), token()).router();
     let served = tokio::spawn(server.serve(router, &[ECHO], async move {
         let _ = stopped.await;
     }));
@@ -407,13 +439,26 @@ pub async fn headers_service() -> Running {
     }
 }
 
+pub fn token() -> GuardToken {
+    CallerEnvelope::read(&Variables::from_pairs([(
+        "KOREA_CALLER_GUARD_TOKEN",
+        TOKEN,
+    )]))
+    .unwrap()
+    .guard_token
+}
+
 pub fn settings() -> Settings {
     Settings {
         chain_id: CHAIN_ID.to_owned(),
         installation: INSTALLATION.to_owned(),
         service_type: ECHO.to_owned(),
-        nonce_capacity: aura_guard::nonces::CAPACITY,
+        service_identity: TARGET.to_owned(),
+        guard_token: token(),
+        nonces_per_identity: aura_guard::nonces::PER_IDENTITY,
         max_body_bytes: aura_guard::MAX_BODY_BYTES,
+        chain_timeout: aura_guard::CHAIN_TIMEOUT,
+        body_timeout: aura_guard::BODY_TIMEOUT,
     }
 }
 
@@ -468,9 +513,31 @@ pub async fn send_raw(
     body: &[u8],
     headers: &[(&str, String)],
 ) -> Answer {
-    let mut request = Request::post(format!("{}{}", guard.uri(), &path[1..]))
+    send_request(
+        guard,
+        http::Method::POST,
+        path,
+        content_type,
+        full_body(Bytes::copy_from_slice(body)),
+        headers,
+    )
+    .await
+}
+
+/// Żądanie metodą `method` na ścieżkę `path` (może mieć zapytanie) z ciałem `body`.
+pub async fn send_request(
+    guard: &Running,
+    method: http::Method,
+    path: &str,
+    content_type: &str,
+    body: ClientBody,
+    headers: &[(&str, String)],
+) -> Answer {
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("{}{}", guard.uri(), &path[1..]))
         .header("content-type", content_type)
-        .body(full_body(Bytes::copy_from_slice(body)))
+        .body(body)
         .unwrap();
     for (name, value) in headers {
         request.headers_mut().append(
@@ -492,8 +559,34 @@ pub async fn send_raw(
 
 /// Nagłówki poprawnego wywołania `Say` z ciałem `body`.
 pub fn signed(body: &[u8]) -> Vec<(&'static str, String)> {
+    signed_with(&delegation(), body)
+}
+
+/// Nagłówki poprawnego wywołania `Say` z delegacją `delegation` i ciałem `body`.
+pub fn signed_with(delegation: &[u8], body: &[u8]) -> Vec<(&'static str, String)> {
     vec![
-        ("aura-delegation", call::encode_header(&delegation())),
-        ("aura-signature", Signature::new().header(SAY, body)),
+        ("aura-delegation", call::encode_header(delegation)),
+        (
+            "aura-signature",
+            Signature::new().header(SAY, delegation, body),
+        ),
     ]
+}
+
+/// Ciało, które nigdy się nie kończy: wysyła `first` i czeka.
+pub fn endless_body(first: &'static [u8]) -> ClientBody {
+    let chunks = futures::stream::iter([Ok::<_, connectrpc::ConnectError>(
+        http_body::Frame::data(Bytes::from_static(first)),
+    )])
+    .chain(futures::stream::pending());
+    BodyExt::boxed(http_body_util::StreamBody::new(chunks))
+}
+
+/// Ciało `body`, które dochodzi po `delay`.
+pub fn late_body(body: &'static [u8], delay: Duration) -> ClientBody {
+    let chunks = futures::stream::once(async move {
+        tokio::time::sleep(delay).await;
+        Ok::<_, connectrpc::ConnectError>(http_body::Frame::data(Bytes::from_static(body)))
+    });
+    BodyExt::boxed(http_body_util::StreamBody::new(chunks))
 }

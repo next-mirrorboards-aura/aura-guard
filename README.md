@@ -6,18 +6,33 @@ jedną usługę. Decyzje przekroju 1: AF-Q185.
 
 ## Przebieg wywołania
 
-1. Ścieżka musi być metodą usługi za strażnikiem (`/<typ>/<metoda>`), a ciało mieć najwyżej
-   1 MiB. Ciało jest w buforze; strumienie od klienta i dwukierunkowe nie przechodzą.
+Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza nim przeszło.
+
+1. Żądanie to POST bez zapytania: metoda i zapytanie leżą poza podpisem (Connect GET niesie
+   wiadomość w zapytaniu). Ścieżka to metoda usługi za strażnikiem (`/<typ>/<metoda>`).
 2. Nagłówki `Aura-Delegation` i `Aura-Signature`: po jednym, base64 standardowy z dopełnieniem,
    w postaci kanonicznej (`mirrorboards_chain_sdk::call`).
-3. Delegacja (FW-103): numer tożsamości z delegacji służy tylko do pytania łańcucha Mirrorboards.
-   Strażnik sprawdza podpis i treść kluczem tożsamości z łańcucha, potem pyta o odwołanie.
-4. Podpis wywołania kluczem z delegacji: chain-id, metoda ze ścieżki, SHA-256 ciała, czas ±60 s.
-5. Cel z podpisu: tożsamość na łańcuchu z publicznym wpisem usługi tej instalacji i tego typu.
-6. Pamięć nonce: klucz i nonce raz w oknie, 2^16 wpisów. Pełna pamięć odmawia, nie zapomina.
+3. Treść podpisu bez łańcucha i bez kryptografii (`call::screen`): chain-id, cel równy
+   tożsamości usługi strażnika (`AURA_GUARD_SERVICE_IDENTITY`), metoda ze ścieżki, SHA-256
+   delegacji z nagłówka, czas ±60 s włącznie. Zły podpis w tej postaci nie kosztuje pytania
+   łańcucha.
+4. Delegacja (FW-103): numer tożsamości z delegacji służy tylko do pytania łańcucha Mirrorboards.
+   Strażnik sprawdza podpis i treść kluczem tożsamości z łańcucha, potem pyta o odwołanie. Każde
+   pytanie łańcucha ma limit czasu (`AURA_GUARD_CHAIN_TIMEOUT`).
+5. Podpis wywołania kluczem z delegacji, na zegarze odczytanym po pytaniach łańcucha.
+6. Usługa strażnika na łańcuchu: publiczny wpis usługi tej instalacji i tego typu.
+7. Ciało: najwyżej 1 MiB w czasie `AURA_GUARD_BODY_TIMEOUT`, w buforze; strumienie od klienta
+   i dwukierunkowe nie przechodzą. Jego SHA-256 musi się zgadzać z podpisem, a okno podpisu
+   nie może się skończyć, zanim ciało dojdzie.
+8. Pamięć nonce: numer tożsamości i nonce raz w oknie (włącznie z jego końcem). Każda tożsamość
+   ma przydział 4096 żywych wpisów; pełny odmawia tylko jej, nie zapomina. Wpisy po terminie
+   wypadają z kolejki wygasania przy kolejnych zapisach, bez przeglądania całej pamięci.
    Restart zapomina wszystko.
-7. Przekazanie przez h2c: strażnik usuwa każdy nagłówek `Aura-*` od dzwoniącego, dopisuje
-   `Aura-Caller-Identity`, `Aura-Caller-Namespace` i `Aura-Caller-Delegation`. Ciało i odpowiedź
+9. Przekazanie przez h2c: strażnik usuwa nagłówki połączenia (także nazwane w `Connection`),
+   `Forwarded`, każdy `X-Forwarded-*` i każdy `Aura-*` od dzwoniącego; nazwę z `_` traktuje jak
+   z `-`. Dopisuje `Aura-Caller-Identity`, `Aura-Caller-Namespace`, `Aura-Caller-Delegation`
+   i `Aura-Guard-Token`, token, który zna tylko on i usługa (`korea::caller`): bez niego usługa
+   nie wierzy nagłówkom dzwoniącego, więc ominięcie strażnika nic nie daje. Ciało i odpowiedź
    (także strumień i trailery) idą bez zmian.
 
 ## Odmowy
@@ -25,7 +40,8 @@ jedną usługę. Decyzje przekroju 1: AF-Q185.
 Każda odmowa ma powód i kod. Komunikat to `<powód>: <szczegół>`. Szczegół nazywa nagłówek
 albo regułę, nigdy wartość z żądania. Odpowiedź jest w protokole żądania: gRPC i gRPC-Web
 bez ciała, ze statusem w nagłówkach; strumień Connect z ramką końca; wywołanie Connect
-ze statusem HTTP kodu i JSON.
+ze statusem HTTP kodu i JSON. Typ treści odmowy pochodzi ze stałego zbioru, nigdy wprost
+z żądania.
 
 | Powód | Kod |
 |---|---|
@@ -33,14 +49,17 @@ ze statusem HTTP kodu i JSON.
 | `delegation_invalid`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_revoked` | `unauthenticated` |
 | `identity_unknown`, `signature_invalid`, `time_outside_window`, `nonce_used` | `unauthenticated` |
 | `target_unknown`, `target_not_here` | `permission_denied` |
-| `service_not_here` | `unimplemented` |
+| `service_not_here`, `request_not_supported` | `unimplemented` |
 | `body_too_large`, `nonce_memory_full` | `resource_exhausted` |
 | `body_unreadable` | `invalid_argument` |
+| `body_too_slow` | `deadline_exceeded` |
 | `chain_unavailable`, `service_unavailable` | `unavailable` |
 
 ## Uruchomienie
 
-Koperta `korea_server` (adres, dziennik, zamykanie) i koperta `aura_guard`:
+Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`), koperta
+`korea_caller` (`KOREA_CALLER_GUARD_TOKEN`, ten sam token co w usłudze za strażnikiem) i koperta
+`aura_guard`:
 
 | Zmienna | Znaczenie |
 |---|---|
@@ -49,9 +68,12 @@ Koperta `korea_server` (adres, dziennik, zamykanie) i koperta `aura_guard`:
 | `AURA_GUARD_INSTALLATION` | instalacja Aury: chain-id jej aura chaina, np. `aura-localnet` |
 | `AURA_GUARD_SERVICE` | adres usługi za strażnikiem (h2c), np. `127.0.0.1:8091` |
 | `AURA_GUARD_SERVICE_TYPE` | typ usługi, np. `xboards.echo.v1.Echo` |
+| `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
+| `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
+| `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
 
 Sonda zdrowia `grpc.health.v1.Health` odpowiada strażnik, bez podpisu. Na localnecie strażnika
-uruchamia `axmx`.
+uruchamia `axmx` i losuje token przy każdym `up`.
 
 ## Układ
 
@@ -66,12 +88,14 @@ uruchamia `axmx`.
 
 `cargo test -p aura-guard`: prawdziwe echo i atrapa łańcucha w procesie testu. Testy
 obejmują przejście w gRPC, gRPC-Web i Connect, `watch --follow` przez strażnika, każdą odmowę,
-podmienione nagłówki `Aura-*`, kolejność odmów względem pamięci nonce i kształt odmowy
-na drucie.
+podmienione nagłówki `Aura-*` i pośredników, kolejność odmów (bez łańcucha i bez czytania ciała
+przed sprawdzeniem nagłówków i treści podpisu, nonce wolny po odmowie), limity czasu, przydział
+nonce na tożsamość i kształt odmowy na drucie.
 
-Test na localnecie: tożsamość i jej usługa `<nazwa>/echo` na łańcuchu Mirrorboards, delegacja
-klucza urządzenia, `Say` i `Watch` przez strażnika z dzwoniącym w echo, odmowy bez podpisu,
-z cudzym celem i po odwołaniu klucza:
+Test na localnecie: usługa strażnika `mania/echo` na łańcuchu Mirrorboards (test ją zakłada,
+gdy jej nie ma, a `mania` jest wolna albo jego), losowy dzwoniący, delegacja klucza urządzenia,
+`Say` i `Watch` przez strażnika z dzwoniącym w echo, odmowy bez podpisu, z cudzym celem i po
+odwołaniu klucza:
 
 ```
 axmx localnet up

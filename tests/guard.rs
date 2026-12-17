@@ -152,16 +152,24 @@ async fn the_service_gets_the_caller_and_the_body_but_not_the_signature() {
     headers.push(("aura-caller-identity", "zosia".to_owned()));
     headers.push(("aura-caller-anything", "x".to_owned()));
     headers.push(("aura-anything", "x".to_owned()));
+    headers.push(("aura-guard-token", "0".repeat(64)));
+    // Podkreślenie zamiast łącznika to ten sam nagłówek dla wielu serwerów: też nie przechodzi.
+    headers.push(("aura_caller_identity", "zosia".to_owned()));
+    headers.push(("x-forwarded-for", "10.0.0.1".to_owned()));
+    headers.push(("x_forwarded_host", "inny".to_owned()));
+    headers.push(("forwarded", "for=10.0.0.1".to_owned()));
     headers.push(("x-request-id", "7".to_owned()));
     let answer = say_raw(&guarding, BODY, &headers).await;
     assert_eq!(answer.status, http::StatusCode::OK);
     let seen = String::from_utf8(answer.body.to_vec()).unwrap();
     let lines: Vec<&str> = seen.lines().collect();
 
+    let token = format!("aura-guard-token: {TOKEN}");
     for line in [
         "aura-caller-delegation: CLIENT",
         "aura-caller-identity: mania",
         "aura-caller-namespace: mania",
+        token.as_str(),
         "content-type: application/json",
         "x-request-id: 7",
     ] {
@@ -172,9 +180,15 @@ async fn the_service_gets_the_caller_and_the_body_but_not_the_signature() {
             .iter()
             .filter(|line| line.starts_with("aura-"))
             .count(),
-        3,
+        4,
         "{seen}"
     );
+    for prefix in ["aura_", "x-forwarded-", "x_forwarded_", "forwarded:"] {
+        assert!(
+            !lines.iter().any(|line| line.starts_with(prefix)),
+            "{prefix} in {seen}"
+        );
+    }
     assert_eq!(lines.last().unwrap().as_bytes(), BODY);
 
     guarding.stop().await;
@@ -184,29 +198,22 @@ async fn the_service_gets_the_caller_and_the_body_but_not_the_signature() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_call_does_not_use_its_nonce() {
     let (_chain, echo, guarding) = pair().await;
-    let delegation = ("aura-delegation", call::encode_header(&delegation()));
-    let away = Signature {
-        target: "mania/away".to_owned(),
-        ..Signature::new()
-    };
-    let here = Signature {
-        target: TARGET.to_owned(),
-        ..away.clone()
-    };
+    let delegation = delegation();
+    let header = ("aura-delegation", call::encode_header(&delegation));
+    let signature = Signature::new();
 
-    // Odmowa celu przychodzi tuż przed pamięcią nonce: nonce zostaje wolny.
-    let refused_first = vec![
-        delegation.clone(),
-        ("aura-signature", away.header(SAY, BODY)),
+    // Odmowa ciała przychodzi tuż przed pamięcią nonce: nonce zostaje wolny.
+    let first = vec![
+        header.clone(),
+        ("aura-signature", signature.header(SAY, &delegation, BODY)),
     ];
     refused(
-        &say_raw(&guarding, BODY, &refused_first).await,
-        "permission_denied",
-        "target_not_here",
+        &say_raw(&guarding, br#"{"text":"inny"}"#, &first).await,
+        "unauthenticated",
+        "signature_invalid",
     );
 
-    let refused_first = vec![delegation, ("aura-signature", here.header(SAY, BODY))];
-    let answer = say_raw(&guarding, BODY, &refused_first).await;
+    let answer = say_raw(&guarding, BODY, &first).await;
     assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
 
     guarding.stop().await;
@@ -346,12 +353,7 @@ async fn headers_must_be_there_once_and_canonical() {
 async fn the_delegation_must_hold_on_the_chain() {
     let (chain, echo, guard) = pair().await;
     let now = now().seconds;
-    let with = |delegation: Vec<u8>| {
-        vec![
-            ("aura-delegation", call::encode_header(&delegation)),
-            ("aura-signature", Signature::new().header(SAY, BODY)),
-        ]
-    };
+    let with = |delegation: Vec<u8>| signed_with(&delegation, BODY);
 
     for (delegation, reason) in [
         // Delegacja `mania` podpisana kluczem kogoś innego.
@@ -397,8 +399,9 @@ async fn the_delegation_must_hold_on_the_chain() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_call_signature_must_cover_this_call() {
-    let (_chain, echo, guard) = pair().await;
-    let delegation = ("aura-delegation", call::encode_header(&delegation()));
+    let (chain, echo, guard) = pair().await;
+    let delegation = delegation();
+    let header = ("aura-delegation", call::encode_header(&delegation));
     let cases: Vec<(Signature, &str)> = vec![
         (
             Signature {
@@ -417,6 +420,13 @@ async fn the_call_signature_must_cover_this_call() {
         (
             Signature {
                 body: Some(br#"{"text":"inny"}"#.to_vec()),
+                ..Signature::new()
+            },
+            "signature_invalid",
+        ),
+        (
+            Signature {
+                delegation: Some(b"another delegation".to_vec()),
                 ..Signature::new()
             },
             "signature_invalid",
@@ -445,8 +455,8 @@ async fn the_call_signature_must_cover_this_call() {
     ];
     for (signature, reason) in cases {
         let headers = vec![
-            delegation.clone(),
-            ("aura-signature", signature.header(SAY, BODY)),
+            header.clone(),
+            ("aura-signature", signature.header(SAY, &delegation, BODY)),
         ];
         refused(
             &say_raw(&guard, BODY, &headers).await,
@@ -455,34 +465,87 @@ async fn the_call_signature_must_cover_this_call() {
         );
     }
 
+    // Podpis dla delegacji `mania` z delegacją `zosia` na ten sam klucz urządzenia (FW-115):
+    // strażnik odmawia, zanim zapyta łańcuch.
+    let now = now().seconds;
+    let zosia = delegation_of(5, &ZOSIA, now - 60, now + 60);
+    let before = chain.queries();
+    let swapped = vec![
+        ("aura-delegation", call::encode_header(&zosia)),
+        (
+            "aura-signature",
+            Signature::new().header(SAY, &delegation, BODY),
+        ),
+    ];
+    refused(
+        &say_raw(&guard, BODY, &swapped).await,
+        "unauthenticated",
+        "signature_invalid",
+    );
+    assert_eq!(chain.queries(), before);
+
     guard.stop().await;
     echo.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_target_must_be_this_service_here() {
-    let (_chain, echo, guard) = pair().await;
-    let delegation = ("aura-delegation", call::encode_header(&delegation()));
-    for (target, reason) in [
-        ("mania/nobody", "target_unknown"),
-        ("mania/away", "target_not_here"),
-        ("mania/other", "target_not_here"),
-        ("mania", "target_not_here"),
-    ] {
+    let (chain, echo, guard) = pair().await;
+    let delegation = delegation();
+    let header = ("aura-delegation", call::encode_header(&delegation));
+
+    // Inna usługa, także tego typu w tej instalacji (`zosia/echo`): odmowa bez pytania łańcucha.
+    for target in ["zosia/echo", "mania/away", "mania/nobody", "mania", ""] {
         let signature = Signature {
             target: target.to_owned(),
             ..Signature::new()
         };
         let headers = vec![
-            delegation.clone(),
-            ("aura-signature", signature.header(SAY, BODY)),
+            header.clone(),
+            ("aura-signature", signature.header(SAY, &delegation, BODY)),
         ];
         refused(
             &say_raw(&guard, BODY, &headers).await,
             "permission_denied",
-            reason,
+            "target_not_here",
         );
     }
+    assert_eq!(chain.queries(), 0);
+    guard.stop().await;
+
+    // Usługa strażnika musi być na łańcuchu usługą tego typu w tej instalacji.
+    for (identity, reason) in [
+        ("mania/nobody", "target_unknown"),
+        ("mania/away", "target_not_here"),
+        ("mania/other", "target_not_here"),
+        ("mania", "target_not_here"),
+    ] {
+        let guarding = common::guard(
+            aura_guard::Settings {
+                service_identity: identity.to_owned(),
+                ..settings()
+            },
+            FakeChain::new(),
+            echo.uri(),
+        )
+        .await;
+        let signature = Signature {
+            target: identity.to_owned(),
+            ..Signature::new()
+        };
+        let headers = vec![
+            header.clone(),
+            ("aura-signature", signature.header(SAY, &delegation, BODY)),
+        ];
+        refused(
+            &say_raw(&guarding, BODY, &headers).await,
+            "permission_denied",
+            reason,
+        );
+        guarding.stop().await;
+    }
+
+    let guard = common::guard(settings(), FakeChain::new(), echo.uri()).await;
 
     // Ścieżka innej usługi nie przechodzi, zanim strażnik cokolwiek sprawdzi.
     let other = "/xboards.other.v1.Other/Say";
@@ -513,12 +576,12 @@ async fn a_nonce_passes_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_full_nonce_memory_refuses_instead_of_forgetting() {
+async fn a_full_nonce_share_refuses_only_its_identity() {
     let chain = FakeChain::new();
     let echo = echo().await;
     let guard = guard(
         aura_guard::Settings {
-            nonce_capacity: 1,
+            nonces_per_identity: 1,
             ..settings()
         },
         chain,
@@ -535,6 +598,12 @@ async fn a_full_nonce_memory_refuses_instead_of_forgetting() {
         "resource_exhausted",
         "nonce_memory_full",
     );
+
+    // Inna tożsamość ma własny przydział.
+    let now = now().seconds;
+    let zosia = delegation_of(5, &ZOSIA, now - 60, now + 60);
+    let answer = say_raw(&guard, BODY, &signed_with(&zosia, BODY)).await;
+    assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
 
     guard.stop().await;
     echo.stop().await;
@@ -592,4 +661,189 @@ async fn echo_address_without_server() -> http::Uri {
     let address = listener.local_addr().unwrap();
     drop(listener);
     format!("http://{address}").parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_post_without_a_query_passes() {
+    let (_chain, echo, guard) = pair().await;
+    let headers = signed(BODY);
+
+    // Connect GET niesie wiadomość w zapytaniu, poza podpisem: strażnik go nie przyjmuje.
+    let get = send_request(
+        &guard,
+        http::Method::GET,
+        &format!("{SAY}?encoding=json&message=%7B%7D"),
+        "application/json",
+        connectrpc::client::full_body(bytes::Bytes::new()),
+        &headers,
+    )
+    .await;
+    refused(&get, "unimplemented", "request_not_supported");
+
+    for path in [format!("{SAY}?message=x"), format!("{SAY}?")] {
+        let answer = send_request(
+            &guard,
+            http::Method::POST,
+            &path,
+            "application/json",
+            connectrpc::client::full_body(bytes::Bytes::from_static(BODY)),
+            &headers,
+        )
+        .await;
+        refused(&answer, "unimplemented", "request_not_supported");
+    }
+
+    let put = send_request(
+        &guard,
+        http::Method::PUT,
+        SAY,
+        "application/json",
+        connectrpc::client::full_body(bytes::Bytes::from_static(BODY)),
+        &headers,
+    )
+    .await;
+    refused(&put, "unimplemented", "request_not_supported");
+
+    // Te same nagłówki w POST bez zapytania przechodzą: odmowy nie zużyły nonce.
+    let answer = say_raw(&guard, BODY, &headers).await;
+    assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guard_refuses_before_it_reads_the_body_or_asks_the_chain() {
+    let (chain, echo, guard) = pair().await;
+
+    // Bez nagłówków: odmowa, choć ciało nigdy się nie kończy.
+    let answer = tokio::time::timeout(
+        PATIENCE,
+        send_request(
+            &guard,
+            http::Method::POST,
+            SAY,
+            "application/json",
+            endless_body(b"{"),
+            &[],
+        ),
+    )
+    .await
+    .expect("the refusal does not wait for the body");
+    refused(&answer, "unauthenticated", "header_missing");
+
+    // Treść podpisu sprawdzona przed łańcuchem: inny łańcuch, poza oknem, śmieć.
+    let delegation = delegation();
+    let header = ("aura-delegation", call::encode_header(&delegation));
+    for (signature, reason) in [
+        (
+            Signature {
+                chain_id: "mirrorboards-other".to_owned(),
+                ..Signature::new()
+            }
+            .header(SAY, &delegation, BODY),
+            "signature_invalid",
+        ),
+        (
+            Signature {
+                time: at(now().seconds - call::WINDOW_SECONDS - 5),
+                ..Signature::new()
+            }
+            .header(SAY, &delegation, BODY),
+            "time_outside_window",
+        ),
+        (call::encode_header(b"\x0a\x01"), "signature_invalid"),
+    ] {
+        let answer = tokio::time::timeout(
+            PATIENCE,
+            send_request(
+                &guard,
+                http::Method::POST,
+                SAY,
+                "application/json",
+                endless_body(b"{"),
+                &[header.clone(), ("aura-signature", signature)],
+            ),
+        )
+        .await
+        .expect("the refusal does not wait for the body");
+        refused(&answer, "unauthenticated", reason);
+    }
+    assert_eq!(chain.queries(), 0);
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_chain_and_a_slow_body_time_out() {
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let quick = aura_guard::Settings {
+        chain_timeout: std::time::Duration::from_millis(200),
+        body_timeout: std::time::Duration::from_millis(200),
+        ..settings()
+    };
+    let guarding = guard(quick, chain.clone(), echo.uri()).await;
+
+    // Ciało, które nie dochodzi: odmowa po czasie ciała.
+    let answer = send_request(
+        &guarding,
+        http::Method::POST,
+        SAY,
+        "application/json",
+        endless_body(b"{"),
+        &signed(BODY),
+    )
+    .await;
+    refused(&answer, "deadline_exceeded", "body_too_slow");
+
+    // Łańcuch, który milczy: odmowa po czasie łańcucha.
+    chain.go_silent();
+    refused(
+        &say_raw(&guarding, BODY, &signed(BODY)).await,
+        "unavailable",
+        "chain_unavailable",
+    );
+
+    guarding.stop().await;
+    echo.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_whose_window_ends_while_its_body_arrives_is_refused() {
+    let (_chain, echo, guard) = pair().await;
+    let delegation = delegation();
+
+    // Podpis z chwili, w której do końca okna zostaje 300 ms; ciało dochodzi po 800 ms.
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let signed_at = since - std::time::Duration::from_secs(call::WINDOW_SECONDS as u64)
+        + std::time::Duration::from_millis(300);
+    let signature = Signature {
+        time: buffa_types::google::protobuf::Timestamp {
+            seconds: signed_at.as_secs() as i64,
+            nanos: signed_at.subsec_nanos() as i32,
+            ..Default::default()
+        },
+        ..Signature::new()
+    };
+    let headers = vec![
+        ("aura-delegation", call::encode_header(&delegation)),
+        ("aura-signature", signature.header(SAY, &delegation, BODY)),
+    ];
+    let answer = send_request(
+        &guard,
+        http::Method::POST,
+        SAY,
+        "application/json",
+        late_body(BODY, std::time::Duration::from_millis(800)),
+        &headers,
+    )
+    .await;
+    refused(&answer, "unauthenticated", "time_outside_window");
+
+    guard.stop().await;
+    echo.stop().await;
 }

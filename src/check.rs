@@ -1,12 +1,18 @@
-//! Sprawdzenie dzwoniącego (FW-103, FW-182, AF-Q185): delegacja z łańcucha Mirrorboards w dwóch
-//! etapach, podpis wywołania kluczem z niej, cel na łańcuchu i pamięć nonce.
+//! Sprawdzenie dzwoniącego (FW-103, FW-182, AF-Q185) w dwóch fazach. [`before_body`]: treść
+//! podpisu bez łańcucha, potem delegacja z łańcucha Mirrorboards w dwóch etapach, podpis
+//! wywołania kluczem z niej i usługa strażnika na łańcuchu. [`after_body`]: skrót ciała i pamięć
+//! nonce.
 
+use std::future::Future;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use buffa_types::google::protobuf::Timestamp;
 use http::HeaderMap;
 use korea::caller::{Caller, Delegation};
-use mirrorboards_chain_sdk::call::{self, CallError, DELEGATION_HEADER, SIGNATURE_HEADER};
+use mirrorboards_chain_sdk::call::{
+    self, CallError, DELEGATION_HEADER, SIGNATURE_HEADER, VerifiedCall,
+};
 use mirrorboards_chain_sdk::delegation::{self, DelegationError, Issuer};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::DelegationKind;
@@ -16,25 +22,44 @@ use crate::ledger::{Ledger, LedgerError};
 use crate::nonces::{NonceError, Nonces};
 use crate::refusal::{Reason, Refusal};
 
-/// Sprawdza wywołanie `path` z ciałem `body` w chwili `now` i zwraca dzwoniącego.
-pub(crate) async fn caller<L: Ledger>(
+/// Wywołanie sprawdzone bez ciała.
+pub(crate) struct Pending {
+    caller: Caller,
+    identity: u64,
+    call: VerifiedCall,
+}
+
+impl Pending {
+    /// Pełna nazwa dzwoniącego.
+    pub(crate) fn caller(&self) -> &str {
+        self.caller.identity()
+    }
+}
+
+/// Sprawdza wywołanie `path` o nagłówkach `headers` bez ciała.
+pub(crate) async fn before_body<L: Ledger>(
     settings: &Settings,
     ledger: &L,
-    nonces: &Mutex<Nonces>,
     headers: &HeaderMap,
     path: &str,
-    body: &[u8],
-    now: &Timestamp,
-) -> Result<Caller, Refusal> {
+) -> Result<Pending, Refusal> {
     let delegation = header(headers, DELEGATION_HEADER, "Aura-Delegation")?;
     let signature = header(headers, SIGNATURE_HEADER, "Aura-Signature")?;
+    let request = call::Request {
+        chain_id: &settings.chain_id,
+        target: &settings.service_identity,
+        method: path,
+        delegation: &delegation,
+    };
+
+    // Treść podpisu bez łańcucha i bez kryptografii: zły cel, łańcuch, metoda, delegacja albo
+    // czas nie kosztują pytania łańcucha ani sprawdzenia podpisu.
+    call::screen(&signature, &request, &now()).map_err(call_refusal)?;
 
     // Numer z delegacji jest niezaufany: mówi tylko, o którą tożsamość zapytać łańcuch.
     let number = delegation::claimed_identity(&delegation).map_err(delegation_refusal)?;
-    let issuer = ledger
-        .identity_by_number(number)
-        .await
-        .map_err(chain_refusal)?
+    let issuer = ask(settings, ledger.identity_by_number(number))
+        .await?
         .ok_or_else(|| {
             Refusal::new(
                 Reason::IdentityUnknown,
@@ -49,35 +74,27 @@ pub(crate) async fn caller<L: Ledger>(
             identity: issuer.number,
             key: &issuer.key,
         },
-        now,
+        &now(),
     )
     .map_err(delegation_refusal)?;
-    let revocation = ledger
-        .revocation(issuer.number, verified.key())
-        .await
-        .map_err(chain_refusal)?;
+    let revocation = ask(settings, ledger.revocation(issuer.number, verified.key())).await?;
+
+    // Zegar po pytaniach łańcucha: odpowiedź mogła przyjść pod koniec okna.
+    let now = now();
     let authorized = verified
-        .unrevoked(revocation, now)
+        .unrevoked(revocation, &now)
         .map_err(delegation_refusal)?;
+    let call = call::verify(&signature, authorized.key(), &request, &now).map_err(call_refusal)?;
 
-    let call = call::verify(
-        &signature,
-        authorized.key(),
-        &call::Request {
-            chain_id: &settings.chain_id,
-            method: path,
-            body,
-        },
-        now,
-    )
-    .map_err(call_refusal)?;
-
-    let target = ledger
-        .identity(call.target())
-        .await
-        .map_err(chain_refusal)?
-        .ok_or_else(|| Refusal::new(Reason::TargetUnknown, "the chain has no target identity"))?;
-    let here = match target
+    let service = ask(settings, ledger.identity(&settings.service_identity))
+        .await?
+        .ok_or_else(|| {
+            Refusal::new(
+                Reason::TargetUnknown,
+                "the chain has no identity of the service behind this guard",
+            )
+        })?;
+    let here = match service
         .service
         .as_option()
         .and_then(|service| service.entry.as_ref())
@@ -90,23 +107,9 @@ pub(crate) async fn caller<L: Ledger>(
     if !here {
         return Err(Refusal::new(
             Reason::TargetNotHere,
-            "the target is not a service of this type in this installation",
+            "the service behind this guard is not a service of this type in this installation",
         ));
     }
-
-    nonces
-        .lock()
-        .expect("the nonce lock is not poisoned")
-        .remember(
-            authorized.key(),
-            call.nonce(),
-            instant(&call.expires()),
-            instant(now),
-        )
-        .map_err(|error| match error {
-            NonceError::Used => Refusal::new(Reason::NonceUsed, "the nonce was used"),
-            NonceError::Full => Refusal::new(Reason::NonceMemoryFull, "the nonce memory is full"),
-        })?;
 
     let kind = match authorized.kind() {
         DelegationKind::DELEGATION_KIND_CLIENT => Delegation::Client,
@@ -117,12 +120,64 @@ pub(crate) async fn caller<L: Ledger>(
             ));
         }
     };
-    Caller::new(&issuer.name, kind).map_err(|_| {
+    let caller = Caller::new(&issuer.name, kind).map_err(|_| {
         Refusal::new(
             Reason::IdentityUnknown,
             "the chain gives a name that is not an identity name",
         )
+    })?;
+
+    Ok(Pending {
+        caller,
+        identity: issuer.number,
+        call,
     })
+}
+
+/// Kończy sprawdzenie ciałem `body`: skrót z podpisu, okno na świeżym zegarze i nonce.
+pub(crate) fn after_body(
+    pending: Pending,
+    body: &[u8],
+    nonces: &Mutex<Nonces>,
+) -> Result<Caller, Refusal> {
+    pending.call.check_body(body).map_err(call_refusal)?;
+
+    let now = instant(&now());
+    let expires = instant(&pending.call.expires());
+    if expires < now {
+        return Err(Refusal::new(
+            Reason::TimeOutsideWindow,
+            "the window of the call ended while its body arrived",
+        ));
+    }
+
+    nonces
+        .lock()
+        .expect("the nonce lock is not poisoned")
+        .remember(pending.identity, pending.call.nonce(), expires, now)
+        .map_err(|error| match error {
+            NonceError::Used => Refusal::new(Reason::NonceUsed, "the nonce was used"),
+            NonceError::Full => Refusal::new(
+                Reason::NonceMemoryFull,
+                "the identity has too many calls in the window",
+            ),
+        })?;
+
+    Ok(pending.caller)
+}
+
+/// Pytanie łańcucha z limitem czasu.
+async fn ask<T>(
+    settings: &Settings,
+    query: impl Future<Output = Result<T, LedgerError>>,
+) -> Result<T, Refusal> {
+    match tokio::time::timeout(settings.chain_timeout, query).await {
+        Ok(answer) => answer.map_err(chain_refusal),
+        Err(_) => Err(chain_refusal(LedgerError(format!(
+            "no answer within {:?}",
+            settings.chain_timeout
+        )))),
+    }
 }
 
 /// Bajty nagłówka `name`: dokładnie jeden, w base64 kanonicznym.
@@ -169,11 +224,12 @@ fn delegation_refusal(error: DelegationError) -> Refusal {
 fn call_refusal(error: CallError) -> Refusal {
     let reason = match error {
         CallError::Time => Reason::TimeOutsideWindow,
+        CallError::Target => Reason::TargetNotHere,
         CallError::Signature
         | CallError::Decode
         | CallError::ChainId
-        | CallError::Target
         | CallError::Method
+        | CallError::Delegation
         | CallError::Body
         | CallError::Nonce => Reason::SignatureInvalid,
     };
@@ -188,7 +244,19 @@ fn chain_refusal(error: LedgerError) -> Refusal {
     )
 }
 
+/// Zegar strażnika.
+fn now() -> Timestamp {
+    let since = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after 1970");
+    Timestamp {
+        seconds: i64::try_from(since.as_secs()).expect("the clock fits in i64"),
+        nanos: i32::try_from(since.subsec_nanos()).expect("nanoseconds fit in i32"),
+        ..Default::default()
+    }
+}
+
 /// Chwila w nanosekundach od epoki.
-pub(crate) fn instant(time: &Timestamp) -> i128 {
+fn instant(time: &Timestamp) -> i128 {
     i128::from(time.seconds) * 1_000_000_000 + i128::from(time.nanos)
 }
