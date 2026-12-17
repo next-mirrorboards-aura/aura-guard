@@ -59,3 +59,16 @@ fn expired_entries_of_every_identity_are_forgotten_on_the_way() {
     assert_eq!(nonces.len(), 1);
     assert_eq!(nonces.identities(), 1);
 }
+
+#[test]
+fn a_lookup_finds_live_nonces_and_remembers_nothing() {
+    let mut nonces = Nonces::new(8);
+    assert!(!nonces.used(MANIA, &[1; 16], 0));
+    assert!(nonces.is_empty());
+
+    nonces.remember(MANIA, &[1; 16], 100, 0).unwrap();
+    assert!(nonces.used(MANIA, &[1; 16], 100));
+    assert!(!nonces.used(ZOSIA, &[1; 16], 100));
+    assert!(!nonces.used(MANIA, &[1; 16], 101));
+    assert!(nonces.is_empty());
+}

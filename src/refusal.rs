@@ -37,6 +37,10 @@ pub enum Reason {
     NonceUsed,
     /// Przydział nonce tożsamości dzwoniącego jest pełny żywych wpisów.
     NonceMemoryFull,
+    /// Tożsamość albo strażnik ma pełny limit wywołań w locie.
+    CallsExhausted,
+    /// Strażnik ma pełny limit bajtów ciał w locie.
+    BodiesExhausted,
     /// Usługi strażnika nie ma na łańcuchu.
     TargetUnknown,
     /// Cel z podpisu nie jest usługą za tym strażnikiem albo ona nie jest na łańcuchu usługą
@@ -74,6 +78,8 @@ impl Reason {
             Self::TimeOutsideWindow => "time_outside_window",
             Self::NonceUsed => "nonce_used",
             Self::NonceMemoryFull => "nonce_memory_full",
+            Self::CallsExhausted => "calls_exhausted",
+            Self::BodiesExhausted => "bodies_exhausted",
             Self::TargetUnknown => "target_unknown",
             Self::TargetNotHere => "target_not_here",
             Self::ServiceNotHere => "service_not_here",
@@ -102,7 +108,10 @@ impl Reason {
             | Self::NonceUsed => ErrorCode::Unauthenticated,
             Self::TargetUnknown | Self::TargetNotHere => ErrorCode::PermissionDenied,
             Self::ServiceNotHere | Self::RequestNotSupported => ErrorCode::Unimplemented,
-            Self::NonceMemoryFull | Self::BodyTooLarge => ErrorCode::ResourceExhausted,
+            Self::NonceMemoryFull
+            | Self::CallsExhausted
+            | Self::BodiesExhausted
+            | Self::BodyTooLarge => ErrorCode::ResourceExhausted,
             Self::BodyUnreadable => ErrorCode::InvalidArgument,
             Self::BodyTooSlow => ErrorCode::DeadlineExceeded,
             Self::ChainUnavailable | Self::ServiceUnavailable => ErrorCode::Unavailable,

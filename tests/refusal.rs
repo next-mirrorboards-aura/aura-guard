@@ -38,6 +38,8 @@ fn every_reason_has_its_code() {
         (TimeOutsideWindow, Unauthenticated),
         (NonceUsed, Unauthenticated),
         (NonceMemoryFull, ResourceExhausted),
+        (CallsExhausted, ResourceExhausted),
+        (BodiesExhausted, ResourceExhausted),
         (TargetUnknown, PermissionDenied),
         (TargetNotHere, PermissionDenied),
         (ServiceNotHere, Unimplemented),

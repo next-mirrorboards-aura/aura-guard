@@ -12,8 +12,10 @@ use http::header::{self, HeaderMap, HeaderName};
 use http::{Method, Request, Response, Uri, Version};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Limited};
+use tokio::sync::Semaphore;
 
 use crate::Settings;
+use crate::calls::{Calls, Slot};
 use crate::check;
 use crate::ledger::Ledger;
 use crate::nonces::Nonces;
@@ -68,17 +70,29 @@ struct Inner<L> {
     settings: Settings,
     ledger: L,
     nonces: Mutex<Nonces>,
+    calls: Calls,
+    bodies: Arc<Semaphore>,
     service: SharedHttp2Connection,
     service_uri: Uri,
 }
 
 impl<L: Ledger> Guard<L> {
     /// Strażnik usługi pod adresem `service` (h2c), z łańcuchem `ledger`.
+    ///
+    /// # Panics
+    ///
+    /// Gdy jedno ciało nie mieści się w limicie bajtów ciał w locie.
     pub fn new(settings: Settings, ledger: L, service: Uri) -> Self {
+        assert!(
+            settings.max_body_bytes <= settings.body_bytes_in_flight,
+            "a body must fit in the bytes of bodies in flight"
+        );
         let connection = Http2Connection::lazy_plaintext(service.clone()).shared(64);
         Self {
             inner: Arc::new(Inner {
                 nonces: Mutex::new(Nonces::new(settings.nonces_per_identity)),
+                calls: Calls::new(settings.max_calls, settings.calls_per_identity),
+                bodies: Arc::new(Semaphore::new(settings.body_bytes_in_flight)),
                 settings,
                 ledger,
                 service: connection,
@@ -146,10 +160,30 @@ impl<L: Ledger> Inner<L> {
             ));
         }
 
-        let pending =
-            check::before_body(&self.settings, &self.ledger, &parts.headers, &path).await?;
+        let pending = check::before_body(
+            &self.settings,
+            &self.ledger,
+            &self.nonces,
+            &parts.headers,
+            &path,
+        )
+        .await?;
+
+        // Miejsce wywołania przed ciałem: trzyma je czytanie ciała, przekazanie i cała odpowiedź.
+        let slot = self
+            .calls
+            .take(pending.identity())
+            .map_err(|error| Refusal::new(Reason::CallsExhausted, error.to_string()))?;
 
         let max = self.settings.max_body_bytes;
+        let reserved = Arc::clone(&self.bodies)
+            .try_acquire_many_owned(u32::try_from(max).expect("the body limit fits in u32"))
+            .map_err(|_| {
+                Refusal::new(
+                    Reason::BodiesExhausted,
+                    "this guard has too many bodies in flight",
+                )
+            })?;
         let body = tokio::time::timeout(
             self.settings.body_timeout,
             Limited::new(body, max).collect(),
@@ -192,23 +226,61 @@ impl<L: Ledger> Inner<L> {
         *forwarded.version_mut() = Version::HTTP_2;
         *forwarded.headers_mut() = headers;
 
-        let response = self.service.send(forwarded).await.map_err(|error| {
-            tracing::warn!(%error, "the service behind the guard did not answer");
+        let unavailable = || {
             Refusal::new(
                 Reason::ServiceUnavailable,
                 "the service behind the guard did not answer",
             )
-        })?;
+        };
+        let response =
+            tokio::time::timeout(self.settings.service_timeout, self.service.send(forwarded))
+                .await
+                .map_err(|_| {
+                    tracing::warn!("the service behind the guard did not answer in time");
+                    unavailable()
+                })?
+                .map_err(|error| {
+                    tracing::warn!(%error, "the service behind the guard did not answer");
+                    unavailable()
+                })?;
+        drop(reserved);
         tracing::debug!(caller = identity, path, "forwarded");
 
         let (mut parts, body) = response.into_parts();
         for name in &HOP_BY_HOP {
             parts.headers.remove(name);
         }
-        Ok(Response::from_parts(
-            parts,
-            body.map_err(Into::into).boxed_unsync(),
-        ))
+        let body = Held {
+            body: body.map_err(Into::into).boxed_unsync(),
+            _slot: slot,
+        };
+        Ok(Response::from_parts(parts, body.boxed_unsync()))
+    }
+}
+
+/// Ciało odpowiedzi, które trzyma miejsce wywołania, aż się skończy albo zniknie.
+struct Held {
+    body: GuardBody,
+    _slot: Slot,
+}
+
+impl http_body::Body for Held {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
+        Pin::new(&mut self.body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
     }
 }
 

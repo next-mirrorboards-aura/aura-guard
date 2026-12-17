@@ -3,10 +3,11 @@
 //! `korea_caller` (token strażnika, który zna usługa za nim).
 
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::process::ExitCode;
 
 use aura_guard::ledger::Node;
-use aura_guard::{Guard, MAX_BODY_BYTES, Settings, nonces};
+use aura_guard::{BODY_BYTES_IN_FLIGHT, Guard, MAX_BODY_BYTES, Settings, nonces};
 use korea::caller::CallerEnvelope;
 use korea::envelope::{Envelope, NonZeroDuration};
 
@@ -32,6 +33,15 @@ struct GuardEnvelope {
     /// Najdłuższy czas na całe ciało żądania.
     #[field(default = "10s")]
     body_timeout: NonZeroDuration,
+    /// Najdłuższy czas na odpowiedź usługi.
+    #[field(default = "10s")]
+    service_timeout: NonZeroDuration,
+    /// Limit wywołań w locie całego strażnika; nie większy niż limit strumieni usługi.
+    #[field(default = "128")]
+    max_calls: NonZeroU32,
+    /// Przydział wywołań w locie jednej tożsamości.
+    #[field(default = "32")]
+    calls_per_identity: NonZeroU32,
 }
 
 #[tokio::main]
@@ -60,6 +70,11 @@ async fn main() -> ExitCode {
         max_body_bytes: MAX_BODY_BYTES,
         chain_timeout: envelope.chain_timeout.get(),
         body_timeout: envelope.body_timeout.get(),
+        service_timeout: envelope.service_timeout.get(),
+        max_calls: usize::try_from(envelope.max_calls.get()).expect("u32 fits in usize"),
+        calls_per_identity: usize::try_from(envelope.calls_per_identity.get())
+            .expect("u32 fits in usize"),
+        body_bytes_in_flight: BODY_BYTES_IN_FLIGHT,
     };
     let guard = Guard::new(
         settings,

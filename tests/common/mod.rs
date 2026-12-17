@@ -424,6 +424,44 @@ where
     }
 }
 
+/// Usługa, która przyjmuje żądanie i nigdy nie odpowiada.
+#[derive(Clone)]
+pub struct Silent;
+
+impl<B: Send + 'static> tower_service::Service<Request<B>> for Silent {
+    type Response = http::Response<String>;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: Request<B>) -> Self::Future {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Usługa `Silent` na wolnym porcie.
+pub async fn silent_service() -> Running {
+    let server = bound().await;
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = tokio::spawn(server.serve_http(Silent, &[], async move {
+        let _ = stopped.await;
+    }));
+    Running {
+        address,
+        stop: Some(stop),
+        served,
+    }
+}
+
 /// Usługa `Headers` na wolnym porcie.
 pub async fn headers_service() -> Running {
     let server = bound().await;
@@ -459,6 +497,10 @@ pub fn settings() -> Settings {
         max_body_bytes: aura_guard::MAX_BODY_BYTES,
         chain_timeout: aura_guard::CHAIN_TIMEOUT,
         body_timeout: aura_guard::BODY_TIMEOUT,
+        service_timeout: aura_guard::SERVICE_TIMEOUT,
+        max_calls: aura_guard::MAX_CALLS,
+        calls_per_identity: aura_guard::CALLS_PER_IDENTITY,
+        body_bytes_in_flight: aura_guard::BODY_BYTES_IN_FLIGHT,
     }
 }
 

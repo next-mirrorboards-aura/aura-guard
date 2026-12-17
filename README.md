@@ -16,24 +16,35 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    tożsamości usługi strażnika (`AURA_GUARD_SERVICE_IDENTITY`), metoda ze ścieżki, SHA-256
    delegacji z nagłówka, czas ±60 s włącznie. Zły podpis w tej postaci nie kosztuje pytania
    łańcucha.
-4. Delegacja (FW-103): numer tożsamości z delegacji służy tylko do pytania łańcucha Mirrorboards.
-   Strażnik sprawdza podpis i treść kluczem tożsamości z łańcucha, potem pyta o odwołanie. Każde
-   pytanie łańcucha ma limit czasu (`AURA_GUARD_CHAIN_TIMEOUT`).
-5. Podpis wywołania kluczem z delegacji, na zegarze odczytanym po pytaniach łańcucha.
+4. Nonce z treści i numer tożsamości z delegacji w pamięci nonce, bez zapisu: powtórka ważnego
+   wywołania odpada bez łańcucha i bez ciała.
+5. Delegacja (FW-103): numer tożsamości z delegacji służy tylko do pytania łańcucha Mirrorboards.
+   Strażnik sprawdza podpis i treść delegacji kluczem tożsamości z łańcucha, zaraz potem podpis
+   wywołania kluczem z delegacji, dopiero wtedy pyta o odwołanie; po nim, na świeżym zegarze,
+   jeszcze okres delegacji i okno wywołania. Każde pytanie łańcucha ma limit czasu
+   (`AURA_GUARD_CHAIN_TIMEOUT`).
 6. Usługa strażnika na łańcuchu: publiczny wpis usługi tej instalacji i tego typu.
-7. Ciało: najwyżej 1 MiB w czasie `AURA_GUARD_BODY_TIMEOUT`, w buforze; strumienie od klienta
-   i dwukierunkowe nie przechodzą. Jego SHA-256 musi się zgadzać z podpisem, a okno podpisu
-   nie może się skończyć, zanim ciało dojdzie.
-8. Pamięć nonce: numer tożsamości i nonce raz w oknie (włącznie z jego końcem). Każda tożsamość
+7. Miejsce wywołania w locie: przydział tożsamości (`AURA_GUARD_CALLS_PER_IDENTITY`) i limit
+   strażnika (`AURA_GUARD_MAX_CALLS`). Bez miejsca odmowa od razu (`calls_exhausted`), zamiast
+   kolejki do usługi. Miejsce trzyma czytanie ciała, przekazanie i cała odpowiedź, także
+   strumień `watch --follow`; wraca, gdy odpowiedź się skończy albo klient ją porzuci. Limit
+   strażnika nie może być większy niż limit strumieni usługi na połączeniu strażnika
+   (`KOREA_SERVER_MAX_STREAMS` usługi): strażnik ma do niej jedno połączenie HTTP/2.
+8. Ciało: miejsce w limicie 32 MiB ciał w locie (każde czytane ciało zajmuje 1 MiB; bez miejsca
+   `bodies_exhausted`), najwyżej 1 MiB w czasie `AURA_GUARD_BODY_TIMEOUT`, w buforze;
+   strumienie od klienta i dwukierunkowe nie przechodzą. Jego SHA-256 musi się zgadzać
+   z podpisem, a okno podpisu i okres delegacji nie mogą się skończyć, zanim ciało dojdzie.
+9. Pamięć nonce: numer tożsamości i nonce raz w oknie (włącznie z jego końcem). Każda tożsamość
    ma przydział 4096 żywych wpisów; pełny odmawia tylko jej, nie zapomina. Wpisy po terminie
    wypadają z kolejki wygasania przy kolejnych zapisach, bez przeglądania całej pamięci.
    Restart zapomina wszystko.
-9. Przekazanie przez h2c: strażnik usuwa nagłówki połączenia (także nazwane w `Connection`),
-   `Forwarded`, każdy `X-Forwarded-*` i każdy `Aura-*` od dzwoniącego; nazwę z `_` traktuje jak
-   z `-`. Dopisuje `Aura-Caller-Identity`, `Aura-Caller-Namespace`, `Aura-Caller-Delegation`
-   i `Aura-Guard-Token`, token, który zna tylko on i usługa (`korea::caller`): bez niego usługa
-   nie wierzy nagłówkom dzwoniącego, więc ominięcie strażnika nic nie daje. Ciało i odpowiedź
-   (także strumień i trailery) idą bez zmian.
+10. Przekazanie przez h2c, z odpowiedzią usługi (nagłówkami) w `AURA_GUARD_SERVICE_TIMEOUT`.
+    Strażnik usuwa nagłówki połączenia (także nazwane w `Connection`), `Forwarded`, każdy
+    `X-Forwarded-*` i każdy `Aura-*` od dzwoniącego; nazwę z `_` traktuje jak z `-`. Dopisuje
+    `Aura-Caller-Identity`, `Aura-Caller-Namespace`, `Aura-Caller-Delegation`
+    i `Aura-Guard-Token`, token, który zna tylko on i usługa (`korea::caller`): bez niego usługa
+    nie wierzy nagłówkom dzwoniącego, więc ominięcie strażnika nic nie daje. Ciało i odpowiedź
+    (także strumień i trailery) idą bez zmian.
 
 ## Odmowy
 
@@ -50,7 +61,7 @@ z żądania.
 | `identity_unknown`, `signature_invalid`, `time_outside_window`, `nonce_used` | `unauthenticated` |
 | `target_unknown`, `target_not_here` | `permission_denied` |
 | `service_not_here`, `request_not_supported` | `unimplemented` |
-| `body_too_large`, `nonce_memory_full` | `resource_exhausted` |
+| `body_too_large`, `nonce_memory_full`, `calls_exhausted`, `bodies_exhausted` | `resource_exhausted` |
 | `body_unreadable` | `invalid_argument` |
 | `body_too_slow` | `deadline_exceeded` |
 | `chain_unavailable`, `service_unavailable` | `unavailable` |
@@ -71,12 +82,16 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
+| `AURA_GUARD_SERVICE_TIMEOUT` | limit czasu na odpowiedź usługi (nagłówki); domyślnie `10s` |
+| `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `128` |
+| `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości; domyślnie `32` |
 
 Sonda zdrowia `grpc.health.v1.Health` odpowiada strażnik, bez podpisu. Na localnecie strażnika
 uruchamia `axmx` i losuje token przy każdym `up`.
 
 ## Układ
 
+- `src/calls.rs`: wywołania w locie.
 - `src/check.rs`: sprawdzenie dzwoniącego.
 - `src/guard.rs`: serwis `tower_service::Service` dla `korea::server::run_http`, przekazanie.
 - `src/ledger.rs`: odczyty łańcucha Mirrorboards (cecha `Ledger`, węzeł gRPC `Node`).
@@ -89,8 +104,11 @@ uruchamia `axmx` i losuje token przy każdym `up`.
 `cargo test -p aura-guard`: prawdziwe echo i atrapa łańcucha w procesie testu. Testy
 obejmują przejście w gRPC, gRPC-Web i Connect, `watch --follow` przez strażnika, każdą odmowę,
 podmienione nagłówki `Aura-*` i pośredników, kolejność odmów (bez łańcucha i bez czytania ciała
-przed sprawdzeniem nagłówków i treści podpisu, nonce wolny po odmowie), limity czasu, przydział
-nonce na tożsamość i kształt odmowy na drucie.
+przed sprawdzeniem nagłówków i treści podpisu, powtórka bez łańcucha i ciała, podpis wywołania
+przed pytaniem o odwołanie, nonce wolny po odmowie), limity czasu (łańcuch, ciało, usługa),
+koniec okna i delegacji w trakcie ciała, limity wywołań w locie (129. obserwator `watch
+--follow` dostaje szybką odmowę, a po zamknięciu jednego strumienia wywołanie przechodzi),
+limit ciał w locie, przydział nonce na tożsamość i kształt odmowy na drucie.
 
 Test na localnecie: usługa strażnika `mania/echo` na łańcuchu Mirrorboards (test ją zakłada,
 gdy jej nie ma, a `mania` jest wolna albo jego), losowy dzwoniący, delegacja klucza urządzenia,

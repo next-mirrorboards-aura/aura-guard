@@ -75,6 +75,14 @@ impl Nonces {
         Ok(())
     }
 
+    /// Czy tożsamość `identity` użyła nonce w żywym oknie w chwili `now`; niczego nie zapisuje.
+    pub fn used(&mut self, identity: u64, nonce: &Nonce, now: i128) -> bool {
+        self.forget_expired(now);
+        self.live
+            .get(&identity)
+            .is_some_and(|nonces| nonces.contains(nonce))
+    }
+
     /// Zapomina wpisy, których okno skończyło się przed `now`.
     fn forget_expired(&mut self, now: i128) {
         while let Some(&(until, identity, nonce)) = self.expiry.first() {

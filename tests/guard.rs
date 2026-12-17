@@ -847,3 +847,303 @@ async fn a_call_whose_window_ends_while_its_body_arrives_is_refused() {
     guard.stop().await;
     echo.stop().await;
 }
+
+/// Klient Connect `zosia` przez strażnika.
+fn zosia_client(guard: &Running) -> EchoClient<Signing<HttpClient>> {
+    let now = now().seconds;
+    EchoClient::new(
+        Signing::new(
+            HttpClient::plaintext(),
+            delegation_of(5, &ZOSIA, now - 60, now + 3600),
+        ),
+        ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
+    )
+}
+
+fn mania_client(guard: &Running) -> EchoClient<Signing<HttpClient>> {
+    EchoClient::new(
+        Signing::new(HttpClient::plaintext(), delegation()),
+        ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
+    )
+}
+
+fn follow() -> WatchRequest {
+    WatchRequest {
+        follow: true,
+        ..Default::default()
+    }
+}
+
+/// Kod i komunikat błędu wywołania przez strażnika.
+fn rejected(error: &connectrpc::ConnectError, code: ErrorCode, reason: &str) {
+    assert_eq!(error.code, code, "{error:?}");
+    let message = error.message.as_deref().unwrap_or_default();
+    assert!(
+        message.starts_with(&format!("{reason}: ")),
+        "want {reason}, got {message}"
+    );
+}
+
+/// Pełna usługa: tyle obserwatorów `watch --follow`, ile strumieni przyjmuje echo na
+/// połączeniu strażnika, a następne wywołanie każdej tożsamości dostaje szybką odmowę zamiast
+/// czekać w kolejce; po zamknięciu jednego strumienia wywołanie przechodzi.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_service_refuses_fast_instead_of_hanging() {
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let guard = guard(
+        aura_guard::Settings {
+            calls_per_identity: aura_guard::MAX_CALLS,
+            ..settings()
+        },
+        chain,
+        echo.uri(),
+    )
+    .await;
+    let mania = mania_client(&guard);
+
+    let mut watchers = Vec::new();
+    for _ in 0..aura_guard::MAX_CALLS {
+        watchers.push(
+            tokio::time::timeout(PATIENCE, mania.watch(follow()))
+                .await
+                .expect("a watcher opens in time")
+                .expect("a watcher opens"),
+        );
+    }
+
+    let error = match tokio::time::timeout(PATIENCE, mania.watch(follow()))
+        .await
+        .expect("the 129th watcher is answered in time")
+    {
+        Err(error) => error,
+        Ok(mut stream) => stream.message().await.expect_err("the 129th watcher"),
+    };
+    rejected(&error, ErrorCode::ResourceExhausted, "calls_exhausted");
+
+    let zosia = zosia_client(&guard);
+    let error = tokio::time::timeout(PATIENCE, zosia.say(say("x")))
+        .await
+        .expect("another identity is answered in time")
+        .expect_err("the guard is full");
+    rejected(&error, ErrorCode::ResourceExhausted, "calls_exhausted");
+
+    drop(watchers.pop());
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        match zosia.say(say("znowu")).await {
+            Ok(_) => break,
+            Err(error) if tokio::time::Instant::now() < deadline => {
+                rejected(&error, ErrorCode::ResourceExhausted, "calls_exhausted");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("a closed watcher frees its call: {error:?}"),
+        }
+    }
+
+    drop(watchers);
+    guard.stop().await;
+    echo.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_are_limited_per_identity_and_in_total() {
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let guard = guard(
+        aura_guard::Settings {
+            max_calls: 4,
+            calls_per_identity: 3,
+            ..settings()
+        },
+        chain,
+        echo.uri(),
+    )
+    .await;
+    let mania = mania_client(&guard);
+    let zosia = zosia_client(&guard);
+
+    let mut watchers = Vec::new();
+    for _ in 0..3 {
+        watchers.push(mania.watch(follow()).await.unwrap());
+    }
+    let error = mania.say(say("x")).await.expect_err("mania is full");
+    rejected(&error, ErrorCode::ResourceExhausted, "calls_exhausted");
+    assert!(
+        error
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("this identity"),
+        "{error:?}"
+    );
+
+    watchers.push(zosia.watch(follow()).await.unwrap());
+    let error = zosia.say(say("x")).await.expect_err("the guard is full");
+    rejected(&error, ErrorCode::ResourceExhausted, "calls_exhausted");
+    assert!(
+        error
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("this guard"),
+        "{error:?}"
+    );
+
+    drop(watchers);
+    guard.stop().await;
+    echo.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_does_not_answer_times_out() {
+    let service = silent_service().await;
+    let guarding = guard(
+        aura_guard::Settings {
+            service_timeout: std::time::Duration::from_millis(200),
+            ..settings()
+        },
+        FakeChain::new(),
+        service.uri(),
+    )
+    .await;
+
+    let answer = tokio::time::timeout(PATIENCE, say_raw(&guarding, BODY, &signed(BODY)))
+        .await
+        .expect("the guard answers in time");
+    refused(&answer, "unavailable", "service_unavailable");
+
+    guarding.stop().await;
+    drop(service);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_is_refused_before_the_chain_and_the_body() {
+    let (chain, echo, guard) = pair().await;
+    let headers = signed(BODY);
+    let first = say_raw(&guard, BODY, &headers).await;
+    assert_eq!(first.status, http::StatusCode::OK, "{:?}", first.body);
+
+    let before = chain.queries();
+    let answer = tokio::time::timeout(
+        PATIENCE,
+        send_request(
+            &guard,
+            http::Method::POST,
+            SAY,
+            "application/json",
+            endless_body(b"{"),
+            &headers,
+        ),
+    )
+    .await
+    .expect("the replay is refused without waiting for the body");
+    refused(&answer, "unauthenticated", "nonce_used");
+    assert_eq!(chain.queries(), before);
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bodies_in_flight_have_a_limit() {
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let guard = std::sync::Arc::new(
+        guard(
+            aura_guard::Settings {
+                max_body_bytes: 64,
+                body_bytes_in_flight: 64,
+                ..settings()
+            },
+            chain.clone(),
+            echo.uri(),
+        )
+        .await,
+    );
+
+    // Pierwsze ciało nie dochodzi i trzyma cały przydział, gdy jego wywołanie przejdzie trzy
+    // pytania łańcucha (tożsamość, odwołanie, usługa).
+    let slow = {
+        let guard = guard.clone();
+        tokio::spawn(async move {
+            send_request(
+                &guard,
+                http::Method::POST,
+                SAY,
+                "application/json",
+                endless_body(b"{"),
+                &signed(BODY),
+            )
+            .await
+        })
+    };
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while chain.queries() < 3 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the slow call never reached its body"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let answer = say_raw(&guard, BODY, &signed(BODY)).await;
+    refused(&answer, "resource_exhausted", "bodies_exhausted");
+
+    slow.abort();
+    let _ = slow.await;
+    let guard = std::sync::Arc::try_unwrap(guard)
+        .ok()
+        .expect("only the test holds the guard");
+    guard.stop().await;
+    echo.stop().await;
+}
+
+/// Podpis wywołania strażnik sprawdza zaraz po delegacji: zły podpis nie kosztuje pytania
+/// o odwołanie.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_call_signature_is_checked_before_the_revocation() {
+    let (chain, echo, guard) = pair().await;
+    let delegation = delegation();
+    let stranger = Signature {
+        key: STRANGER,
+        ..Signature::new()
+    };
+    let headers = vec![
+        ("aura-delegation", call::encode_header(&delegation)),
+        ("aura-signature", stranger.header(SAY, &delegation, BODY)),
+    ];
+    refused(
+        &say_raw(&guard, BODY, &headers).await,
+        "unauthenticated",
+        "signature_invalid",
+    );
+    // Tylko tożsamość z delegacji.
+    assert_eq!(chain.queries(), 1);
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegation_that_ends_while_the_body_arrives_is_refused() {
+    let (_chain, echo, guard) = pair().await;
+    let now = now().seconds;
+    let delegation = delegation_of(1, &MANIA, now - 60, now + 2);
+    let headers = signed_with(&delegation, BODY);
+
+    let answer = send_request(
+        &guard,
+        http::Method::POST,
+        SAY,
+        "application/json",
+        late_body(BODY, std::time::Duration::from_millis(2500)),
+        &headers,
+    )
+    .await;
+    refused(&answer, "unauthenticated", "delegation_expired");
+
+    guard.stop().await;
+    echo.stop().await;
+}

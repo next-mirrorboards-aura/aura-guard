@@ -8,16 +8,23 @@
 //! 2. nagłówki `Aura-Delegation` i `Aura-Signature` (base64 kanoniczny, po jednym);
 //! 3. treść podpisu bez łańcucha i bez kryptografii (`call::screen`): łańcuch, cel równy
 //!    [`Settings::service_identity`], metoda, skrót delegacji, okno czasu;
-//! 4. tożsamość z delegacji na łańcuchu Mirrorboards, delegacja w dwóch etapach (podpis i treść,
-//!    potem odwołanie z łańcucha); każde pytanie łańcucha ma [`Settings::chain_timeout`];
-//! 5. podpis wywołania kluczem z delegacji, na świeżym zegarze;
+//! 4. nonce z treści i numer z delegacji w pamięci nonce, bez zapisu: powtórka nie kosztuje
+//!    łańcucha ani ciała;
+//! 5. tożsamość z delegacji na łańcuchu Mirrorboards (każde pytanie łańcucha ma
+//!    [`Settings::chain_timeout`]), podpis i treść delegacji jej kluczem, zaraz potem podpis
+//!    wywołania kluczem z delegacji; dopiero wtedy pytanie o odwołanie, a po nim, na świeżym
+//!    zegarze, okres delegacji i okno wywołania;
 //! 6. usługa strażnika na łańcuchu: wpis usługi tej instalacji i tego typu;
-//! 7. ciało: najwyżej [`Settings::max_body_bytes`] w czasie [`Settings::body_timeout`], jego
-//!    skrót z podpisu;
-//! 8. pamięć nonce z przydziałem na tożsamość ([`nonces`]);
-//! 9. przekazanie: bez żadnego nagłówka `Aura-*`, `Forwarded`, `X-Forwarded-*` ani nagłówków
-//!    połączenia od dzwoniącego (nazwy z `_` jak z `-`), z trzema nagłówkami dzwoniącego
-//!    i tokenem strażnika (`korea::caller`); ciało bez zmian, odpowiedź strumieniem.
+//! 7. miejsce wywołania w locie ([`calls`]): przydział tożsamości i limit strażnika;
+//! 8. ciało: miejsce w [`Settings::body_bytes_in_flight`], najwyżej [`Settings::max_body_bytes`]
+//!    w czasie [`Settings::body_timeout`], jego skrót z podpisu, potem znów okno wywołania
+//!    i okres delegacji;
+//! 9. pamięć nonce z przydziałem na tożsamość ([`nonces`]);
+//! 10. przekazanie, z otwarciem strumienia w [`Settings::service_timeout`]: bez żadnego
+//!     nagłówka `Aura-*`, `Forwarded`, `X-Forwarded-*` ani nagłówków połączenia od dzwoniącego
+//!     (nazwy z `_` jak z `-`), z trzema nagłówkami dzwoniącego i tokenem strażnika
+//!     (`korea::caller`); ciało bez zmian, odpowiedź strumieniem. Miejsce wywołania wraca, gdy
+//!     odpowiedź się skończy albo klient ją porzuci.
 //!
 //! Odmowę opisuje [`refusal`]: jedna tabela powodów i kodów, odpowiedź w protokole żądania.
 //! Kanał, polityka akcji i providerów, nagrywanie i umowa (FW-182, FW-185) przychodzą później.
@@ -26,12 +33,14 @@ use std::time::Duration;
 
 use korea::caller::GuardToken;
 
+pub mod calls;
 mod check;
 mod guard;
 pub mod ledger;
 pub mod nonces;
 pub mod refusal;
 
+pub use calls::{CALLS_PER_IDENTITY, MAX_CALLS};
 pub use guard::{BoxError, Guard, GuardBody};
 
 /// Najdłuższe ciało żądania: 1 MiB (AF-Q185, P8).
@@ -42,6 +51,13 @@ pub const CHAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Domyślny najdłuższy czas na całe ciało żądania.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Domyślny najdłuższy czas na odpowiedź usługi (nagłówki; strumień trwa potem dowolnie).
+pub const SERVICE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Domyślny limit bajtów ciał w locie całego strażnika: 32 MiB. Każde czytane ciało zajmuje
+/// [`Settings::max_body_bytes`].
+pub const BODY_BYTES_IN_FLIGHT: usize = 32 << 20;
 
 /// Ustawienia strażnika.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,4 +81,12 @@ pub struct Settings {
     pub chain_timeout: Duration,
     /// Najdłuższy czas na całe ciało żądania.
     pub body_timeout: Duration,
+    /// Najdłuższy czas na odpowiedź usługi.
+    pub service_timeout: Duration,
+    /// Limit wywołań w locie całego strażnika; nie większy niż limit strumieni usługi.
+    pub max_calls: usize,
+    /// Przydział wywołań w locie jednej tożsamości.
+    pub calls_per_identity: usize,
+    /// Limit bajtów ciał w locie; nie mniejszy niż [`Settings::max_body_bytes`].
+    pub body_bytes_in_flight: usize,
 }

@@ -1,7 +1,7 @@
 //! Sprawdzenie dzwoniącego (FW-103, FW-182, AF-Q185) w dwóch fazach. [`before_body`]: treść
-//! podpisu bez łańcucha, potem delegacja z łańcucha Mirrorboards w dwóch etapach, podpis
-//! wywołania kluczem z niej i usługa strażnika na łańcuchu. [`after_body`]: skrót ciała i pamięć
-//! nonce.
+//! podpisu i nonce bez łańcucha, potem delegacja z łańcucha Mirrorboards, zaraz po niej podpis
+//! wywołania kluczem z niej, odwołanie i usługa strażnika na łańcuchu. [`after_body`]: skrót
+//! ciała, okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce.
 
 use std::future::Future;
 use std::sync::Mutex;
@@ -27,6 +27,7 @@ pub(crate) struct Pending {
     caller: Caller,
     identity: u64,
     call: VerifiedCall,
+    delegation_ends: Timestamp,
 }
 
 impl Pending {
@@ -34,12 +35,18 @@ impl Pending {
     pub(crate) fn caller(&self) -> &str {
         self.caller.identity()
     }
+
+    /// Numer tożsamości dzwoniącego.
+    pub(crate) fn identity(&self) -> u64 {
+        self.identity
+    }
 }
 
 /// Sprawdza wywołanie `path` o nagłówkach `headers` bez ciała.
 pub(crate) async fn before_body<L: Ledger>(
     settings: &Settings,
     ledger: &L,
+    nonces: &Mutex<Nonces>,
     headers: &HeaderMap,
     path: &str,
 ) -> Result<Pending, Refusal> {
@@ -54,10 +61,21 @@ pub(crate) async fn before_body<L: Ledger>(
 
     // Treść podpisu bez łańcucha i bez kryptografii: zły cel, łańcuch, metoda, delegacja albo
     // czas nie kosztują pytania łańcucha ani sprawdzenia podpisu.
-    call::screen(&signature, &request, &now()).map_err(call_refusal)?;
+    let screened = call::screen(&signature, &request, &now()).map_err(call_refusal)?;
 
     // Numer z delegacji jest niezaufany: mówi tylko, o którą tożsamość zapytać łańcuch.
     let number = delegation::claimed_identity(&delegation).map_err(delegation_refusal)?;
+
+    // Powtórka ważnego wywołania odpada tu, bez łańcucha i ciała. Numer i nonce nie są jeszcze
+    // podpisane, więc pamięć tylko je porównuje; zapis przychodzi na końcu.
+    let used = nonces.lock().expect("the nonce lock is not poisoned").used(
+        number,
+        screened.nonce(),
+        instant(&now()),
+    );
+    if used {
+        return Err(nonce_used());
+    }
     let issuer = ask(settings, ledger.identity_by_number(number))
         .await?
         .ok_or_else(|| {
@@ -77,14 +95,16 @@ pub(crate) async fn before_body<L: Ledger>(
         &now(),
     )
     .map_err(delegation_refusal)?;
+    // Podpis wywołania zaraz po delegacji: zły nie kosztuje pytania o odwołanie.
+    let call = call::verify(&signature, verified.key(), &request, &now()).map_err(call_refusal)?;
     let revocation = ask(settings, ledger.revocation(issuer.number, verified.key())).await?;
 
-    // Zegar po pytaniach łańcucha: odpowiedź mogła przyjść pod koniec okna.
+    // Zegar po pytaniu łańcucha: odpowiedź mogła przyjść pod koniec okna albo delegacji.
     let now = now();
     let authorized = verified
         .unrevoked(revocation, &now)
         .map_err(delegation_refusal)?;
-    let call = call::verify(&signature, authorized.key(), &request, &now).map_err(call_refusal)?;
+    in_window(&call, &now)?;
 
     let service = ask(settings, ledger.identity(&settings.service_identity))
         .await?
@@ -131,10 +151,12 @@ pub(crate) async fn before_body<L: Ledger>(
         caller,
         identity: issuer.number,
         call,
+        delegation_ends: authorized.not_after().clone(),
     })
 }
 
-/// Kończy sprawdzenie ciałem `body`: skrót z podpisu, okno na świeżym zegarze i nonce.
+/// Kończy sprawdzenie ciałem `body`: skrót z podpisu, okno wywołania i okres delegacji na
+/// świeżym zegarze, nonce.
 pub(crate) fn after_body(
     pending: Pending,
     body: &[u8],
@@ -142,21 +164,27 @@ pub(crate) fn after_body(
 ) -> Result<Caller, Refusal> {
     pending.call.check_body(body).map_err(call_refusal)?;
 
-    let now = instant(&now());
-    let expires = instant(&pending.call.expires());
-    if expires < now {
+    let now = now();
+    in_window(&pending.call, &now)?;
+    // Okres delegacji jest prawostronnie otwarty: `[not_before, not_after)`.
+    if instant(&now) >= instant(&pending.delegation_ends) {
         return Err(Refusal::new(
-            Reason::TimeOutsideWindow,
-            "the window of the call ended while its body arrived",
+            Reason::DelegationExpired,
+            "the delegation ended while the body arrived",
         ));
     }
 
     nonces
         .lock()
         .expect("the nonce lock is not poisoned")
-        .remember(pending.identity, pending.call.nonce(), expires, now)
+        .remember(
+            pending.identity,
+            pending.call.nonce(),
+            instant(&pending.call.expires()),
+            instant(&now),
+        )
         .map_err(|error| match error {
-            NonceError::Used => Refusal::new(Reason::NonceUsed, "the nonce was used"),
+            NonceError::Used => nonce_used(),
             NonceError::Full => Refusal::new(
                 Reason::NonceMemoryFull,
                 "the identity has too many calls in the window",
@@ -164,6 +192,21 @@ pub(crate) fn after_body(
         })?;
 
     Ok(pending.caller)
+}
+
+/// Okno wywołania trwa jeszcze w chwili `now` (włącznie z jego końcem).
+fn in_window(call: &VerifiedCall, now: &Timestamp) -> Result<(), Refusal> {
+    if instant(&call.expires()) < instant(now) {
+        return Err(Refusal::new(
+            Reason::TimeOutsideWindow,
+            "the window of the call ended during the checks",
+        ));
+    }
+    Ok(())
+}
+
+fn nonce_used() -> Refusal {
+    Refusal::new(Reason::NonceUsed, "the nonce was used")
 }
 
 /// Pytanie łańcucha z limitem czasu.
