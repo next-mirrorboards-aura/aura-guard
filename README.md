@@ -96,7 +96,7 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia Connect (nagłówki odpowiedzi usługi); domyślnie `10s` |
 | `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na każde inne wywołanie, czyli całą akcję; domyślnie `5m` |
 | `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `128` |
-| `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości; domyślnie `32` |
+| `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS` (inaczej strażnik nie wstaje i mówi dlaczego); domyślnie `32` |
 
 Sonda zdrowia `grpc.health.v1.Health` odpowiada strażnik, bez podpisu. Na localnecie strażnika
 uruchamia `axmx` i losuje token przy każdym `up`.

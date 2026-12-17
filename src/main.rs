@@ -65,6 +65,10 @@ async fn main() -> ExitCode {
             .parse()
             .expect("a socket address makes a URI")
     };
+    if let Err(error) = limits(&envelope) {
+        eprintln!("aura-guard: {error}");
+        return ExitCode::FAILURE;
+    }
     let settings = Settings {
         chain_id: envelope.chain_id,
         installation: envelope.installation,
@@ -95,5 +99,51 @@ async fn main() -> ExitCode {
             eprintln!("aura-guard: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Limity koperty, których nie sprawdza sam typ pola: przydział tożsamości mieści się w limicie
+/// strażnika (przegląd K8), inaczej strażnik nie wstaje z jasnym błędem zamiast paniki.
+fn limits(envelope: &GuardEnvelope) -> Result<(), String> {
+    if envelope.calls_per_identity > envelope.max_calls {
+        return Err(format!(
+            "AURA_GUARD_CALLS_PER_IDENTITY ({}) is greater than AURA_GUARD_MAX_CALLS ({})",
+            envelope.calls_per_identity, envelope.max_calls
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use korea::envelope::{Envelope as _, Variables};
+
+    use super::{GuardEnvelope, limits};
+
+    fn envelope(max_calls: &str, calls_per_identity: &str) -> GuardEnvelope {
+        GuardEnvelope::read(&Variables::from_pairs([
+            ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
+            ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
+            ("AURA_GUARD_INSTALLATION", "aura-test"),
+            ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+            ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+            ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+            ("AURA_GUARD_MAX_CALLS", max_calls),
+            ("AURA_GUARD_CALLS_PER_IDENTITY", calls_per_identity),
+        ]))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_share_of_an_identity_fits_in_the_limit_of_the_guard() {
+        assert_eq!(limits(&envelope("32", "32")), Ok(()));
+        assert_eq!(limits(&envelope("128", "32")), Ok(()));
+        assert_eq!(
+            limits(&envelope("32", "33")),
+            Err(
+                "AURA_GUARD_CALLS_PER_IDENTITY (33) is greater than AURA_GUARD_MAX_CALLS (32)"
+                    .to_owned()
+            )
+        );
     }
 }
