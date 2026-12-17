@@ -48,24 +48,11 @@ async fn a_signed_call_passes_over_every_protocol_and_echo_sees_the_caller() {
     for protocol in [Protocol::Grpc, Protocol::GrpcWeb, Protocol::Connect] {
         let config = ClientConfig::new(guard.uri()).with_protocol(protocol);
         let said = if protocol == Protocol::Grpc {
-            let client = EchoClient::new(
-                Signing {
-                    inner: connection.clone(),
-                    delegation: delegation(),
-                    extra: HeaderMap::new(),
-                },
-                config,
-            );
+            let client = EchoClient::new(Signing::new(connection.clone(), delegation()), config);
             client.say(say("dzień dobry")).await.unwrap().into_owned()
         } else {
-            let client = EchoClient::new(
-                Signing {
-                    inner: HttpClient::plaintext(),
-                    delegation: delegation(),
-                    extra: HeaderMap::new(),
-                },
-                config,
-            );
+            let client =
+                EchoClient::new(Signing::new(HttpClient::plaintext(), delegation()), config);
             client.say(say("dzień dobry")).await.unwrap().into_owned()
         };
         count += 1;
@@ -75,11 +62,7 @@ async fn a_signed_call_passes_over_every_protocol_and_echo_sees_the_caller() {
     }
 
     let client = EchoClient::new(
-        Signing {
-            inner: connection,
-            delegation: delegation(),
-            extra: HeaderMap::new(),
-        },
+        Signing::new(connection, delegation()),
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Grpc),
     );
     let mut history = client.watch(WatchRequest::default()).await.unwrap();
@@ -105,11 +88,7 @@ async fn a_signed_call_passes_over_every_protocol_and_echo_sees_the_caller() {
 async fn watch_follow_streams_through_the_guard() {
     let (_chain, echo, guard) = pair().await;
     let client = EchoClient::new(
-        Signing {
-            inner: HttpClient::plaintext(),
-            delegation: delegation(),
-            extra: HeaderMap::new(),
-        },
+        Signing::new(HttpClient::plaintext(), delegation()),
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
     );
     let mut follow = client
@@ -151,9 +130,8 @@ async fn caller_headers_from_the_client_are_replaced() {
     extra.insert("aura-caller-anything", "x".parse().unwrap());
     let client = EchoClient::new(
         Signing {
-            inner: HttpClient::plaintext(),
-            delegation: delegation(),
             extra,
+            ..Signing::new(HttpClient::plaintext(), delegation())
         },
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
     );

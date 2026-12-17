@@ -68,3 +68,12 @@ uruchamia `axmx`.
 obejmują przejście w gRPC, gRPC-Web i Connect, `watch --follow` przez strażnika, każdą odmowę,
 podmienione nagłówki `Aura-*`, kolejność odmów względem pamięci nonce i kształt odmowy
 na drucie.
+
+Test na localnecie: tożsamość i jej usługa `<nazwa>/echo` na łańcuchu Mirrorboards, delegacja
+klucza urządzenia, `Say` i `Watch` przez strażnika z dzwoniącym w echo, odmowy bez podpisu,
+z cudzym celem i po odwołaniu klucza:
+
+```
+axmx localnet up
+cargo test -p aura-guard --test localnet -- --ignored
+```

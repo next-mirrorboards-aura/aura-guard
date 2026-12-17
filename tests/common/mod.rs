@@ -243,12 +243,30 @@ impl Signature {
     }
 }
 
-/// Transport, który podpisuje każde wywołanie jak `x`: świeży nonce i czas, cel `TARGET`.
+/// Transport, który podpisuje każde wywołanie jak `x`: świeży nonce i czas, cel `target`,
+/// klucz urządzenia `key`.
 #[derive(Clone)]
 pub struct Signing<T> {
     pub inner: T,
     pub delegation: Vec<u8>,
+    pub chain_id: String,
+    pub target: String,
+    pub key: [u8; 32],
     pub extra: HeaderMap,
+}
+
+impl<T> Signing<T> {
+    /// Podpis łańcuchem `CHAIN_ID`, celem `TARGET` i kluczem `DEVICE` atrapy.
+    pub fn new(inner: T, delegation: Vec<u8>) -> Self {
+        Self {
+            inner,
+            delegation,
+            chain_id: CHAIN_ID.to_owned(),
+            target: TARGET.to_owned(),
+            key: DEVICE,
+            extra: HeaderMap::new(),
+        }
+    }
 }
 
 impl<T: ClientTransport> ClientTransport for Signing<T> {
@@ -262,10 +280,16 @@ impl<T: ClientTransport> ClientTransport for Signing<T> {
         let inner = self.inner.clone();
         let delegation = self.delegation.clone();
         let extra = self.extra.clone();
+        let signature = Signature {
+            chain_id: self.chain_id.clone(),
+            target: self.target.clone(),
+            key: self.key,
+            ..Signature::new()
+        };
         Box::pin(async move {
             let (mut parts, body) = request.into_parts();
             let body = body.collect().await.expect("the request body").to_bytes();
-            let signature = Signature::new().header(parts.uri.path(), &body);
+            let signature = signature.header(parts.uri.path(), &body);
             parts.headers.insert(
                 "aura-delegation",
                 HeaderValue::from_str(&call::encode_header(&delegation)).unwrap(),

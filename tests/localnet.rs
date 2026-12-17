@@ -1,0 +1,287 @@
+//! Podpisane wywołanie echo przez strażnika na localnecie z `axmx localnet up` (AF-Q185):
+//! tożsamość i jej usługa `<nazwa>/echo` na łańcuchu Mirrorboards, delegacja klucza urządzenia,
+//! `Say` i `Watch` przez strażnika. Wymaga działającego localnetu na domyślnych portach, więc
+//! uruchamia się jawnie:
+//!
+//! ```text
+//! axmx localnet up
+//! cargo test -p aura-guard --test localnet -- --ignored
+//! ```
+//!
+//! Nazwy i klucze są losowe, więc test można powtarzać na tym samym łańcuchu.
+
+mod common;
+
+use std::time::Duration;
+
+use buffa_types::google::protobuf::Timestamp;
+use common::{ECHO, Signing, public};
+use connectrpc::client::{ClientConfig, Http2Connection, HttpClient, SharedHttp2Connection};
+use connectrpc::{ErrorCode, Protocol};
+use mirrorboards_chain_sdk::chain::Chain;
+use mirrorboards_chain_sdk::delegation;
+use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
+    DelegationContent, DelegationKind, MsgCreateIdentityRequest, MsgCreateOwnedIdentityRequest,
+    MsgRevokeDelegationRequest, MsgSetServiceRequest, PublicService, Service,
+};
+use mirrorboards_chain_sdk::{address, gas, tx};
+use xboards_echo_api::{EchoClient, SayRequest, WatchRequest};
+
+const CHAIN_ID: &str = "mirrorboards-localnet";
+const INSTALLATION: &str = "aura-localnet";
+const CHAIN: &str = "http://127.0.0.1:9090";
+const GUARD: &str = "http://127.0.0.1:8090";
+
+fn random_key() -> [u8; 32] {
+    loop {
+        let mut key = [0u8; 32];
+        getrandom::fill(&mut key).unwrap();
+        if k256::ecdsa::SigningKey::from_slice(&key).is_ok() {
+            return key;
+        }
+    }
+}
+
+/// Losowa nazwa najwyższego poziomu: `g` i 12 znaków szesnastkowych.
+fn random_name() -> String {
+    let mut bytes = [0u8; 6];
+    getrandom::fill(&mut bytes).unwrap();
+    bytes
+        .iter()
+        .fold("g".to_owned(), |name, byte| format!("{name}{byte:02x}"))
+}
+
+async fn chain() -> Chain<SharedHttp2Connection> {
+    let uri: http::Uri = CHAIN.parse().unwrap();
+    let connection = Http2Connection::connect_plaintext(uri.clone())
+        .await
+        .expect("localnet gRPC answers")
+        .shared(4);
+    Chain::new(
+        connection,
+        ClientConfig::new(uri).with_protocol(Protocol::Grpc),
+    )
+}
+
+/// Wysyła transakcję z wiadomością `message` podpisaną kluczem `private` i czeka na blok.
+async fn send(
+    chain: &Chain<SharedHttp2Connection>,
+    private: &[u8; 32],
+    message: buffa_types::google::protobuf::Any,
+) {
+    let key = public(private);
+    let signer = address::of_key(&key).unwrap();
+    // Nowy klucz nie ma jeszcze konta: podpisuje z numerem 0 i sekwencją 0.
+    let (number, sequence) = chain
+        .account(&signer)
+        .await
+        .unwrap()
+        .map_or((0, 0), |account| (account.number, account.sequence));
+    let signed = tx::prepare(
+        CHAIN_ID,
+        vec![message],
+        tx::Signer {
+            public_key: &key,
+            account_number: number,
+            sequence,
+        },
+        gas::IDENTITY_GAS_LIMIT,
+    )
+    .sign(private)
+    .unwrap();
+    let hash = chain.broadcast(signed).await.unwrap();
+    for _ in 0..120 {
+        if chain.included(&hash).await.unwrap().is_some() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the transaction {hash} is not in a block after 30 s");
+}
+
+fn echo(signing: Signing<HttpClient>) -> EchoClient<Signing<HttpClient>> {
+    EchoClient::new(
+        signing,
+        ClientConfig::new(GUARD.parse().unwrap()).with_protocol(Protocol::Connect),
+    )
+}
+
+fn say(text: &str) -> SayRequest {
+    SayRequest {
+        text: text.to_owned(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs `axmx localnet up` on this computer"]
+async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
+    let chain = chain().await;
+    let identity_key = random_key();
+    let device = random_key();
+    let top = random_name();
+    let target = format!("{top}/echo");
+    let signer = address::of_key(&public(&identity_key)).unwrap();
+
+    send(
+        &chain,
+        &identity_key,
+        tx::message(&MsgCreateIdentityRequest {
+            signer: signer.clone(),
+            name: top.clone(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    send(
+        &chain,
+        &identity_key,
+        tx::message(&MsgCreateOwnedIdentityRequest {
+            signer: signer.clone(),
+            owner: top.clone(),
+            label: "echo".to_owned(),
+            key: public(&random_key()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    send(
+        &chain,
+        &identity_key,
+        tx::message(&MsgSetServiceRequest {
+            signer: signer.clone(),
+            name: target.clone(),
+            service: Service {
+                entry: Some(
+                    PublicService {
+                        installation: INSTALLATION.to_owned(),
+                        r#type: ECHO.to_owned(),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    let identity = chain
+        .identity(&top)
+        .await
+        .unwrap()
+        .expect("the identity is on the chain");
+    let now = common::now().seconds;
+    let delegation = delegation::sign(
+        &DelegationContent {
+            chain_id: CHAIN_ID.to_owned(),
+            identity: identity.number,
+            kind: DelegationKind::DELEGATION_KIND_CLIENT.into(),
+            key: public(&device),
+            not_before: Timestamp {
+                seconds: now - 300,
+                ..Default::default()
+            }
+            .into(),
+            not_after: Timestamp {
+                seconds: now + 3600,
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        },
+        &identity_key,
+    )
+    .unwrap();
+    let signing = Signing {
+        chain_id: CHAIN_ID.to_owned(),
+        target: target.clone(),
+        key: device,
+        ..Signing::new(HttpClient::plaintext(), delegation)
+    };
+
+    // Say przez strażnika: echo zapisuje dzwoniącego z nagłówków strażnika.
+    let said = echo(signing.clone())
+        .say(say("dzień dobry"))
+        .await
+        .expect("the guard lets a signed call through")
+        .into_owned();
+    let said = said.said.as_option().cloned().unwrap();
+    assert_eq!(
+        (said.text.as_str(), said.caller.as_str()),
+        ("dzień dobry", top.as_str())
+    );
+
+    let mut history = echo(signing.clone())
+        .watch(WatchRequest::default())
+        .await
+        .unwrap();
+    let mut mine = 0;
+    while let Some(message) = tokio::time::timeout(Duration::from_secs(10), history.message())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        let message = message.to_owned_message();
+        let entry = message.said.as_option().unwrap();
+        if entry.number == said.number {
+            assert_eq!(entry.caller, top);
+            mine += 1;
+        }
+    }
+    assert_eq!(mine, 1);
+
+    // Bez podpisu i z celem, który nie jest usługą tej instalacji, strażnik odmawia.
+    let unsigned = EchoClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(GUARD.parse().unwrap()).with_protocol(Protocol::Connect),
+    );
+    let error = unsigned.say(say("x")).await.expect_err("an unsigned call");
+    assert_eq!(error.code, ErrorCode::Unauthenticated);
+
+    let elsewhere = Signing {
+        target: top.clone(),
+        ..signing.clone()
+    };
+    let error = echo(elsewhere)
+        .say(say("x"))
+        .await
+        .expect_err("another target");
+    assert_eq!(error.code, ErrorCode::PermissionDenied, "{error:?}");
+    assert!(
+        error
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("target_not_here: "),
+        "{error:?}"
+    );
+
+    // Odwołany klucz urządzenia nie przechodzi już przez strażnika.
+    send(
+        &chain,
+        &identity_key,
+        tx::message(&MsgRevokeDelegationRequest {
+            signer,
+            name: top.clone(),
+            key: public(&device),
+            ..Default::default()
+        }),
+    )
+    .await;
+    let error = echo(signing)
+        .say(say("x"))
+        .await
+        .expect_err("a revoked key");
+    assert_eq!(error.code, ErrorCode::Unauthenticated, "{error:?}");
+    assert!(
+        error
+            .message
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("delegation_revoked: "),
+        "{error:?}"
+    );
+}
