@@ -77,3 +77,7 @@ z cudzym celem i po odwołaniu klucza:
 axmx localnet up
 cargo test -p aura-guard --test localnet -- --ignored
 ```
+
+Na innych portach niż domyślne: `AXMX_E2E_PORTS=<pierwszy>-<ostatni>` (osiem portów w kolejności
+flag `axmx localnet up`, jak w testach e2e axmx); test bierze z niego gRPC Mirrorboards (trzeci)
+i strażnika (siódmy).

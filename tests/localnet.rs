@@ -1,12 +1,15 @@
 //! Podpisane wywołanie echo przez strażnika na localnecie z `axmx localnet up` (AF-Q185):
 //! tożsamość i jej usługa `<nazwa>/echo` na łańcuchu Mirrorboards, delegacja klucza urządzenia,
-//! `Say` i `Watch` przez strażnika. Wymaga działającego localnetu na domyślnych portach, więc
-//! uruchamia się jawnie:
+//! `Say` i `Watch` przez strażnika. Wymaga działającego localnetu, więc uruchamia się jawnie:
 //!
 //! ```text
 //! axmx localnet up
 //! cargo test -p aura-guard --test localnet -- --ignored
 //! ```
+//!
+//! Porty: domyślne porty `axmx localnet up`, albo `AXMX_E2E_PORTS` jak w testach e2e axmx
+//! (zakres `pierwszy-ostatni` ośmiu portów w kolejności flag `up`: mirrorboards P2P, RPC, gRPC,
+//! aura P2P, RPC, gRPC, strażnik, echo); test bierze z niego gRPC Mirrorboards i strażnika.
 //!
 //! Nazwy i klucze są losowe, więc test można powtarzać na tym samym łańcuchu.
 
@@ -29,8 +32,24 @@ use xboards_echo_api::{EchoClient, SayRequest, WatchRequest};
 
 const CHAIN_ID: &str = "mirrorboards-localnet";
 const INSTALLATION: &str = "aura-localnet";
-const CHAIN: &str = "http://127.0.0.1:9090";
-const GUARD: &str = "http://127.0.0.1:8090";
+
+/// Adresy gRPC łańcucha Mirrorboards i strażnika: z `AXMX_E2E_PORTS` albo domyślne.
+fn addresses() -> (http::Uri, http::Uri) {
+    let (chain, guard) = match std::env::var("AXMX_E2E_PORTS") {
+        Ok(range) => {
+            let (first, last) = range
+                .split_once('-')
+                .expect("AXMX_E2E_PORTS is a range first-last");
+            let first: u16 = first.parse().expect("AXMX_E2E_PORTS starts with a port");
+            let last: u16 = last.parse().expect("AXMX_E2E_PORTS ends with a port");
+            assert_eq!(last - first + 1, 8, "AXMX_E2E_PORTS has exactly 8 ports");
+            (first + 2, first + 6)
+        }
+        Err(_) => (9090, 8090),
+    };
+    let uri = |port: u16| format!("http://127.0.0.1:{port}").parse().unwrap();
+    (uri(chain), uri(guard))
+}
 
 fn random_key() -> [u8; 32] {
     loop {
@@ -52,7 +71,7 @@ fn random_name() -> String {
 }
 
 async fn chain() -> Chain<SharedHttp2Connection> {
-    let uri: http::Uri = CHAIN.parse().unwrap();
+    let (uri, _) = addresses();
     let connection = Http2Connection::connect_plaintext(uri.clone())
         .await
         .expect("localnet gRPC answers")
@@ -102,7 +121,7 @@ async fn send(
 fn echo(signing: Signing<HttpClient>) -> EchoClient<Signing<HttpClient>> {
     EchoClient::new(
         signing,
-        ClientConfig::new(GUARD.parse().unwrap()).with_protocol(Protocol::Connect),
+        ClientConfig::new(addresses().1).with_protocol(Protocol::Connect),
     )
 }
 
@@ -236,7 +255,7 @@ async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
     // Bez podpisu i z celem, który nie jest usługą tej instalacji, strażnik odmawia.
     let unsigned = EchoClient::new(
         HttpClient::plaintext(),
-        ClientConfig::new(GUARD.parse().unwrap()).with_protocol(Protocol::Connect),
+        ClientConfig::new(addresses().1).with_protocol(Protocol::Connect),
     );
     let error = unsigned.say(say("x")).await.expect_err("an unsigned call");
     assert_eq!(error.code, ErrorCode::Unauthenticated);
