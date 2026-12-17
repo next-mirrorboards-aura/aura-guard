@@ -23,22 +23,33 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    wywołania kluczem z delegacji, dopiero wtedy pyta o odwołanie; po nim, na świeżym zegarze,
    jeszcze okres delegacji i okno wywołania. Każde pytanie łańcucha ma limit czasu
    (`AURA_GUARD_CHAIN_TIMEOUT`).
-6. Usługa strażnika na łańcuchu: publiczny wpis usługi tej instalacji i tego typu.
+6. Usługa strażnika na łańcuchu: publiczny wpis usługi tej instalacji i tego typu. Odpowiedź
+   węzła o innej tożsamości, niż o którą strażnik pytał (inny numer z delegacji, inna nazwa
+   usługi), to `chain_unavailable`: łańcuchowi nie można wtedy wierzyć.
 7. Miejsce wywołania w locie: przydział tożsamości (`AURA_GUARD_CALLS_PER_IDENTITY`) i limit
    strażnika (`AURA_GUARD_MAX_CALLS`). Bez miejsca odmowa od razu (`calls_exhausted`), zamiast
    kolejki do usługi. Miejsce trzyma czytanie ciała, przekazanie i cała odpowiedź, także
    strumień `watch --follow`; wraca, gdy odpowiedź się skończy albo klient ją porzuci. Limit
    strażnika nie może być większy niż limit strumieni usługi na połączeniu strażnika
    (`KOREA_SERVER_MAX_STREAMS` usługi): strażnik ma do niej jedno połączenie HTTP/2.
-8. Ciało: miejsce w limicie 32 MiB ciał w locie (każde czytane ciało zajmuje 1 MiB; bez miejsca
-   `bodies_exhausted`), najwyżej 1 MiB w czasie `AURA_GUARD_BODY_TIMEOUT`, w buforze;
+8. Ciało: przed czytaniem strażnik rezerwuje jego bajty, tyle, ile zapowiada `Content-Length`,
+   a bez niego 1 MiB (`Content-Length` ponad 1 MiB to od razu `body_too_large`). Rezerwacja
+   mieści się w przydziale tożsamości (8 MiB) i w limicie strażnika (32 MiB); bez miejsca
+   `bodies_exhausted`, więc jedna tożsamość z wolnymi ciałami nie blokuje innych. Bajty wracają,
+   gdy usługa weźmie ciało, a nie dopiero z jej odpowiedzią. Ciało ma najwyżej zarezerwowane
+   bajty i dochodzi w czasie `AURA_GUARD_BODY_TIMEOUT`, w buforze;
    strumienie od klienta i dwukierunkowe nie przechodzą. Jego SHA-256 musi się zgadzać
    z podpisem, a okno podpisu i okres delegacji nie mogą się skończyć, zanim ciało dojdzie.
 9. Pamięć nonce: numer tożsamości i nonce raz w oknie (włącznie z jego końcem). Każda tożsamość
    ma przydział 4096 żywych wpisów; pełny odmawia tylko jej, nie zapomina. Wpisy po terminie
    wypadają z kolejki wygasania przy kolejnych zapisach, bez przeglądania całej pamięci.
    Restart zapomina wszystko.
-10. Przekazanie przez h2c, z odpowiedzią usługi (nagłówkami) w `AURA_GUARD_SERVICE_TIMEOUT`.
+10. Przekazanie przez h2c, z odpowiedzią usługi (nagłówkami) w limicie czasu. Strumień Connect
+    (typ treści `application/connect+…`) ma `AURA_GUARD_STREAM_TIMEOUT`: usługa otwiera
+    strumień od razu, a potem trwa on dowolnie. Każde inne wywołanie ma
+    `AURA_GUARD_UNARY_TIMEOUT`: w Connect i gRPC nagłówki odpowiedzi bez strumienia przychodzą
+    z całą odpowiedzią, więc to limit całej akcji. W gRPC i gRPC-Web nagłówki nie mówią, czy
+    akcja jest strumieniem, a strażnik nie zna akcji, więc dostają limit unary.
     Strażnik usuwa nagłówki połączenia (także nazwane w `Connection`), `Forwarded`, każdy
     `X-Forwarded-*` i każdy `Aura-*` od dzwoniącego; nazwę z `_` traktuje jak z `-`. Dopisuje
     `Aura-Caller-Identity`, `Aura-Caller-Namespace`, `Aura-Caller-Delegation`
@@ -82,7 +93,8 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
-| `AURA_GUARD_SERVICE_TIMEOUT` | limit czasu na odpowiedź usługi (nagłówki); domyślnie `10s` |
+| `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia Connect (nagłówki odpowiedzi usługi); domyślnie `10s` |
+| `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na każde inne wywołanie, czyli całą akcję; domyślnie `5m` |
 | `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `128` |
 | `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości; domyślnie `32` |
 
@@ -91,7 +103,7 @@ uruchamia `axmx` i losuje token przy każdym `up`.
 
 ## Układ
 
-- `src/calls.rs`: wywołania w locie.
+- `src/quota.rs`: przydziały w locie (wywołania i bajty ciał) na tożsamość i dla strażnika.
 - `src/check.rs`: sprawdzenie dzwoniącego.
 - `src/guard.rs`: serwis `tower_service::Service` dla `korea::server::run_http`, przekazanie.
 - `src/ledger.rs`: odczyty łańcucha Mirrorboards (cecha `Ledger`, węzeł gRPC `Node`).

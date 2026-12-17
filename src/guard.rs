@@ -7,18 +7,17 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
-use connectrpc::client::{ClientTransport, Http2Connection, SharedHttp2Connection, full_body};
+use connectrpc::client::{ClientBody, ClientTransport, Http2Connection, SharedHttp2Connection};
 use http::header::{self, HeaderMap, HeaderName};
 use http::{Method, Request, Response, Uri, Version};
 use http_body_util::combinators::UnsyncBoxBody;
-use http_body_util::{BodyExt, Limited};
-use tokio::sync::Semaphore;
+use http_body_util::{BodyExt, Full, Limited};
 
 use crate::Settings;
-use crate::calls::{Calls, Slot};
 use crate::check;
 use crate::ledger::Ledger;
 use crate::nonces::Nonces;
+use crate::quota::{Quota, QuotaError, Share};
 use crate::refusal::{Reason, Refusal};
 
 /// Błąd ciała odpowiedzi.
@@ -70,8 +69,8 @@ struct Inner<L> {
     settings: Settings,
     ledger: L,
     nonces: Mutex<Nonces>,
-    calls: Calls,
-    bodies: Arc<Semaphore>,
+    calls: Quota,
+    bodies: Quota,
     service: SharedHttp2Connection,
     service_uri: Uri,
 }
@@ -81,18 +80,22 @@ impl<L: Ledger> Guard<L> {
     ///
     /// # Panics
     ///
-    /// Gdy jedno ciało nie mieści się w limicie bajtów ciał w locie.
+    /// Gdy jedno ciało nie mieści się w przydziale bajtów ciał tożsamości albo przydział
+    /// tożsamości (wywołań albo bajtów) w limicie strażnika.
     pub fn new(settings: Settings, ledger: L, service: Uri) -> Self {
         assert!(
-            settings.max_body_bytes <= settings.body_bytes_in_flight,
-            "a body must fit in the bytes of bodies in flight"
+            settings.max_body_bytes <= settings.body_bytes_per_identity,
+            "a body must fit in the body bytes of one identity"
         );
         let connection = Http2Connection::lazy_plaintext(service.clone()).shared(64);
         Self {
             inner: Arc::new(Inner {
                 nonces: Mutex::new(Nonces::new(settings.nonces_per_identity)),
-                calls: Calls::new(settings.max_calls, settings.calls_per_identity),
-                bodies: Arc::new(Semaphore::new(settings.body_bytes_in_flight)),
+                calls: Quota::new(settings.max_calls, settings.calls_per_identity),
+                bodies: Quota::new(
+                    settings.body_bytes_in_flight,
+                    settings.body_bytes_per_identity,
+                ),
                 settings,
                 ledger,
                 service: connection,
@@ -170,23 +173,45 @@ impl<L: Ledger> Inner<L> {
         .await?;
 
         // Miejsce wywołania przed ciałem: trzyma je czytanie ciała, przekazanie i cała odpowiedź.
-        let slot = self
-            .calls
-            .take(pending.identity())
-            .map_err(|error| Refusal::new(Reason::CallsExhausted, error.to_string()))?;
+        let slot = self.calls.take(pending.identity(), 1).map_err(|error| {
+            Refusal::new(
+                Reason::CallsExhausted,
+                match error {
+                    QuotaError::Identity => "this identity has too many calls in flight",
+                    QuotaError::Total => "this guard has too many calls in flight",
+                },
+            )
+        })?;
 
+        // Bajty ciała przed ciałem: tyle, ile zapowiada `Content-Length`, a bez niego najwięcej,
+        // ile wolno (przegląd K8, B1). Wracają, gdy usługa weźmie ciało.
         let max = self.settings.max_body_bytes;
-        let reserved = Arc::clone(&self.bodies)
-            .try_acquire_many_owned(u32::try_from(max).expect("the body limit fits in u32"))
-            .map_err(|_| {
+        let length = content_length(&parts.headers);
+        let limit = match length {
+            Some(length) if length > max => {
+                return Err(Refusal::new(
+                    Reason::BodyTooLarge,
+                    format!("the body has more than {max} bytes"),
+                ));
+            }
+            Some(length) => length,
+            None => max,
+        };
+        let reserved = self
+            .bodies
+            .take(pending.identity(), limit)
+            .map_err(|error| {
                 Refusal::new(
                     Reason::BodiesExhausted,
-                    "this guard has too many bodies in flight",
+                    match error {
+                        QuotaError::Identity => "this identity has too many body bytes in flight",
+                        QuotaError::Total => "this guard has too many body bytes in flight",
+                    },
                 )
             })?;
         let body = tokio::time::timeout(
             self.settings.body_timeout,
-            Limited::new(body, max).collect(),
+            Limited::new(body, limit).collect(),
         )
         .await
         .map_err(|_| Refusal::new(Reason::BodyTooSlow, "the body did not arrive in time"))?
@@ -194,7 +219,10 @@ impl<L: Ledger> Inner<L> {
             if error.is::<http_body_util::LengthLimitError>() {
                 Refusal::new(
                     Reason::BodyTooLarge,
-                    format!("the body has more than {max} bytes"),
+                    match length {
+                        Some(_) => "the body is longer than its Content-Length".to_owned(),
+                        None => format!("the body has more than {max} bytes"),
+                    },
                 )
             } else {
                 Refusal::new(Reason::BodyUnreadable, "the body could not be read")
@@ -220,7 +248,12 @@ impl<L: Ledger> Inner<L> {
             .path_and_query(path.as_str())
             .build()
             .expect("the path of a request makes a URI");
-        let mut forwarded = Request::new(full_body(body));
+        let timeout = if streams(&headers) {
+            self.settings.stream_timeout
+        } else {
+            self.settings.unary_timeout
+        };
+        let mut forwarded = Request::new(forwarded_body(body, reserved));
         *forwarded.method_mut() = parts.method;
         *forwarded.uri_mut() = uri;
         *forwarded.version_mut() = Version::HTTP_2;
@@ -232,18 +265,16 @@ impl<L: Ledger> Inner<L> {
                 "the service behind the guard did not answer",
             )
         };
-        let response =
-            tokio::time::timeout(self.settings.service_timeout, self.service.send(forwarded))
-                .await
-                .map_err(|_| {
-                    tracing::warn!("the service behind the guard did not answer in time");
-                    unavailable()
-                })?
-                .map_err(|error| {
-                    tracing::warn!(%error, "the service behind the guard did not answer");
-                    unavailable()
-                })?;
-        drop(reserved);
+        let response = tokio::time::timeout(timeout, self.service.send(forwarded))
+            .await
+            .map_err(|_| {
+                tracing::warn!("the service behind the guard did not answer in time");
+                unavailable()
+            })?
+            .map_err(|error| {
+                tracing::warn!(%error, "the service behind the guard did not answer");
+                unavailable()
+            })?;
         tracing::debug!(caller = identity, path, "forwarded");
 
         let (mut parts, body) = response.into_parts();
@@ -258,10 +289,80 @@ impl<L: Ledger> Inner<L> {
     }
 }
 
+/// `Content-Length` żądania: dokładnie jeden, liczba dziesiętna. HTTP/2 pilnuje, by ciało
+/// miało tyle bajtów; bez niego (albo z niepoprawnym, którego HTTP/2 i tak nie przepuści)
+/// strażnik liczy najwięcej, ile wolno.
+fn content_length(headers: &HeaderMap) -> Option<usize> {
+    let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let text = value.to_str().ok()?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// Wywołanie otwiera strumień Connect (typ treści `application/connect+…`). W gRPC i gRPC-Web
+/// nagłówki nie mówią, czy akcja jest strumieniem, a strażnik nie zna akcji, więc daje im limit
+/// wywołania bez strumienia: dłuższy, ale nigdy nie tnie poprawnej akcji (przegląd K8, B2).
+fn streams(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .get(..CONNECT_STREAM.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(CONNECT_STREAM))
+        })
+}
+
+/// Przedrostek typu treści strumienia Connect.
+const CONNECT_STREAM: &str = "application/connect+";
+
+/// Ciało dla usługi, które trzyma bajty ciała w przydziale, aż zniknie: połączenie HTTP/2
+/// porzuca je, gdy wyśle ostatnią ramkę, czyli gdy usługa ma ciało, a nie dopiero z jej
+/// odpowiedzią.
+fn forwarded_body(body: Bytes, share: Share) -> ClientBody {
+    Reserved {
+        body: Full::new(body),
+        _share: share,
+    }
+    .map_err(|never| match never {})
+    .boxed()
+}
+
+struct Reserved {
+    body: Full<Bytes>,
+    _share: Share,
+}
+
+impl http_body::Body for Reserved {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
+        Pin::new(&mut self.body).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
 /// Ciało odpowiedzi, które trzyma miejsce wywołania, aż się skończy albo zniknie.
 struct Held {
     body: GuardBody,
-    _slot: Slot,
+    _slot: Share,
 }
 
 impl http_body::Body for Held {
@@ -324,7 +425,7 @@ fn strip(headers: &mut HeaderMap) {
 mod tests {
     use http::{HeaderMap, HeaderName, HeaderValue};
 
-    use super::strip;
+    use super::{content_length, streams, strip};
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -370,5 +471,62 @@ mod tests {
         let mut map = headers(&[("te", "gzip")]);
         strip(&mut map);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn content_length_is_one_decimal_number() {
+        assert_eq!(
+            content_length(&headers(&[("content-length", "10")])),
+            Some(10)
+        );
+        assert_eq!(
+            content_length(&headers(&[("content-length", "0")])),
+            Some(0)
+        );
+        assert_eq!(content_length(&headers(&[])), None);
+        for bad in [
+            "",
+            "+10",
+            "-1",
+            "1e3",
+            " 10",
+            "0x10",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(
+                content_length(&headers(&[("content-length", bad)])),
+                None,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            content_length(&headers(&[
+                ("content-length", "10"),
+                ("content-length", "10")
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn only_connect_streams_open_a_stream() {
+        for stream in [
+            "application/connect+proto",
+            "application/connect+json",
+            "Application/Connect+JSON",
+        ] {
+            assert!(streams(&headers(&[("content-type", stream)])), "{stream}");
+        }
+        for other in [
+            "application/proto",
+            "application/json",
+            "application/grpc",
+            "application/grpc-web+proto",
+            "application/connect",
+            "",
+        ] {
+            assert!(!streams(&headers(&[("content-type", other)])), "{other}");
+        }
+        assert!(!streams(&headers(&[])));
     }
 }

@@ -84,6 +84,10 @@ pub(crate) async fn before_body<L: Ledger>(
                 "the chain has no identity of the delegation",
             )
         })?;
+    // Druga warstwa (przegląd K8): odpowiedź węzła dotyczy tożsamości, o którą pytał strażnik.
+    if issuer.number != number {
+        return Err(wrong_answer());
+    }
 
     let verified = delegation::verify(
         &delegation,
@@ -114,6 +118,9 @@ pub(crate) async fn before_body<L: Ledger>(
                 "the chain has no identity of the service behind this guard",
             )
         })?;
+    if service.name != settings.service_identity {
+        return Err(wrong_answer());
+    }
     let here = match service
         .service
         .as_option()
@@ -277,6 +284,13 @@ fn call_refusal(error: CallError) -> Refusal {
         | CallError::Nonce => Reason::SignatureInvalid,
     };
     Refusal::new(reason, error.to_string())
+}
+
+/// Węzeł odpowiedział o innej tożsamości, niż o którą pytał strażnik.
+fn wrong_answer() -> Refusal {
+    chain_refusal(LedgerError(
+        "the chain answered about another identity".to_owned(),
+    ))
 }
 
 fn chain_refusal(error: LedgerError) -> Refusal {

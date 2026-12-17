@@ -73,6 +73,8 @@ pub struct FakeChain {
     revoked: Mutex<HashSet<(u64, Vec<u8>)>>,
     down: AtomicBool,
     silent: AtomicBool,
+    wrong_numbers: AtomicBool,
+    wrong_names: AtomicBool,
     queries: AtomicUsize,
 }
 
@@ -150,6 +152,17 @@ impl FakeChain {
         self.silent.store(true, Ordering::SeqCst);
     }
 
+    /// Węzeł odpowiada o tożsamości z innym numerem, niż o który pytano.
+    pub fn answer_wrong_numbers(&self) {
+        self.wrong_numbers.store(true, Ordering::SeqCst);
+    }
+
+    /// Węzeł odpowiada o tożsamości z inną nazwą, niż o którą pytano: usługą `zosia/echo`
+    /// tej instalacji i tego typu.
+    pub fn answer_wrong_names(&self) {
+        self.wrong_names.store(true, Ordering::SeqCst);
+    }
+
     /// Ile pytań dostał łańcuch.
     pub fn queries(&self) -> usize {
         self.queries.load(Ordering::SeqCst)
@@ -179,12 +192,23 @@ impl Ledger for SharedChain {
             .identities
             .iter()
             .find(|i| i.number == number)
-            .cloned();
+            .cloned()
+            .map(|mut identity| {
+                if self.0.wrong_numbers.load(Ordering::SeqCst) {
+                    identity.number += 100;
+                }
+                identity
+            });
         self.0.answer(found).await
     }
 
     async fn identity(&self, name: &str) -> Result<Option<Identity>, LedgerError> {
-        let found = self.0.identities.iter().find(|i| i.name == name).cloned();
+        let asked = if self.0.wrong_names.load(Ordering::SeqCst) {
+            "zosia/echo"
+        } else {
+            name
+        };
+        let found = self.0.identities.iter().find(|i| i.name == asked).cloned();
         self.0.answer(found).await
     }
 
@@ -447,6 +471,61 @@ impl<B: Send + 'static> tower_service::Service<Request<B>> for Silent {
     }
 }
 
+/// Usługa, która czyta całe ciało, liczy je w `bodies` i odpowiada `{}` po `delay`: wolna
+/// akcja bez strumienia.
+#[derive(Clone)]
+pub struct Slow {
+    pub delay: Duration,
+    pub bodies: Arc<AtomicUsize>,
+}
+
+impl<B> tower_service::Service<Request<B>> for Slow
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: std::fmt::Debug,
+{
+    type Response = http::Response<String>;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        let slow = self.clone();
+        Box::pin(async move {
+            request.into_body().collect().await.unwrap();
+            slow.bodies.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(slow.delay).await;
+            Ok(http::Response::builder()
+                .header("content-type", "application/json")
+                .body("{}".to_owned())
+                .unwrap())
+        })
+    }
+}
+
+/// Usługa `Slow` na wolnym porcie.
+pub async fn slow_service(slow: Slow) -> Running {
+    let server = bound().await;
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = tokio::spawn(server.serve_http(slow, &[], async move {
+        let _ = stopped.await;
+    }));
+    Running {
+        address,
+        stop: Some(stop),
+        served,
+    }
+}
+
 /// Usługa `Silent` na wolnym porcie.
 pub async fn silent_service() -> Running {
     let server = bound().await;
@@ -497,10 +576,12 @@ pub fn settings() -> Settings {
         max_body_bytes: aura_guard::MAX_BODY_BYTES,
         chain_timeout: aura_guard::CHAIN_TIMEOUT,
         body_timeout: aura_guard::BODY_TIMEOUT,
-        service_timeout: aura_guard::SERVICE_TIMEOUT,
+        stream_timeout: aura_guard::STREAM_TIMEOUT,
+        unary_timeout: aura_guard::UNARY_TIMEOUT,
         max_calls: aura_guard::MAX_CALLS,
         calls_per_identity: aura_guard::CALLS_PER_IDENTITY,
         body_bytes_in_flight: aura_guard::BODY_BYTES_IN_FLIGHT,
+        body_bytes_per_identity: aura_guard::BODY_BYTES_PER_IDENTITY,
     }
 }
 

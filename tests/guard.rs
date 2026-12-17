@@ -998,23 +998,106 @@ async fn calls_are_limited_per_identity_and_in_total() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_that_does_not_answer_times_out() {
     let service = silent_service().await;
-    let guarding = guard(
+    let short = std::time::Duration::from_millis(200);
+
+    // Wywołanie bez strumienia czeka na całą odpowiedź w limicie unary.
+    let unary = guard(
         aura_guard::Settings {
-            service_timeout: std::time::Duration::from_millis(200),
+            unary_timeout: short,
             ..settings()
         },
         FakeChain::new(),
         service.uri(),
     )
     .await;
-
-    let answer = tokio::time::timeout(PATIENCE, say_raw(&guarding, BODY, &signed(BODY)))
+    let answer = tokio::time::timeout(PATIENCE, say_raw(&unary, BODY, &signed(BODY)))
         .await
         .expect("the guard answers in time");
     refused(&answer, "unavailable", "service_unavailable");
+    unary.stop().await;
 
-    guarding.stop().await;
+    // Strumień Connect ma tylko limit otwarcia, choć limit unary jest długi.
+    let stream = guard(
+        aura_guard::Settings {
+            stream_timeout: short,
+            ..settings()
+        },
+        FakeChain::new(),
+        service.uri(),
+    )
+    .await;
+    let answer = tokio::time::timeout(
+        PATIENCE,
+        send_raw(
+            &stream,
+            SAY,
+            "application/connect+json",
+            BODY,
+            &signed(BODY),
+        ),
+    )
+    .await
+    .expect("the stream is refused within its opening limit");
+    let text = String::from_utf8_lossy(&answer.body);
+    assert!(text.contains("service_unavailable"), "{text}");
+    stream.stop().await;
+
     drop(service);
+}
+
+/// Akcja bez strumienia trwa dłużej niż limit otwarcia strumienia i przechodzi (przegląd K8, B2),
+/// a bajty jej ciała wracają, gdy usługa je weźmie, nie dopiero z odpowiedzią (B1): przydział
+/// mieści jedno ciało, a drugie wywołanie tej samej tożsamości przechodzi w trakcie pierwszego.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_unary_action_passes_and_its_body_bytes_return_once_the_service_has_them() {
+    let delay = std::time::Duration::from_secs(1);
+    let bodies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let service = slow_service(Slow {
+        delay,
+        bodies: bodies.clone(),
+    })
+    .await;
+    let guard = std::sync::Arc::new(
+        guard(
+            aura_guard::Settings {
+                stream_timeout: std::time::Duration::from_millis(200),
+                max_body_bytes: BODY.len(),
+                body_bytes_per_identity: BODY.len(),
+                body_bytes_in_flight: BODY.len(),
+                ..settings()
+            },
+            FakeChain::new(),
+            service.uri(),
+        )
+        .await,
+    );
+
+    let started = tokio::time::Instant::now();
+    let first = {
+        let guard = guard.clone();
+        tokio::spawn(async move { say_raw(&guard, BODY, &signed(BODY)).await })
+    };
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while bodies.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the service never got the first body"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let second = say_raw(&guard, BODY, &signed(BODY)).await;
+    assert_eq!(second.status, http::StatusCode::OK, "{:?}", second.body);
+    let first = first.await.unwrap();
+    assert_eq!(first.status, http::StatusCode::OK, "{:?}", first.body);
+    assert_eq!(&first.body[..], b"{}");
+    assert!(started.elapsed() >= delay);
+
+    let guard = std::sync::Arc::try_unwrap(guard)
+        .ok()
+        .expect("only the test holds the guard");
+    guard.stop().await;
+    service.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1045,26 +1128,15 @@ async fn a_replay_is_refused_before_the_chain_and_the_body() {
     echo.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn bodies_in_flight_have_a_limit() {
-    let chain = FakeChain::new();
-    let echo = echo().await;
-    let guard = std::sync::Arc::new(
-        guard(
-            aura_guard::Settings {
-                max_body_bytes: 64,
-                body_bytes_in_flight: 64,
-                ..settings()
-            },
-            chain.clone(),
-            echo.uri(),
-        )
-        .await,
-    );
-
-    // Pierwsze ciało nie dochodzi i trzyma cały przydział, gdy jego wywołanie przejdzie trzy
-    // pytania łańcucha (tożsamość, odwołanie, usługa).
-    let slow = {
+/// Wywołanie z ciałem, które nigdy nie dochodzi, w tle; czeka, aż strażnik zarezerwuje jego
+/// bajty (po trzech pytaniach łańcucha: tożsamość, odwołanie, usługa).
+async fn hold_body(
+    guard: &std::sync::Arc<Running>,
+    chain: &FakeChain,
+    headers: Vec<(&'static str, String)>,
+) -> tokio::task::JoinHandle<Answer> {
+    let before = chain.queries();
+    let task = {
         let guard = guard.clone();
         tokio::spawn(async move {
             send_request(
@@ -1073,13 +1145,13 @@ async fn bodies_in_flight_have_a_limit() {
                 SAY,
                 "application/json",
                 endless_body(b"{"),
-                &signed(BODY),
+                &headers,
             )
             .await
         })
     };
     let deadline = tokio::time::Instant::now() + PATIENCE;
-    while chain.queries() < 3 {
+    while chain.queries() < before + 3 {
         assert!(
             tokio::time::Instant::now() < deadline,
             "the slow call never reached its body"
@@ -1087,17 +1159,113 @@ async fn bodies_in_flight_have_a_limit() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    task
+}
 
-    let answer = say_raw(&guard, BODY, &signed(BODY)).await;
+fn zosia_delegation() -> Vec<u8> {
+    let now = now().seconds;
+    delegation_of(5, &ZOSIA, now - 60, now + 3600)
+}
+
+/// Nagłówki z jawnym `Content-Length`.
+fn with_length(
+    mut headers: Vec<(&'static str, String)>,
+    length: usize,
+) -> Vec<(&'static str, String)> {
+    headers.push(("content-length", length.to_string()));
+    headers
+}
+
+/// Bajty ciał w locie (przegląd K8, B1): ciało zajmuje swój `Content-Length`, a bez niego
+/// najdłuższe ciało; każda tożsamość ma przydział mniejszy niż limit strażnika, więc jedna nie
+/// zablokuje innych.
+#[tokio::test(flavor = "multi_thread")]
+async fn body_bytes_are_limited_per_identity_and_in_total() {
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let guard = std::sync::Arc::new(
+        guard(
+            aura_guard::Settings {
+                max_body_bytes: 64,
+                body_bytes_per_identity: 64,
+                body_bytes_in_flight: 100,
+                ..settings()
+            },
+            chain.clone(),
+            echo.uri(),
+        )
+        .await,
+    );
+    let mania_say = || with_length(signed(BODY), BODY.len());
+    let zosia_say = || with_length(signed_with(&zosia_delegation(), BODY), BODY.len());
+
+    // mania trzyma 10 bajtów zapowiedzianych w `Content-Length`, więc jej następne ciało się
+    // mieści.
+    let mania_slow = hold_body(&guard, &chain, with_length(signed(BODY), 10)).await;
+    let answer = say_raw(&guard, BODY, &mania_say()).await;
+    assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
+
+    // zosia bez `Content-Length` trzyma cały swój przydział: jej następne ciało odpada, a ciało
+    // mania przechodzi.
+    let zosia_slow = hold_body(&guard, &chain, signed_with(&zosia_delegation(), BODY)).await;
+    let answer = say_raw(&guard, BODY, &zosia_say()).await;
     refused(&answer, "resource_exhausted", "bodies_exhausted");
+    assert!(
+        answer.connect_error().1.contains("this identity"),
+        "{:?}",
+        answer.body
+    );
+    let answer = say_raw(&guard, BODY, &mania_say()).await;
+    assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
 
-    slow.abort();
-    let _ = slow.await;
+    // 74 bajty w locie: 30 więcej mania by się zmieściło w jej przydziale, ale nie w limicie.
+    let answer = send_request(
+        &guard,
+        http::Method::POST,
+        SAY,
+        "application/json",
+        endless_body(b"{"),
+        &with_length(signed(BODY), 30),
+    )
+    .await;
+    refused(&answer, "resource_exhausted", "bodies_exhausted");
+    assert!(
+        answer.connect_error().1.contains("this guard"),
+        "{:?}",
+        answer.body
+    );
+
+    for slow in [mania_slow, zosia_slow] {
+        slow.abort();
+        let _ = slow.await;
+    }
     let guard = std::sync::Arc::try_unwrap(guard)
         .ok()
         .expect("only the test holds the guard");
     guard.stop().await;
     echo.stop().await;
+}
+
+/// Druga warstwa (przegląd K8): odpowiedź węzła o innej tożsamości, niż o którą pytano, to
+/// łańcuch, któremu nie można wierzyć.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_about_another_identity_is_a_chain_that_cannot_be_trusted() {
+    for lie in [
+        FakeChain::answer_wrong_numbers,
+        FakeChain::answer_wrong_names,
+    ] {
+        let chain = FakeChain::new();
+        lie(&chain);
+        let echo = echo().await;
+        let guard = guard(settings(), chain, echo.uri()).await;
+        refused(
+            &say_raw(&guard, BODY, &signed(BODY)).await,
+            "unavailable",
+            "chain_unavailable",
+        );
+        guard.stop().await;
+        echo.stop().await;
+    }
 }
 
 /// Podpis wywołania strażnik sprawdza zaraz po delegacji: zły podpis nie kosztuje pytania

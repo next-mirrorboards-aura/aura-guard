@@ -15,12 +15,14 @@
 //!    wywołania kluczem z delegacji; dopiero wtedy pytanie o odwołanie, a po nim, na świeżym
 //!    zegarze, okres delegacji i okno wywołania;
 //! 6. usługa strażnika na łańcuchu: wpis usługi tej instalacji i tego typu;
-//! 7. miejsce wywołania w locie ([`calls`]): przydział tożsamości i limit strażnika;
-//! 8. ciało: miejsce w [`Settings::body_bytes_in_flight`], najwyżej [`Settings::max_body_bytes`]
-//!    w czasie [`Settings::body_timeout`], jego skrót z podpisu, potem znów okno wywołania
-//!    i okres delegacji;
+//! 7. miejsce wywołania w locie ([`quota`]): przydział tożsamości i limit strażnika;
+//! 8. ciało: bajty z `Content-Length`, a bez niego [`Settings::max_body_bytes`], w przydziale
+//!    bajtów ciał tożsamości i w limicie strażnika ([`quota`]); najwyżej tyle bajtów w czasie
+//!    [`Settings::body_timeout`], jego skrót z podpisu, potem znów okno wywołania i okres
+//!    delegacji. Bajty wracają, gdy usługa weźmie ciało;
 //! 9. pamięć nonce z przydziałem na tożsamość ([`nonces`]);
-//! 10. przekazanie, z otwarciem strumienia w [`Settings::service_timeout`]: bez żadnego
+//! 10. przekazanie, z odpowiedzią usługi (nagłówkami) w [`Settings::stream_timeout`] dla strumienia
+//!     Connect albo w [`Settings::unary_timeout`] dla reszty: bez żadnego
 //!     nagłówka `Aura-*`, `Forwarded`, `X-Forwarded-*` ani nagłówków połączenia od dzwoniącego
 //!     (nazwy z `_` jak z `-`), z trzema nagłówkami dzwoniącego i tokenem strażnika
 //!     (`korea::caller`); ciało bez zmian, odpowiedź strumieniem. Miejsce wywołania wraca, gdy
@@ -33,14 +35,13 @@ use std::time::Duration;
 
 use korea::caller::GuardToken;
 
-pub mod calls;
 mod check;
 mod guard;
 pub mod ledger;
 pub mod nonces;
+pub mod quota;
 pub mod refusal;
 
-pub use calls::{CALLS_PER_IDENTITY, MAX_CALLS};
 pub use guard::{BoxError, Guard, GuardBody};
 
 /// Najdłuższe ciało żądania: 1 MiB (AF-Q185, P8).
@@ -52,12 +53,30 @@ pub const CHAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Domyślny najdłuższy czas na całe ciało żądania.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Domyślny najdłuższy czas na odpowiedź usługi (nagłówki; strumień trwa potem dowolnie).
-pub const SERVICE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Domyślny najdłuższy czas na otwarcie strumienia Connect: nagłówki odpowiedzi usługi, po
+/// których strumień trwa dowolnie. Usługa wysyła je od razu, więc dłuższa cisza to usługa,
+/// która nie odpowiada.
+pub const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Domyślny limit bajtów ciał w locie całego strażnika: 32 MiB. Każde czytane ciało zajmuje
-/// [`Settings::max_body_bytes`].
+/// Domyślny najdłuższy czas na odpowiedź usługi na wywołanie bez strumienia (przegląd K8, B2).
+/// W Connect i gRPC nagłówki takiej odpowiedzi przychodzą razem z całą odpowiedzią, więc to
+/// limit całej akcji: musi zmieścić najdłuższą poprawną akcję, a tylko chroni miejsce
+/// wywołania przed usługą, która zawisła. Dzwoniący ma zwykle własny, krótszy limit.
+pub const UNARY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Domyślny limit wywołań w locie całego strażnika; równy domyślnemu limitowi strumieni
+/// serwera Korei (`KOREA_SERVER_MAX_STREAMS`).
+pub const MAX_CALLS: usize = 128;
+
+/// Domyślny przydział wywołań w locie jednej tożsamości.
+pub const CALLS_PER_IDENTITY: usize = 32;
+
+/// Domyślny limit bajtów ciał w locie całego strażnika: 32 MiB.
 pub const BODY_BYTES_IN_FLIGHT: usize = 32 << 20;
+
+/// Domyślny przydział bajtów ciał w locie jednej tożsamości: 8 MiB, ćwierć limitu strażnika,
+/// jak przydział wywołań (przegląd K8, B1).
+pub const BODY_BYTES_PER_IDENTITY: usize = 8 << 20;
 
 /// Ustawienia strażnika.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,12 +100,17 @@ pub struct Settings {
     pub chain_timeout: Duration,
     /// Najdłuższy czas na całe ciało żądania.
     pub body_timeout: Duration,
-    /// Najdłuższy czas na odpowiedź usługi.
-    pub service_timeout: Duration,
+    /// Najdłuższy czas na otwarcie strumienia Connect (nagłówki odpowiedzi usługi).
+    pub stream_timeout: Duration,
+    /// Najdłuższy czas na odpowiedź usługi na każde inne wywołanie.
+    pub unary_timeout: Duration,
     /// Limit wywołań w locie całego strażnika; nie większy niż limit strumieni usługi.
     pub max_calls: usize,
     /// Przydział wywołań w locie jednej tożsamości.
     pub calls_per_identity: usize,
-    /// Limit bajtów ciał w locie; nie mniejszy niż [`Settings::max_body_bytes`].
+    /// Limit bajtów ciał w locie; nie mniejszy niż [`Settings::body_bytes_per_identity`].
     pub body_bytes_in_flight: usize,
+    /// Przydział bajtów ciał w locie jednej tożsamości; nie mniejszy niż
+    /// [`Settings::max_body_bytes`].
+    pub body_bytes_per_identity: usize,
 }
