@@ -1,0 +1,214 @@
+//! Odmowy strażnika: jedna tabela powodów i ich kodów (AF-Q185, P6) i odpowiedź w protokole
+//! żądania (gRPC, gRPC-Web, Connect).
+//!
+//! Komunikat to `<powód>: <szczegół>`. Szczegół nazywa nagłówek albo regułę, nigdy wartości
+//! z żądania.
+
+use bytes::{BufMut, Bytes, BytesMut};
+use connectrpc::{ConnectError, ErrorCode};
+use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
+use http_body_util::Full;
+
+/// Powód odmowy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// Brak nagłówka `Aura-Signature` albo `Aura-Delegation`.
+    HeaderMissing,
+    /// Nagłówek `Aura-Signature` albo `Aura-Delegation` jest więcej niż raz.
+    HeaderRepeated,
+    /// Nagłówek nie jest base64 w postaci kanonicznej.
+    HeaderInvalid,
+    /// Delegacja nie przechodzi sprawdzenia: kształt, podpis, łańcuch, rodzaj, klucz, okres.
+    DelegationInvalid,
+    /// Delegacja jeszcze nie obowiązuje.
+    DelegationNotYetValid,
+    /// Delegacja wygasła.
+    DelegationExpired,
+    /// Tożsamość odwołała delegację tego klucza.
+    DelegationRevoked,
+    /// Tożsamości z delegacji nie ma na łańcuchu.
+    IdentityUnknown,
+    /// Podpis wywołania nie przechodzi: podpis, kształt, łańcuch, metoda, ciało, nonce.
+    SignatureInvalid,
+    /// Czas podpisu leży poza oknem.
+    TimeOutsideWindow,
+    /// Ten nonce już był.
+    NonceUsed,
+    /// Pamięć nonce jest pełna żywych wpisów.
+    NonceMemoryFull,
+    /// Celu z podpisu nie ma na łańcuchu.
+    TargetUnknown,
+    /// Cel nie jest usługą tego typu w tej instalacji.
+    TargetNotHere,
+    /// Ścieżka nie jest metodą usługi za tym strażnikiem.
+    ServiceNotHere,
+    /// Ciało żądania jest za długie.
+    BodyTooLarge,
+    /// Ciała żądania nie da się przeczytać.
+    BodyUnreadable,
+    /// Łańcuch Mirrorboards nie odpowiada.
+    ChainUnavailable,
+    /// Usługa za strażnikiem nie odpowiada.
+    ServiceUnavailable,
+}
+
+impl Reason {
+    /// Stała nazwa powodu, na początku komunikatu.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HeaderMissing => "header_missing",
+            Self::HeaderRepeated => "header_repeated",
+            Self::HeaderInvalid => "header_invalid",
+            Self::DelegationInvalid => "delegation_invalid",
+            Self::DelegationNotYetValid => "delegation_not_yet_valid",
+            Self::DelegationExpired => "delegation_expired",
+            Self::DelegationRevoked => "delegation_revoked",
+            Self::IdentityUnknown => "identity_unknown",
+            Self::SignatureInvalid => "signature_invalid",
+            Self::TimeOutsideWindow => "time_outside_window",
+            Self::NonceUsed => "nonce_used",
+            Self::NonceMemoryFull => "nonce_memory_full",
+            Self::TargetUnknown => "target_unknown",
+            Self::TargetNotHere => "target_not_here",
+            Self::ServiceNotHere => "service_not_here",
+            Self::BodyTooLarge => "body_too_large",
+            Self::BodyUnreadable => "body_unreadable",
+            Self::ChainUnavailable => "chain_unavailable",
+            Self::ServiceUnavailable => "service_unavailable",
+        }
+    }
+
+    /// Kod Connect i gRPC powodu.
+    pub fn code(self) -> ErrorCode {
+        match self {
+            Self::HeaderMissing
+            | Self::HeaderRepeated
+            | Self::HeaderInvalid
+            | Self::DelegationInvalid
+            | Self::DelegationNotYetValid
+            | Self::DelegationExpired
+            | Self::DelegationRevoked
+            | Self::IdentityUnknown
+            | Self::SignatureInvalid
+            | Self::TimeOutsideWindow
+            | Self::NonceUsed => ErrorCode::Unauthenticated,
+            Self::TargetUnknown | Self::TargetNotHere => ErrorCode::PermissionDenied,
+            Self::ServiceNotHere => ErrorCode::Unimplemented,
+            Self::NonceMemoryFull | Self::BodyTooLarge => ErrorCode::ResourceExhausted,
+            Self::BodyUnreadable => ErrorCode::InvalidArgument,
+            Self::ChainUnavailable | Self::ServiceUnavailable => ErrorCode::Unavailable,
+        }
+    }
+}
+
+/// Odmowa: powód i szczegół bez wartości z żądania.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    reason: Reason,
+    detail: String,
+}
+
+impl Refusal {
+    /// Odmowa z powodem `reason`; `detail` nie może zawierać wartości z żądania.
+    pub fn new(reason: Reason, detail: impl Into<String>) -> Self {
+        Self {
+            reason,
+            detail: detail.into(),
+        }
+    }
+
+    /// Powód.
+    pub fn reason(&self) -> Reason {
+        self.reason
+    }
+
+    /// Komunikat: `<powód>: <szczegół>`.
+    pub fn message(&self) -> String {
+        format!("{}: {}", self.reason.as_str(), self.detail)
+    }
+
+    /// Odpowiedź w protokole żądania o nagłówkach `request`.
+    pub fn response(&self, request: &HeaderMap) -> Response<Full<Bytes>> {
+        let error = ConnectError::new(self.reason.code(), self.message());
+        let content_type = request
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+
+        if content_type.starts_with("application/grpc-web") {
+            trailers_only(error, content_type)
+        } else if content_type.starts_with("application/grpc") {
+            trailers_only(error, "application/grpc")
+        } else if content_type.starts_with("application/connect+") {
+            connect_end_stream(&error, content_type)
+        } else {
+            connect_unary(&error)
+        }
+    }
+}
+
+/// gRPC i gRPC-Web: odpowiedź bez ciała, ze statusem w nagłówkach (trailers-only).
+fn trailers_only(error: ConnectError, content_type: &str) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, header_value(content_type));
+    headers.insert("grpc-status", HeaderValue::from(error.code.grpc_code()));
+    headers.insert(
+        "grpc-message",
+        header_value(&percent_encode(
+            error.message.as_deref().unwrap_or_default(),
+        )),
+    );
+    response
+}
+
+/// Connect, strumień: status 200 i jedna wiadomość końca strumienia z błędem w JSON.
+fn connect_end_stream(error: &ConnectError, content_type: &str) -> Response<Full<Bytes>> {
+    let error = error.to_json();
+    let mut end = BytesMut::with_capacity(error.len() + 16);
+    end.put_slice(b"{\"error\":");
+    end.put_slice(&error);
+    end.put_slice(b"}");
+
+    let mut body = BytesMut::with_capacity(end.len() + 5);
+    body.put_u8(0x02);
+    body.put_u32(u32::try_from(end.len()).expect("a refusal is short"));
+    body.put_slice(&end);
+
+    let mut response = Response::new(Full::new(body.freeze()));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, header_value(content_type));
+    response
+}
+
+/// Connect, wywołanie: status HTTP z kodu i błąd w JSON.
+fn connect_unary(error: &ConnectError) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(error.to_json()));
+    *response.status_mut() = error.http_status();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if response.status() == StatusCode::OK {
+        *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    response
+}
+
+fn header_value(text: &str) -> HeaderValue {
+    HeaderValue::from_str(text).unwrap_or_else(|_| HeaderValue::from_static("application/grpc"))
+}
+
+/// Kodowanie `grpc-message`: bajty spoza 0x20–0x7E i `%` jako `%XX`.
+fn percent_encode(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    for byte in message.bytes() {
+        if (0x20..=0x7e).contains(&byte) && byte != b'%' {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}

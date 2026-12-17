@@ -1,0 +1,475 @@
+//! Strażnik w teście: prawdziwe echo, atrapa łańcucha Mirrorboards i klient, który podpisuje
+//! wywołania jak `x`.
+
+#![allow(dead_code)] // Nie każdy test używa każdej części.
+
+use std::collections::HashSet;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use aura_guard::ledger::{Ledger, LedgerError};
+use aura_guard::{Guard, Settings};
+use buffa_types::google::protobuf::Timestamp;
+use bytes::Bytes;
+use connectrpc::client::{BoxFuture, ClientBody, ClientTransport, HttpClient, full_body};
+use http::{HeaderMap, HeaderValue, Request};
+use http_body_util::BodyExt;
+use k256::ecdsa::SigningKey;
+use korea::envelope::{Envelope, Variables};
+use korea::server::{Server, ServerEnvelope, ServerError};
+use mirrorboards_chain_sdk::call;
+use mirrorboards_chain_sdk::delegation::{self, Revocation};
+use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
+    DelegationContent, DelegationKind, Identity, PublicService, Service,
+};
+use tokio::sync::oneshot;
+
+pub const PATIENCE: Duration = Duration::from_secs(10);
+pub const CHAIN_ID: &str = "mirrorboards-test";
+pub const INSTALLATION: &str = "aura-test";
+pub const ECHO: &str = "xboards.echo.v1.Echo";
+pub const SAY: &str = "/xboards.echo.v1.Echo/Say";
+pub const TARGET: &str = "mania/echo";
+
+// Klucze tylko do testów: żadna sieć ich nie zna.
+pub const MANIA: [u8; 32] = [0x11; 32];
+pub const ZOSIA: [u8; 32] = [0x22; 32];
+pub const DEVICE: [u8; 32] = [0x33; 32];
+pub const STRANGER: [u8; 32] = [0x44; 32];
+
+pub fn public(private: &[u8; 32]) -> Vec<u8> {
+    SigningKey::from_slice(private)
+        .unwrap()
+        .verifying_key()
+        .to_encoded_point(true)
+        .as_bytes()
+        .to_vec()
+}
+
+pub fn now() -> Timestamp {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    at(i64::try_from(since.as_secs()).unwrap())
+}
+
+pub fn at(seconds: i64) -> Timestamp {
+    Timestamp {
+        seconds,
+        ..Default::default()
+    }
+}
+
+/// Atrapa łańcucha: `mania` (1) z usługą `mania/echo` (2) w tej instalacji, `mania/away` (3)
+/// w innej, `mania/other` (4) innego typu i `zosia` (5).
+#[derive(Default)]
+pub struct FakeChain {
+    identities: Vec<Identity>,
+    revoked: Mutex<HashSet<(u64, Vec<u8>)>>,
+    down: AtomicBool,
+}
+
+fn identity(number: u64, name: &str, key: &[u8], service: Option<(&str, &str)>) -> Identity {
+    Identity {
+        number,
+        name: name.to_owned(),
+        owner: if name.contains('/') { 1 } else { 0 },
+        key: key.to_vec(),
+        service: service
+            .map(|(installation, r#type)| Service {
+                entry: Some(
+                    PublicService {
+                        installation: installation.to_owned(),
+                        r#type: r#type.to_owned(),
+                        ..Default::default()
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    }
+}
+
+impl FakeChain {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            identities: vec![
+                identity(1, "mania", &public(&MANIA), None),
+                identity(
+                    2,
+                    "mania/echo",
+                    &public(&[0x55; 32]),
+                    Some((INSTALLATION, ECHO)),
+                ),
+                identity(
+                    3,
+                    "mania/away",
+                    &public(&[0x56; 32]),
+                    Some(("aura-other", ECHO)),
+                ),
+                identity(
+                    4,
+                    "mania/other",
+                    &public(&[0x57; 32]),
+                    Some((INSTALLATION, "xboards.other.v1.Other")),
+                ),
+                identity(5, "zosia", &public(&ZOSIA), None),
+            ],
+            ..Default::default()
+        })
+    }
+
+    pub fn revoke(&self, identity: u64, key: &[u8]) {
+        self.revoked
+            .lock()
+            .unwrap()
+            .insert((identity, key.to_vec()));
+    }
+
+    pub fn go_down(&self) {
+        self.down.store(true, Ordering::SeqCst);
+    }
+
+    fn answer<T>(&self, value: T) -> Result<T, LedgerError> {
+        if self.down.load(Ordering::SeqCst) {
+            Err(LedgerError("the test chain is down".to_owned()))
+        } else {
+            Ok(value)
+        }
+    }
+}
+
+/// Łańcuch strażnika w teście: wspólna atrapa.
+#[derive(Clone)]
+pub struct SharedChain(pub Arc<FakeChain>);
+
+impl Ledger for SharedChain {
+    async fn identity_by_number(&self, number: u64) -> Result<Option<Identity>, LedgerError> {
+        let found = self
+            .0
+            .identities
+            .iter()
+            .find(|i| i.number == number)
+            .cloned();
+        self.0.answer(found)
+    }
+
+    async fn identity(&self, name: &str) -> Result<Option<Identity>, LedgerError> {
+        let found = self.0.identities.iter().find(|i| i.name == name).cloned();
+        self.0.answer(found)
+    }
+
+    async fn revocation(&self, identity: u64, key: &[u8]) -> Result<Revocation, LedgerError> {
+        let revoked = self
+            .0
+            .revoked
+            .lock()
+            .unwrap()
+            .contains(&(identity, key.to_vec()));
+        self.0.answer(if revoked {
+            Revocation::Revoked
+        } else {
+            Revocation::NotRevoked
+        })
+    }
+}
+
+/// Delegacja klucza urządzenia od tożsamości `identity` z kluczem `issuer`, ważna od
+/// `not_before` do `not_after`.
+pub fn delegation_of(identity: u64, issuer: &[u8; 32], not_before: i64, not_after: i64) -> Vec<u8> {
+    let content = DelegationContent {
+        chain_id: CHAIN_ID.to_owned(),
+        identity,
+        kind: DelegationKind::DELEGATION_KIND_CLIENT.into(),
+        key: public(&DEVICE),
+        not_before: at(not_before).into(),
+        not_after: at(not_after).into(),
+        ..Default::default()
+    };
+    delegation::sign(&content, issuer).unwrap()
+}
+
+/// Ważna delegacja `mania` na klucz urządzenia: godzina wokół teraz.
+pub fn delegation() -> Vec<u8> {
+    let now = now().seconds;
+    delegation_of(1, &MANIA, now - 3600, now + 3600)
+}
+
+pub fn random_nonce() -> [u8; call::NONCE_LENGTH] {
+    let mut nonce = [0u8; call::NONCE_LENGTH];
+    getrandom::fill(&mut nonce).unwrap();
+    nonce
+}
+
+/// Podpis wywołania.
+#[derive(Clone)]
+pub struct Signature {
+    pub chain_id: String,
+    pub target: String,
+    pub method: Option<String>,
+    pub body: Option<Vec<u8>>,
+    pub time: Timestamp,
+    pub nonce: [u8; call::NONCE_LENGTH],
+    pub key: [u8; 32],
+}
+
+impl Signature {
+    pub fn new() -> Self {
+        Self {
+            chain_id: CHAIN_ID.to_owned(),
+            target: TARGET.to_owned(),
+            method: None,
+            body: None,
+            time: now(),
+            nonce: random_nonce(),
+            key: DEVICE,
+        }
+    }
+
+    /// Wartość nagłówka `Aura-Signature` dla ścieżki `method` i ciała `body` (o ile podpis nie
+    /// podaje innych).
+    pub fn header(&self, method: &str, body: &[u8]) -> String {
+        let content = call::content(
+            &self.chain_id,
+            &self.target,
+            self.method.as_deref().unwrap_or(method),
+            self.body.as_deref().unwrap_or(body),
+            &self.time,
+            &self.nonce,
+        );
+        call::encode_header(&call::sign(&content, &self.key).unwrap())
+    }
+}
+
+/// Transport, który podpisuje każde wywołanie jak `x`: świeży nonce i czas, cel `TARGET`.
+#[derive(Clone)]
+pub struct Signing<T> {
+    pub inner: T,
+    pub delegation: Vec<u8>,
+    pub extra: HeaderMap,
+}
+
+impl<T: ClientTransport> ClientTransport for Signing<T> {
+    type ResponseBody = T::ResponseBody;
+    type Error = T::Error;
+
+    fn send(
+        &self,
+        request: Request<ClientBody>,
+    ) -> BoxFuture<'static, Result<http::Response<Self::ResponseBody>, Self::Error>> {
+        let inner = self.inner.clone();
+        let delegation = self.delegation.clone();
+        let extra = self.extra.clone();
+        Box::pin(async move {
+            let (mut parts, body) = request.into_parts();
+            let body = body.collect().await.expect("the request body").to_bytes();
+            let signature = Signature::new().header(parts.uri.path(), &body);
+            parts.headers.insert(
+                "aura-delegation",
+                HeaderValue::from_str(&call::encode_header(&delegation)).unwrap(),
+            );
+            parts
+                .headers
+                .insert("aura-signature", HeaderValue::from_str(&signature).unwrap());
+            for (name, value) in &extra {
+                parts.headers.append(name, value.clone());
+            }
+            inner
+                .send(Request::from_parts(parts, full_body(body)))
+                .await
+        })
+    }
+}
+
+/// Serwer w teście; upuszczenie `stop` zamyka go łagodnie.
+pub struct Running {
+    pub address: SocketAddr,
+    stop: Option<oneshot::Sender<()>>,
+    served: tokio::task::JoinHandle<Result<(), ServerError>>,
+}
+
+impl Running {
+    pub fn uri(&self) -> http::Uri {
+        format!("http://{}", self.address).parse().unwrap()
+    }
+
+    pub async fn stop(mut self) {
+        drop(self.stop.take());
+        tokio::time::timeout(PATIENCE, &mut self.served)
+            .await
+            .expect("the server stops in time")
+            .unwrap()
+            .expect("the server stops without an error");
+    }
+}
+
+async fn bound() -> Server {
+    let envelope = ServerEnvelope::read(&Variables::from_pairs([
+        ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
+        ("KOREA_SERVER_SHUTDOWN_NOTICE", "50ms"),
+    ]))
+    .unwrap();
+    Server::bind(&envelope).await.unwrap()
+}
+
+/// Echo na wolnym porcie.
+pub async fn echo() -> Running {
+    let server = bound().await;
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let router = xboards_echo_server::Echo::new(server.stopping()).router();
+    let served = tokio::spawn(server.serve(router, &[ECHO], async move {
+        let _ = stopped.await;
+    }));
+    Running {
+        address,
+        stop: Some(stop),
+        served,
+    }
+}
+
+/// Usługa, która odpowiada nagłówkami żądania, po jednym `nazwa: wartość` w wierszu, i ciałem.
+#[derive(Clone)]
+pub struct Headers;
+
+impl<B> tower_service::Service<Request<B>> for Headers
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: std::fmt::Debug,
+{
+    type Response = http::Response<String>;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: Request<B>) -> Self::Future {
+        Box::pin(async move {
+            let (parts, body) = request.into_parts();
+            let mut lines: Vec<String> = parts
+                .headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
+                .collect();
+            lines.sort();
+            let body = body.collect().await.unwrap().to_bytes();
+            lines.push(String::from_utf8(body.to_vec()).unwrap());
+            Ok(http::Response::new(lines.join("\n")))
+        })
+    }
+}
+
+/// Usługa `Headers` na wolnym porcie.
+pub async fn headers_service() -> Running {
+    let server = bound().await;
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = tokio::spawn(server.serve_http(Headers, &[], async move {
+        let _ = stopped.await;
+    }));
+    Running {
+        address,
+        stop: Some(stop),
+        served,
+    }
+}
+
+pub fn settings() -> Settings {
+    Settings {
+        chain_id: CHAIN_ID.to_owned(),
+        installation: INSTALLATION.to_owned(),
+        service_type: ECHO.to_owned(),
+        nonce_capacity: aura_guard::nonces::CAPACITY,
+        max_body_bytes: aura_guard::MAX_BODY_BYTES,
+    }
+}
+
+/// Strażnik usługi `service` z łańcuchem `chain` na wolnym porcie.
+pub async fn guard(settings: Settings, chain: Arc<FakeChain>, service: http::Uri) -> Running {
+    let server = bound().await;
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let guard = Guard::new(settings, SharedChain(chain), service);
+    let served = tokio::spawn(server.serve_http(guard, &[], async move {
+        let _ = stopped.await;
+    }));
+    Running {
+        address,
+        stop: Some(stop),
+        served,
+    }
+}
+
+/// Odpowiedź na surowe żądanie.
+pub struct Answer {
+    pub status: http::StatusCode,
+    pub headers: HeaderMap,
+    pub body: Bytes,
+}
+
+impl Answer {
+    /// Kod i komunikat błędu Connect z ciała JSON.
+    pub fn connect_error(&self) -> (String, String) {
+        let text = String::from_utf8_lossy(&self.body);
+        let field = |name: &str| {
+            let start = text
+                .find(&format!("\"{name}\":\""))
+                .unwrap_or_else(|| panic!("no {name} in {text}"))
+                + name.len()
+                + 4;
+            text[start..][..text[start..].find('"').unwrap()].to_owned()
+        };
+        (field("code"), field("message"))
+    }
+}
+
+/// Wywołanie Connect JSON `Say` z nagłówkami `headers`.
+pub async fn say_raw(guard: &Running, body: &[u8], headers: &[(&str, String)]) -> Answer {
+    send_raw(guard, SAY, "application/json", body, headers).await
+}
+
+pub async fn send_raw(
+    guard: &Running,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    headers: &[(&str, String)],
+) -> Answer {
+    let mut request = Request::post(format!("{}{}", guard.uri(), &path[1..]))
+        .header("content-type", content_type)
+        .body(full_body(Bytes::copy_from_slice(body)))
+        .unwrap();
+    for (name, value) in headers {
+        request.headers_mut().append(
+            http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            HeaderValue::from_str(value).unwrap(),
+        );
+    }
+    let response = tokio::time::timeout(PATIENCE, HttpClient::plaintext().send(request))
+        .await
+        .expect("the guard answers in time")
+        .expect("the guard answers");
+    let (parts, body) = response.into_parts();
+    Answer {
+        status: parts.status,
+        headers: parts.headers,
+        body: body.collect().await.unwrap().to_bytes(),
+    }
+}
+
+/// Nagłówki poprawnego wywołania `Say` z ciałem `body`.
+pub fn signed(body: &[u8]) -> Vec<(&'static str, String)> {
+    vec![
+        ("aura-delegation", call::encode_header(&delegation())),
+        ("aura-signature", Signature::new().header(SAY, body)),
+    ]
+}
