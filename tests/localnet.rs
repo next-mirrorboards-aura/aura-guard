@@ -6,7 +6,11 @@
 //! ```text
 //! axmx localnet up
 //! cargo test -p aura-guard --test localnet -- --ignored
+//! axmx localnet down
 //! ```
+//!
+//! Test idzie na własnym świeżym localnecie, jak każdy test localnetu: nie zależy od kolejności
+//! względem innych.
 //!
 //! Porty: domyślne porty `axmx localnet up`, albo `AXMX_E2E_PORTS` jak w testach e2e axmx
 //! (zakres `pierwszy-ostatni` ośmiu portów w kolejności flag `up`: mirrorboards P2P, RPC, gRPC,
