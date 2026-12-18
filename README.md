@@ -4,6 +4,37 @@ Strażnik Aury (FW-181, FW-182, FW-184). Stoi przed każdą usługą: sprawdza d
 i przekazuje wywołanie usłudze z nagłówkami `Aura-Caller-*`. Jedna binarka strażnika obsługuje
 jedną usługę. Decyzje przekroju 1: AF-Q185.
 
+## Co strażnik sprawdza sam i komu ufa
+
+Stan łańcucha Mirrorboards (tożsamości, nazwy, odwołania delegacji) strażnik czyta z kopii
+nagłówków Mirrorboards w aurze (FW-11, moduł `mirrorlink`):
+
+- **Węzeł aury instalacji** (`AURA_GUARD_AURA`): strażnik mu **ufa**. Bierze z niego korzeń
+  najnowszego nagłówka Mirrorboards przypiętego klienta 07-tendermint i parametry przypięcia,
+  bez dowodu. To świadome w przekroju 2: to węzeł własnej instalacji. Przed TEE to otwarta
+  sprawa: lekki klient aury albo nagłówki Mirrorboards sprawdzane w strażniku.
+- **Węzeł Mirrorboards** (`AURA_GUARD_CHAIN`): strażnik mu **nie ufa**. Bierze z niego tylko
+  wpisy magazynu tożsamości z dowodem ICS23 (zapytanie ABCI z `prove` na wysokości H−1)
+  i sprawdza każdy dowód obecności albo nieobecności korzeniem nagłówka H z aury
+  (`mirrorboards_chain_sdk::proof`). Wpis bez dobrego dowodu to `chain_unavailable`
+  z ostrzeżeniem w dzienniku.
+
+Sam strażnik sprawdza też:
+
+- przypięcie: jest, jest klientem łańcucha `AURA_GUARD_CHAIN_ID` i ma limit wieku;
+- wiek nagłówka **swoim zegarem**, nie tylko czasem bloku aury: korzeń starszy niż
+  `max_age_seconds` z przypięcia albo z czasem dalej niż 20 s w przyszłości (`max_clock_drift`
+  klienta) nie służy;
+- jedną wysokość na wywołanie: tożsamość dzwoniącego, odwołanie jego klucza i wpis usługi
+  strażnika pochodzą z jednego korzenia.
+
+Korzeń żyje w pamięci najwyżej `AURA_GUARD_ROOT_REFRESH` od pobrania (domyślnie 3 s, odstęp
+updatera kopii) i nigdy po `czas nagłówka + max_age_seconds` według zegara strażnika; odczyty
+sprawdzone na nim żyją razem z nim (najwyżej 4096 na korzeń). Odwołanie delegacji działa więc
+po bloku z odwołaniem, jego nagłówku w kopii i odświeżeniu korzenia: na localnecie po kilku
+sekundach. Gdy kopia stoi (updater nie działa), strażnik odpowiada z ostatniego korzenia do
+limitu wieku, a potem odmawia `chain_unavailable`.
+
 ## Przebieg wywołania
 
 Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza nim przeszło.
@@ -19,6 +50,7 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
 4. Nonce z treści i numer tożsamości z delegacji w pamięci nonce, bez zapisu: powtórka ważnego
    wywołania odpada bez łańcucha i bez ciała.
 5. Delegacja (FW-103): numer tożsamości z delegacji służy tylko do pytania łańcucha Mirrorboards.
+   Wszystkie pytania łańcucha jednego wywołania idą przez jeden widok kopii (jedna wysokość).
    Strażnik sprawdza podpis i treść delegacji kluczem tożsamości z łańcucha, zaraz potem podpis
    wywołania kluczem z delegacji, dopiero wtedy pyta o odwołanie; po nim, na świeżym zegarze,
    jeszcze okres delegacji i okno wywołania. Każde pytanie łańcucha ma limit czasu
@@ -85,13 +117,15 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 
 | Zmienna | Znaczenie |
 |---|---|
-| `AURA_GUARD_CHAIN` | adres gRPC węzła łańcucha Mirrorboards, np. `127.0.0.1:9090` |
+| `AURA_GUARD_AURA` | adres gRPC węzła aury instalacji z kopią nagłówków Mirrorboards, np. `127.0.0.1:9190`; strażnik mu ufa |
+| `AURA_GUARD_CHAIN` | adres gRPC węzła łańcucha Mirrorboards z wpisami z dowodem, np. `127.0.0.1:9090`; strażnik mu nie ufa |
 | `AURA_GUARD_CHAIN_ID` | chain-id łańcucha Mirrorboards |
 | `AURA_GUARD_INSTALLATION` | instalacja Aury: chain-id jej aura chaina, np. `aura-localnet` |
 | `AURA_GUARD_SERVICE` | adres usługi za strażnikiem (h2c), np. `127.0.0.1:8091` |
 | `AURA_GUARD_SERVICE_TYPE` | typ usługi, np. `xboards.echo.v1.Echo` |
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
+| `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury; domyślnie `3s` |
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
 | `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia Connect (nagłówki odpowiedzi usługi); domyślnie `10s` |
 | `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na każde inne wywołanie, czyli całą akcję; domyślnie `5m` |
@@ -106,7 +140,8 @@ uruchamia `axmx` i losuje token przy każdym `up`.
 - `src/quota.rs`: przydziały w locie (wywołania i bajty ciał) na tożsamość i dla strażnika.
 - `src/check.rs`: sprawdzenie dzwoniącego.
 - `src/guard.rs`: serwis `tower_service::Service` dla `korea::server::run_http`, przekazanie.
-- `src/ledger.rs`: odczyty łańcucha Mirrorboards (cecha `Ledger`, węzeł gRPC `Node`).
+- `src/ledger.rs`: stan łańcucha Mirrorboards z kopii w aurze (cechy `Ledger` i `View`,
+  `ProvenLedger` nad węzłem aury `AuraNode` i węzłem Mirrorboards `MirrorboardsNode`).
 - `src/nonces.rs`: pamięć nonce.
 - `src/refusal.rs`: tabela powodów i odpowiedź w protokole żądania.
 - `src/main.rs`: proces i koperta.
@@ -114,6 +149,11 @@ uruchamia `axmx` i losuje token przy każdym `up`.
 ## Testy
 
 `cargo test -p aura-guard`: prawdziwe echo i atrapa łańcucha w procesie testu. Testy
+`tests/ledger.rs` sprawdzają `ProvenLedger` na prawdziwych dowodach magazynu Cosmos SDK
+z wektorów `mirrorboards-chain-sdk` (`testdata/proof/vectors.json`): wpisy z dowodem, wpis,
+którego dowód nie dowodzi (zmieniona wartość, ukryte odwołanie, inny klucz, korzeń innej
+wysokości), wiek nagłówka zegarem strażnika na granicach limitu i dryfu, koniec widoku po
+limicie, życie korzenia i odczytów, jedna wysokość widoku i warunki przypięcia. Pozostałe testy
 obejmują przejście w gRPC, gRPC-Web i Connect, `watch --follow` przez strażnika, każdą odmowę,
 podmienione nagłówki `Aura-*` i pośredników, kolejność odmów (bez łańcucha i bez czytania ciała
 przed sprawdzeniem nagłówków i treści podpisu, powtórka bez łańcucha i ciała, podpis wywołania
@@ -125,7 +165,9 @@ limit ciał w locie, przydział nonce na tożsamość i kształt odmowy na druci
 Test na localnecie: usługa strażnika `mania/echo` na łańcuchu Mirrorboards (test ją zakłada,
 gdy jej nie ma, a `mania` jest wolna albo jego), losowy dzwoniący, delegacja klucza urządzenia,
 `Say` i `Watch` przez strażnika z dzwoniącym w echo, odmowy bez podpisu, z cudzym celem i po
-odwołaniu klucza:
+odwołaniu klucza. Nową tożsamość i odwołanie strażnik widzi, gdy ich blok dojdzie do kopii,
+więc test czeka na nie najwyżej 30 s. Odmowę przy nieświeżej kopii, gdy węzeł Mirrorboards
+działa, sprawdza e2e axmx (`mirrorlink_test.go`).
 
 ```
 axmx localnet up

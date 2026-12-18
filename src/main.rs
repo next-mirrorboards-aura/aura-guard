@@ -1,12 +1,13 @@
 //! Proces strażnika. Konfiguracja: koperta `korea_server` (adres, dziennik, zamykanie), koperta
-//! `aura_guard` (łańcuch Mirrorboards, instalacja, usługa za strażnikiem, czasy) i koperta
+//! `aura_guard` (węzeł aury z kopią nagłówków Mirrorboards, węzeł Mirrorboards z dowodami,
+//! instalacja, usługa za strażnikiem, czasy) i koperta
 //! `korea_caller` (token strażnika, który zna usługa za nim).
 
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::process::ExitCode;
 
-use aura_guard::ledger::Node;
+use aura_guard::ledger::{AuraNode, MirrorboardsNode, ProvenLedger};
 use aura_guard::{
     BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, MAX_BODY_BYTES, Settings, nonces,
 };
@@ -17,7 +18,9 @@ use korea::envelope::{Envelope, NonZeroDuration};
 #[derive(Debug, Clone, PartialEq, Eq, korea::Envelope)]
 #[envelope(kind = "aura_guard")]
 struct GuardEnvelope {
-    /// Adres gRPC węzła łańcucha Mirrorboards.
+    /// Adres gRPC węzła aury instalacji: kopia nagłówków Mirrorboards. Strażnik mu ufa.
+    aura: SocketAddr,
+    /// Adres gRPC węzła łańcucha Mirrorboards: wpisy z dowodem. Strażnik mu nie ufa.
     chain: SocketAddr,
     /// Chain-id łańcucha Mirrorboards.
     chain_id: String,
@@ -32,6 +35,9 @@ struct GuardEnvelope {
     /// Najdłuższy czas na jedno pytanie łańcucha.
     #[field(default = "5s")]
     chain_timeout: NonZeroDuration,
+    /// Odstęp pobrań korzenia z aury; odczyty sprawdzone na korzeniu żyją razem z nim.
+    #[field(default = "3s")]
+    root_refresh: NonZeroDuration,
     /// Najdłuższy czas na całe ciało żądania.
     #[field(default = "10s")]
     body_timeout: NonZeroDuration,
@@ -87,11 +93,13 @@ async fn main() -> ExitCode {
         body_bytes_in_flight: BODY_BYTES_IN_FLIGHT,
         body_bytes_per_identity: BODY_BYTES_PER_IDENTITY,
     };
-    let guard = Guard::new(
-        settings,
-        Node::new(uri(envelope.chain)),
-        uri(envelope.service),
+    let ledger = ProvenLedger::new(
+        AuraNode::new(uri(envelope.aura)),
+        MirrorboardsNode::new(uri(envelope.chain)),
+        &settings.chain_id,
+        envelope.root_refresh.get(),
     );
+    let guard = Guard::new(settings, ledger, uri(envelope.service));
 
     match korea::server::run_http(|_| guard, &[]).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -122,6 +130,7 @@ mod tests {
 
     fn envelope(max_calls: &str, calls_per_identity: &str) -> GuardEnvelope {
         GuardEnvelope::read(&Variables::from_pairs([
+            ("AURA_GUARD_AURA", "127.0.0.1:9190"),
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
             ("AURA_GUARD_INSTALLATION", "aura-test"),

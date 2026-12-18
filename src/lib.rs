@@ -10,10 +10,11 @@
 //!    [`Settings::service_identity`], metoda, skrót delegacji, okno czasu;
 //! 4. nonce z treści i numer z delegacji w pamięci nonce, bez zapisu: powtórka nie kosztuje
 //!    łańcucha ani ciała;
-//! 5. tożsamość z delegacji na łańcuchu Mirrorboards (każde pytanie łańcucha ma
-//!    [`Settings::chain_timeout`]), podpis i treść delegacji jej kluczem, zaraz potem podpis
-//!    wywołania kluczem z delegacji; dopiero wtedy pytanie o odwołanie, a po nim, na świeżym
-//!    zegarze, okres delegacji i okno wywołania;
+//! 5. tożsamość z delegacji na łańcuchu Mirrorboards, z kopii nagłówków w aurze i wpisów
+//!    z dowodem ([`ledger`]), wszystko jednego wywołania z jednej wysokości (każde pytanie
+//!    łańcucha ma [`Settings::chain_timeout`]), podpis i treść delegacji jej kluczem, zaraz
+//!    potem podpis wywołania kluczem z delegacji; dopiero wtedy pytanie o odwołanie, a po nim,
+//!    na świeżym zegarze, okres delegacji i okno wywołania;
 //! 6. usługa strażnika na łańcuchu: wpis usługi tej instalacji i tego typu;
 //! 7. miejsce wywołania w locie ([`quota`]): przydział tożsamości i limit strażnika;
 //! 8. ciało: bajty z `Content-Length`, a bez niego [`Settings::max_body_bytes`], w przydziale

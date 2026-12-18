@@ -1,6 +1,7 @@
 //! Sprawdzenie dzwoniącego (FW-103, FW-182, AF-Q185) w dwóch fazach. [`before_body`]: treść
 //! podpisu i nonce bez łańcucha, potem delegacja z łańcucha Mirrorboards, zaraz po niej podpis
-//! wywołania kluczem z niej, odwołanie i usługa strażnika na łańcuchu. [`after_body`]: skrót
+//! wywołania kluczem z niej, odwołanie i usługa strażnika na łańcuchu, wszystko z jednego
+//! widoku ([`crate::ledger::View`]), czyli z jednej wysokości. [`after_body`]: skrót
 //! ciała, okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce.
 
 use std::future::Future;
@@ -18,7 +19,7 @@ use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::s
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::DelegationKind;
 
 use crate::Settings;
-use crate::ledger::{Ledger, LedgerError};
+use crate::ledger::{Ledger, LedgerError, View};
 use crate::nonces::{NonceError, Nonces};
 use crate::refusal::{Reason, Refusal};
 
@@ -76,7 +77,9 @@ pub(crate) async fn before_body<L: Ledger>(
     if used {
         return Err(nonce_used());
     }
-    let issuer = ask(settings, ledger.identity_by_number(number))
+    // Jeden widok na całe wywołanie: tożsamość, odwołanie i usługa z jednej wysokości.
+    let view = ask(settings, ledger.view()).await?;
+    let issuer = ask(settings, view.identity_by_number(number))
         .await?
         .ok_or_else(|| {
             Refusal::new(
@@ -101,7 +104,7 @@ pub(crate) async fn before_body<L: Ledger>(
     .map_err(delegation_refusal)?;
     // Podpis wywołania zaraz po delegacji: zły nie kosztuje pytania o odwołanie.
     let call = call::verify(&signature, verified.key(), &request, &now()).map_err(call_refusal)?;
-    let revocation = ask(settings, ledger.revocation(issuer.number, verified.key())).await?;
+    let revocation = ask(settings, view.revocation(issuer.number, verified.key())).await?;
 
     // Zegar po pytaniu łańcucha: odpowiedź mogła przyjść pod koniec okna albo delegacji.
     let now = now();
@@ -110,7 +113,7 @@ pub(crate) async fn before_body<L: Ledger>(
         .map_err(delegation_refusal)?;
     in_window(&call, &now)?;
 
-    let service = ask(settings, ledger.identity(&settings.service_identity))
+    let service = ask(settings, view.identity(&settings.service_identity))
         .await?
         .ok_or_else(|| {
             Refusal::new(

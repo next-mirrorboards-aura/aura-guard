@@ -1,6 +1,6 @@
 [package]
 name = "aura-guard"
-description = "Strażnik Aury: sprawdza dzwoniącego (podpis wywołania i delegację z łańcucha Mirrorboards) i przekazuje wywołanie usłudze z nagłówkami Aura-Caller-* (FW-181, FW-182, FW-184)."
+description = "Strażnik Aury: sprawdza dzwoniącego (podpis wywołania i delegację z kopii łańcucha Mirrorboards w aurze) i przekazuje wywołanie usłudze z nagłówkami Aura-Caller-* (FW-181, FW-182, FW-184)."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -11,6 +11,8 @@ name = "aura-guard"
 path = "src/main.rs"
 
 [dependencies]
+aura-chain-sdk = { workspace = true }
+buffa = { workspace = true }
 buffa-types = { workspace = true }
 bytes = { workspace = true }
 connectrpc = { workspace = true, features = ["client"] }
@@ -28,7 +30,10 @@ tracing = { workspace = true }
 connectrpc = { workspace = true, features = ["client", "server"] }
 futures = { workspace = true }
 getrandom = { workspace = true }
+hex = { workspace = true }
 k256 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 xboards-echo-api = { workspace = true }
 xboards-echo-server = { workspace = true }

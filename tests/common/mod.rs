@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aura_guard::ledger::{Ledger, LedgerError};
+use aura_guard::ledger::{Ledger, LedgerError, View};
 use aura_guard::{Guard, Settings};
 use buffa_types::google::protobuf::Timestamp;
 use bytes::Bytes;
@@ -181,11 +181,20 @@ impl FakeChain {
     }
 }
 
-/// Łańcuch strażnika w teście: wspólna atrapa.
+/// Łańcuch strażnika w teście: wspólna atrapa. Widok to ta sama atrapa: stan atrapy nie ma
+/// wysokości.
 #[derive(Clone)]
 pub struct SharedChain(pub Arc<FakeChain>);
 
 impl Ledger for SharedChain {
+    type View = Self;
+
+    async fn view(&self) -> Result<Self, LedgerError> {
+        Ok(self.clone())
+    }
+}
+
+impl View for SharedChain {
     async fn identity_by_number(&self, number: u64) -> Result<Option<Identity>, LedgerError> {
         let found = self
             .0

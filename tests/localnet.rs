@@ -46,6 +46,18 @@ const NAMESPACE: &str = "mania";
 const SERVICE: &str = "mania/echo";
 /// Klucz `mania`, gdy zakłada ją ten test; tylko do testów na localnecie.
 const NAMESPACE_KEY: [u8; 32] = [0x6d; 32];
+/// Najdłużej od bloku z transakcją do chwili, gdy strażnik widzi jej skutek: updater kopii co
+/// 3 s, następny blok Mirrorboards i odświeżanie korzenia strażnika co 3 s, z dużym zapasem.
+const COPY_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Odmowa w czasie, gdy kopia jeszcze nie ma bloku: tylko taka może zniknąć sama.
+fn transient(error: &connectrpc::ConnectError) {
+    let message = error.message.as_deref().unwrap_or_default();
+    assert!(
+        message.starts_with("identity_unknown: ") || message.starts_with("target_unknown: "),
+        "{error:?}"
+    );
+}
 
 /// Adresy gRPC łańcucha Mirrorboards i strażnika: z `AXMX_E2E_PORTS` albo domyślne.
 fn addresses() -> (http::Uri, http::Uri) {
@@ -202,12 +214,20 @@ async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
         ..Signing::new(HttpClient::plaintext(), delegation)
     };
 
-    // Say przez strażnika: echo zapisuje dzwoniącego z nagłówków strażnika.
-    let said = echo(signing.clone())
-        .say(say("dzień dobry"))
-        .await
-        .expect("the guard lets a signed call through")
-        .into_owned();
+    // Say przez strażnika: echo zapisuje dzwoniącego z nagłówków strażnika. Strażnik widzi
+    // nową tożsamość, gdy jej blok dojdzie do kopii nagłówków w aurze.
+    let mut waited = Duration::ZERO;
+    let said = loop {
+        match echo(signing.clone()).say(say("dzień dobry")).await {
+            Ok(said) => break said.into_owned(),
+            Err(error) if waited < COPY_PATIENCE => {
+                transient(&error);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                waited += Duration::from_secs(1);
+            }
+            Err(error) => panic!("the guard does not let a signed call through: {error:?}"),
+        }
+    };
     let said = said.said.as_option().cloned().unwrap();
     assert_eq!(
         (said.text.as_str(), said.caller.as_str()),
@@ -271,10 +291,18 @@ async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
         }),
     )
     .await;
-    let error = echo(signing)
-        .say(say("x"))
-        .await
-        .expect_err("a revoked key");
+    // Odwołanie działa, gdy jego blok dojdzie do kopii.
+    let mut waited = Duration::ZERO;
+    let error = loop {
+        match echo(signing.clone()).say(say("x")).await {
+            Err(error) => break error,
+            Ok(_) if waited < COPY_PATIENCE => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                waited += Duration::from_secs(1);
+            }
+            Ok(_) => panic!("a revoked key still passes after {COPY_PATIENCE:?}"),
+        }
+    };
     assert_eq!(error.code, ErrorCode::Unauthenticated, "{error:?}");
     assert!(
         error
