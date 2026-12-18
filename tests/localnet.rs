@@ -13,8 +13,9 @@
 //! względem innych.
 //!
 //! Porty: domyślne porty `axmx localnet up`, albo `AXMX_E2E_PORTS` jak w testach e2e axmx
-//! (zakres `pierwszy-ostatni` ośmiu portów w kolejności flag `up`: mirrorboards P2P, RPC, gRPC,
-//! aura P2P, RPC, gRPC, strażnik, echo); test bierze z niego gRPC Mirrorboards i strażnika.
+//! (jeden zakres `pierwszy-ostatni` szesnastu portów, pierwsze dziesięć w kolejności flag `up`:
+//! mirrorboards P2P, RPC, gRPC, aura P2P, RPC, gRPC, strażnik, echo, API klastra, rejestr); test
+//! bierze z niego gRPC Mirrorboards i strażnika.
 //!
 //! Strażnik localnetu przyjmuje tylko cel `mania/echo` (`AURA_GUARD_SERVICE_IDENTITY` z `axmx`).
 //! Test używa jej, jeśli jest na łańcuchu jako echo tej instalacji; jeśli nie, zakłada `mania`
@@ -68,7 +69,7 @@ fn addresses() -> (http::Uri, http::Uri) {
                 .expect("AXMX_E2E_PORTS is a range first-last");
             let first: u16 = first.parse().expect("AXMX_E2E_PORTS starts with a port");
             let last: u16 = last.parse().expect("AXMX_E2E_PORTS ends with a port");
-            assert_eq!(last - first + 1, 10, "AXMX_E2E_PORTS has exactly 10 ports");
+            assert_eq!(last - first + 1, 16, "AXMX_E2E_PORTS has exactly 16 ports");
             (first + 2, first + 6)
         }
         Err(_) => (9090, 8090),
