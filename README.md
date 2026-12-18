@@ -189,6 +189,6 @@ axmx localnet down
 Test idzie na własnym świeżym localnecie, jak każdy test localnetu: nie zależy od kolejności
 względem innych, a `mania`, którą zakłada stałym kluczem testowym, zostaje na jego localnecie.
 
-Na innych portach niż domyślne: `AXMX_E2E_PORTS=<pierwszy>-<ostatni>` (osiem portów w kolejności
+Na innych portach niż domyślne: `AXMX_E2E_PORTS=<pierwszy>-<ostatni>` (dziesięć portów w kolejności
 flag `axmx localnet up`, jak w testach e2e axmx); test bierze z niego gRPC Mirrorboards (trzeci)
 i strażnika (siódmy).

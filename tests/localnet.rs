@@ -68,7 +68,7 @@ fn addresses() -> (http::Uri, http::Uri) {
                 .expect("AXMX_E2E_PORTS is a range first-last");
             let first: u16 = first.parse().expect("AXMX_E2E_PORTS starts with a port");
             let last: u16 = last.parse().expect("AXMX_E2E_PORTS ends with a port");
-            assert_eq!(last - first + 1, 8, "AXMX_E2E_PORTS has exactly 8 ports");
+            assert_eq!(last - first + 1, 10, "AXMX_E2E_PORTS has exactly 10 ports");
             (first + 2, first + 6)
         }
         Err(_) => (9090, 8090),
