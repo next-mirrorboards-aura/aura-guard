@@ -10,14 +10,19 @@ Stan łańcucha Mirrorboards (tożsamości, nazwy, odwołania delegacji) strażn
 nagłówków Mirrorboards w aurze (FW-11, moduł `mirrorlink`):
 
 - **Węzeł aury instalacji** (`AURA_GUARD_AURA`): strażnik mu **ufa**. Bierze z niego korzeń
-  najnowszego nagłówka Mirrorboards przypiętego klienta 07-tendermint i parametry przypięcia,
-  bez dowodu. To świadome w przekroju 2: to węzeł własnej instalacji. Przed TEE to otwarta
+  najnowszego nagłówka Mirrorboards przypiętego klienta 07-tendermint razem z parametrami
+  przypięcia, jedną odpowiedzią (z tego samego stanu aury), bez dowodu. To świadome w przekroju 2: to węzeł własnej instalacji. Przed TEE to otwarta
   sprawa: lekki klient aury albo nagłówki Mirrorboards sprawdzane w strażniku.
 - **Węzeł Mirrorboards** (`AURA_GUARD_CHAIN`): strażnik mu **nie ufa**. Bierze z niego tylko
   wpisy magazynu tożsamości z dowodem ICS23 (zapytanie ABCI z `prove` na wysokości H−1)
   i sprawdza każdy dowód obecności albo nieobecności korzeniem nagłówka H z aury
   (`mirrorboards_chain_sdk::proof`). Wpis bez dobrego dowodu to `chain_unavailable`
-  z ostrzeżeniem w dzienniku.
+  z ostrzeżeniem w dzienniku. Węzeł, który kłamie, nie obciąża strażnika bez granic: odpowiedź
+  ma najwyżej 64 KiB, ścieżka dowodu najwyżej 64 operacje (`too_deep` przed liczeniem skrótów),
+  dowody liczą się w `spawn_blocking`, poza wątkami asynchronicznymi, a napisy węzła idą do
+  dziennika przycięte i bez znaków sterujących. O tożsamość o numerze z delegacji (niesprawdzonej
+  przed podpisem) strażnik pyta węzeł tylko wtedy, gdy numer jest mniejszy niż następny wolny numer
+  z dowodem; ten odczyt jest jeden na korzeń, więc dowolne numery nie wymuszają odczytu na numer.
 
 Sam strażnik sprawdza też:
 
@@ -26,7 +31,11 @@ Sam strażnik sprawdza też:
   `max_age_seconds` z przypięcia albo z czasem dalej niż 20 s w przyszłości (`max_clock_drift`
   klienta) nie służy;
 - jedną wysokość na wywołanie: tożsamość dzwoniącego, odwołanie jego klucza i wpis usługi
-  strażnika pochodzą z jednego korzenia.
+  strażnika pochodzą z jednego korzenia, który żyje także po sprawdzeniu dowodu i po przyjściu
+  ciała (korzeń, który przekroczył limit wieku w czasie wywołania, to `chain_unavailable`);
+- korzeń tego samego klienta nie cofa się do niższej wysokości; nowy klient (po odpięciu
+  i przypięciu) zaczyna od swojej. Jedno pobranie korzenia naraz: współbieżne wywołania czekają
+  na to samo.
 
 Korzeń żyje w pamięci najwyżej `AURA_GUARD_ROOT_REFRESH` od pobrania (domyślnie 3 s, odstęp
 updatera kopii) i nigdy po `czas nagłówka + max_age_seconds` według zegara strażnika; odczyty
@@ -152,8 +161,10 @@ uruchamia `axmx` i losuje token przy każdym `up`.
 `tests/ledger.rs` sprawdzają `ProvenLedger` na prawdziwych dowodach magazynu Cosmos SDK
 z wektorów `mirrorboards-chain-sdk` (`testdata/proof/vectors.json`): wpisy z dowodem, wpis,
 którego dowód nie dowodzi (zmieniona wartość, ukryte odwołanie, inny klucz, korzeń innej
-wysokości), wiek nagłówka zegarem strażnika na granicach limitu i dryfu, koniec widoku po
-limicie, życie korzenia i odczytów, jedna wysokość widoku i warunki przypięcia. Pozostałe testy
+wysokości, ścieżka ponad limit głębokości), wiek nagłówka zegarem strażnika na granicach limitu
+i dryfu, koniec widoku po limicie (także odczytu, który trwał za długo), życie korzenia
+i odczytów, jedna wysokość widoku, warunki przypięcia, numer spoza łańcucha za jeden odczyt na
+korzeń, korzeń, który się nie cofa, i jedno pobranie przy współbieżnych widokach. Pozostałe testy
 obejmują przejście w gRPC, gRPC-Web i Connect, `watch --follow` przez strażnika, każdą odmowę,
 podmienione nagłówki `Aura-*` i pośredników, kolejność odmów (bez łańcucha i bez czytania ciała
 przed sprawdzeniem nagłówków i treści podpisu, powtórka bez łańcucha i ciała, podpis wywołania

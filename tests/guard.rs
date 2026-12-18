@@ -1315,3 +1315,25 @@ async fn a_delegation_that_ends_while_the_body_arrives_is_refused() {
     guard.stop().await;
     echo.stop().await;
 }
+
+/// Tożsamość i brak odwołania są prawdą tylko na korzeniu, który jeszcze żyje (przegląd K12,
+/// N2): korzeń, który kończy życie, zanim przyjdzie ciało, nie przepuszcza wywołania.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_that_passes_its_age_while_the_body_arrives_refuses_the_call() {
+    let (chain, echo, guard) = pair().await;
+    chain.root_expires_in(std::time::Duration::from_millis(500));
+
+    let answer = send_request(
+        &guard,
+        http::Method::POST,
+        SAY,
+        "application/json",
+        late_body(BODY, std::time::Duration::from_millis(1500)),
+        &signed(BODY),
+    )
+    .await;
+    refused(&answer, "unavailable", "chain_unavailable");
+
+    guard.stop().await;
+    echo.stop().await;
+}

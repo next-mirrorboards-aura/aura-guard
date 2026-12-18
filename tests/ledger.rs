@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aura_chain_sdk::chain::PinnedRoot;
 use aura_chain_sdk::proto::aura::mirrorlink::v1::{Params, Root};
 use aura_guard::ledger::{
     Aura, Clock, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards, ProvenLedger, View,
 };
 use mirrorboards_chain_sdk::chain::Proven;
 use mirrorboards_chain_sdk::delegation::Revocation;
-use mirrorboards_chain_sdk::identity::{REVOCATIONS_PREFIX, identity_key, name_key};
+use mirrorboards_chain_sdk::identity::{REVOCATIONS_PREFIX, identity_key, name_key, numbers_key};
 use mirrorboards_chain_sdk::proof::Op;
 use serde::Deserialize;
 
@@ -117,7 +118,8 @@ impl TestClock {
     }
 }
 
-/// Atrapa węzła aury: przypięcie i korzeń, które test zmienia; liczy pytania o korzeń.
+/// Atrapa węzła aury: przypięcie i korzeń, które test zmienia; liczy pytania o korzeń i może
+/// odpowiadać z opóźnieniem.
 #[derive(Clone)]
 struct FakeAura(Arc<AuraState>);
 
@@ -125,6 +127,7 @@ struct AuraState {
     params: Mutex<Params>,
     root: Mutex<Root>,
     roots: AtomicUsize,
+    delay: Mutex<Duration>,
 }
 
 impl FakeAura {
@@ -145,6 +148,7 @@ impl FakeAura {
                 ..Default::default()
             }),
             roots: AtomicUsize::new(0),
+            delay: Mutex::new(Duration::ZERO),
         }))
     }
 
@@ -156,29 +160,36 @@ impl FakeAura {
         change(&mut self.0.params.lock().unwrap());
     }
 
+    fn delay(&self, by: Duration) {
+        *self.0.delay.lock().unwrap() = by;
+    }
+
     fn roots(&self) -> usize {
         self.0.roots.load(Ordering::SeqCst)
     }
 }
 
 impl Aura for FakeAura {
-    async fn root(&self) -> Result<Root, LedgerError> {
+    async fn latest(&self) -> Result<PinnedRoot, LedgerError> {
         self.0.roots.fetch_add(1, Ordering::SeqCst);
-        Ok(self.0.root.lock().unwrap().clone())
-    }
-
-    async fn params(&self) -> Result<Params, LedgerError> {
-        Ok(self.0.params.lock().unwrap().clone())
+        let delay = *self.0.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        Ok(PinnedRoot {
+            root: self.0.root.lock().unwrap().clone(),
+            params: self.0.params.lock().unwrap().clone(),
+        })
     }
 }
 
-/// Atrapa węzła Mirrorboards: wpisy z dowodami wektorów; zapisuje pytania (klucz, wysokość).
+/// Atrapa węzła Mirrorboards: wpisy z dowodami wektorów; zapisuje pytania (klucz, wysokość)
+/// i może przy każdym pytaniu przesunąć zegar testu, jakby odpowiedź szła długo.
 #[derive(Clone)]
 struct FakeMirrorboards(Arc<NodeState>);
 
 struct NodeState {
     entries: Mutex<HashMap<Vec<u8>, Proven>>,
     asked: Mutex<Vec<(Vec<u8>, i64)>>,
+    slow: Mutex<Option<(TestClock, Duration)>>,
 }
 
 impl FakeMirrorboards {
@@ -191,6 +202,7 @@ impl FakeMirrorboards {
             "delegation key not revoked",
             "unknown name",
             "revoked delegation key",
+            "next identity number",
         ] {
             let case = case(name);
             entries.insert(unhex(&case.key), proven(&case));
@@ -198,6 +210,7 @@ impl FakeMirrorboards {
         Self(Arc::new(NodeState {
             entries: Mutex::new(entries),
             asked: Mutex::new(Vec::new()),
+            slow: Mutex::new(None),
         }))
     }
 
@@ -209,11 +222,19 @@ impl FakeMirrorboards {
     fn asked(&self) -> Vec<(Vec<u8>, i64)> {
         self.0.asked.lock().unwrap().clone()
     }
+
+    /// Każde pytanie przesuwa zegar `clock` o `by`.
+    fn slow(&self, clock: &TestClock, by: Duration) {
+        *self.0.slow.lock().unwrap() = Some((clock.clone(), by));
+    }
 }
 
 impl Mirrorboards for FakeMirrorboards {
     async fn proven(&self, key: &[u8], height: i64) -> Result<Proven, LedgerError> {
         self.0.asked.lock().unwrap().push((key.to_vec(), height));
+        if let Some((clock, by)) = self.0.slow.lock().unwrap().as_ref() {
+            clock.advance(*by);
+        }
         self.0
             .entries
             .lock()
@@ -315,6 +336,14 @@ async fn an_entry_its_proof_does_not_prove_is_refused() {
         "invalid proof",
     );
 
+    // Ścieżka dowodu dłuższa niż limit głębokości: odmowa bez liczenia skrótów.
+    let deep = case("key proof deeper than the depth limit");
+    s.node.answer(identity_key(7), proven(&deep));
+    refused(
+        s.ledger.view().await.unwrap().identity_by_number(7).await,
+        "more than 64 operations",
+    );
+
     // Prawdziwy dowód, ale aura ma korzeń nagłówka innej wysokości.
     let other = setup(Duration::from_secs(5));
     other
@@ -377,13 +406,14 @@ async fn the_root_and_its_reads_live_for_the_refresh_and_a_view_keeps_its_height
     let s = setup(Duration::from_secs(5));
     let first = s.ledger.view().await.unwrap();
     first.identity_by_number(7).await.unwrap();
-    assert_eq!((s.aura.roots(), s.node.asked().len()), (1, 1));
+    // Następny wolny numer i tożsamość.
+    assert_eq!((s.aura.roots(), s.node.asked().len()), (1, 2));
 
     // W odstępie odświeżania: ten sam korzeń i odczyt z pamięci.
     s.clock.advance(REFRESH - Duration::from_nanos(1));
     let second = s.ledger.view().await.unwrap();
     second.identity_by_number(7).await.unwrap();
-    assert_eq!((s.aura.roots(), s.node.asked().len()), (1, 1));
+    assert_eq!((s.aura.roots(), s.node.asked().len()), (1, 2));
 
     // Po odstępie: nowy korzeń z aury, a odczyty od nowa, z jego wysokości.
     s.aura.set_root(|root| root.revision_height = HEIGHT + 3);
@@ -450,4 +480,62 @@ async fn the_system_clock_is_the_default_clock() {
     );
     ledger.view().await.unwrap();
     assert_eq!(aura.roots(), 1);
+}
+
+/// Numer spoza łańcucha (przegląd K12, Ś2): niepodpisany dzwoniący podaje w delegacji dowolny
+/// numer, a strażnik pyta węzeł tylko o następny wolny numer, raz na korzeń.
+#[tokio::test]
+async fn a_number_not_on_the_chain_costs_one_read_per_root() {
+    let s = setup(Duration::from_secs(5));
+    let view = s.ledger.view().await.unwrap();
+    for number in [21, 22, 1_000_000, u64::MAX] {
+        assert_eq!(view.identity_by_number(number).await.unwrap(), None);
+    }
+    assert_eq!(s.node.asked(), vec![(numbers_key(), 9)]);
+}
+
+/// Odczyt, który trwał, aż nagłówek przekroczył limit wieku, nie daje wyniku (przegląd K12, N2),
+/// a widok mówi, kiedy jego korzeń kończy życie.
+#[tokio::test]
+async fn a_read_that_outlives_its_header_is_refused() {
+    let s = setup(Duration::from_secs(50));
+    let view = s.ledger.view().await.unwrap();
+    assert_eq!(
+        view.expires(),
+        i128::from(s.clock.now()) + i128::from(10 * SECOND)
+    );
+
+    s.node
+        .slow(&s.clock, Duration::from_secs(10) + Duration::from_nanos(1));
+    refused(view.identity_by_number(7).await, "passed the age limit");
+}
+
+/// Korzeń tego samego klienta nie cofa się (przegląd K12, N4); nowy klient zaczyna od swojej
+/// wysokości.
+#[tokio::test]
+async fn the_root_of_the_same_client_does_not_go_back() {
+    let s = setup(Duration::from_secs(5));
+    s.ledger.view().await.unwrap();
+
+    s.aura.set_root(|root| root.revision_height = HEIGHT - 1);
+    s.clock.advance(REFRESH);
+    refused(s.ledger.view().await, "after the root of height");
+
+    s.aura
+        .set_params(|params| params.client_id = "07-tendermint-1".to_owned());
+    assert_eq!(s.ledger.view().await.unwrap().height(), HEIGHT - 1);
+}
+
+/// Jedno pobranie korzenia naraz: współbieżne wywołania czekają na to samo pobranie.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_views_fetch_the_root_once() {
+    let s = setup(Duration::from_secs(5));
+    s.aura.delay(Duration::from_millis(100));
+
+    let ledger = &s.ledger;
+    let (a, b, c, d) = tokio::join!(ledger.view(), ledger.view(), ledger.view(), ledger.view());
+    for view in [a, b, c, d] {
+        assert_eq!(view.unwrap().height(), HEIGHT);
+    }
+    assert_eq!(s.aura.roots(), 1);
 }

@@ -66,7 +66,8 @@ pub fn at(seconds: i64) -> Timestamp {
 
 /// Atrapa łańcucha: `mania` (1) z usługą `mania/echo` (2) w tej instalacji, `mania/away` (3)
 /// w innej, `mania/other` (4) innego typu, `zosia` (5) i `zosia/echo` (6), druga usługa tego
-/// typu w tej instalacji. Liczy pytania; może nie odpowiadać albo milczeć.
+/// typu w tej instalacji. Liczy pytania; może nie odpowiadać albo milczeć. Korzeń widoku żyje
+/// bez końca, póki test nie ustawi mu końca życia.
 #[derive(Default)]
 pub struct FakeChain {
     identities: Vec<Identity>,
@@ -76,6 +77,7 @@ pub struct FakeChain {
     wrong_numbers: AtomicBool,
     wrong_names: AtomicBool,
     queries: AtomicUsize,
+    root_expires: Mutex<Option<i128>>,
 }
 
 fn identity(number: u64, name: &str, key: &[u8], service: Option<(&str, &str)>) -> Identity {
@@ -134,6 +136,12 @@ impl FakeChain {
             ],
             ..Default::default()
         })
+    }
+
+    /// Korzeń widoków kończy życie w chwili `at` od teraz.
+    pub fn root_expires_in(&self, at: Duration) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + at;
+        *self.root_expires.lock().unwrap() = Some(i128::try_from(now.as_nanos()).unwrap());
     }
 
     pub fn revoke(&self, identity: u64, key: &[u8]) {
@@ -235,6 +243,10 @@ impl View for SharedChain {
                 Revocation::NotRevoked
             })
             .await
+    }
+
+    fn expires(&self) -> i128 {
+        self.0.root_expires.lock().unwrap().unwrap_or(i128::MAX)
     }
 }
 

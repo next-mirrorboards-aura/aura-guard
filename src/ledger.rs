@@ -9,21 +9,27 @@
 //! Wszystkie odczyty jednego wywołania idą przez jeden [`View`], czyli na jednej wysokości.
 //! Korzeń żyje w pamięci najwyżej [`ProvenLedger::refresh`] od pobrania i nigdy po
 //! `czas nagłówka + max_age` według zegara strażnika; odczyty sprawdzone na korzeniu żyją razem
-//! z nim.
+//! z nim. Korzeń i przypięcie przychodzą z aury jedną odpowiedzią, a korzeń tego samego klienta
+//! nigdy nie cofa się do niższej wysokości.
+//!
+//! Węzeł Mirrorboards, który kłamie, nie obciąża strażnika bez granic: odpowiedź ma najwyżej
+//! [`MIRRORBOARDS_MESSAGE_LIMIT`] bajtów, ścieżka dowodu najwyżej `proof::MAX_DEPTH` operacji,
+//! dowody liczą się poza wątkami asynchronicznymi, a o tożsamość o numerze spoza łańcucha
+//! (nie mniejszym niż następny wolny numer) strażnik węzła nie pyta.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aura_chain_sdk::proto::aura::mirrorlink::v1::{Params, Root};
+use aura_chain_sdk::chain::PinnedRoot;
 use buffa::Message;
 use connectrpc::Protocol;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use mirrorboards_chain_sdk::chain::Proven;
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{
-    REVOKED_VALUE, STORE_KEY, identity_key, name_key, revocation_key,
+    REVOKED_VALUE, STORE_KEY, identity_key, name_key, numbers_key, revocation_key,
 };
 use mirrorboards_chain_sdk::proof;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
@@ -38,14 +44,35 @@ pub const MAX_CLOCK_DRIFT: Duration = Duration::from_secs(20);
 /// Najwięcej odczytów w pamięci jednego korzenia; kolejne idą do węzła bez zapisu.
 pub const READS_PER_ROOT: usize = 4096;
 
+/// Najwięcej bajtów jednej odpowiedzi węzła Mirrorboards. Wpis tożsamości z dowodem ma kilka
+/// kilobajtów; więcej to węzeł, który kłamie.
+pub const MIRRORBOARDS_MESSAGE_LIMIT: usize = 64 * 1024;
+
+/// Najwięcej znaków opisu błędu odczytu: opisy niosą napisy węzłów i idą do dziennika.
+const ERROR_CHARS: usize = 512;
+
 /// Stanu łańcucha nie da się przeczytać: węzeł nie odpowiada, kopia nie jest świeża albo dowód
 /// nie przechodzi.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the Mirrorboards chain did not answer: {0}")]
 pub struct LedgerError(pub String);
 
+/// Błąd odczytu z opisem przyciętym do [`ERROR_CHARS`] znaków, ze znakami sterującymi jako
+/// `\u{…}`.
 fn error(text: impl Into<String>) -> LedgerError {
-    LedgerError(text.into())
+    let mut bounded = String::new();
+    for (index, character) in text.into().chars().enumerate() {
+        if index == ERROR_CHARS {
+            bounded.push('…');
+            break;
+        }
+        if character.is_control() {
+            bounded.extend(character.escape_unicode());
+        } else {
+            bounded.push(character);
+        }
+    }
+    LedgerError(bounded)
 }
 
 /// Stan łańcucha Mirrorboards dla strażnika: widok na jednej wysokości na każde wywołanie.
@@ -77,15 +104,17 @@ pub trait View: Send + Sync + 'static {
         identity: u64,
         key: &[u8],
     ) -> impl Future<Output = Result<Revocation, LedgerError>> + Send;
+
+    /// Koniec życia widoku w nanosekundach od epoki według zegara strażnika: po nim to, co widok
+    /// przeczytał, już nie wystarcza do przepuszczenia wywołania.
+    fn expires(&self) -> i128;
 }
 
 /// Węzeł aury: kopia nagłówków Mirrorboards. Strażnik mu ufa.
 pub trait Aura: Send + Sync + 'static {
-    /// Korzeń najnowszego nagłówka Mirrorboards przypiętego klienta.
-    fn root(&self) -> impl Future<Output = Result<Root, LedgerError>> + Send;
-
-    /// Parametry przypięcia.
-    fn params(&self) -> impl Future<Output = Result<Params, LedgerError>> + Send;
+    /// Korzeń najnowszego nagłówka Mirrorboards przypiętego klienta z przypięciem, z jednej
+    /// odpowiedzi.
+    fn latest(&self) -> impl Future<Output = Result<PinnedRoot, LedgerError>> + Send;
 }
 
 /// Węzeł Mirrorboards: wpisy magazynu tożsamości z dowodem. Strażnik mu nie ufa.
@@ -124,6 +153,8 @@ impl<A, M> std::fmt::Debug for ProvenLedger<A, M> {
 
 /// Korzeń z aury z odczytami sprawdzonymi na nim.
 struct Snapshot {
+    /// Przypięty klient, z którego jest korzeń.
+    client_id: String,
     /// Wysokość nagłówka; dowody są z wysokości o jeden niższej.
     height: u64,
     root: Vec<u8>,
@@ -201,14 +232,26 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         }
 
         let snapshot = Arc::new(self.fetch().await?);
-        *self.current.lock().expect("the root lock is not poisoned") = Some(Arc::clone(&snapshot));
+        let mut current = self.current.lock().expect("the root lock is not poisoned");
+        // Korzeń tego samego klienta nie cofa się: niższy to węzeł aury, który się myli albo
+        // kłamie. Nowy klient (po odpięciu i przypięciu) zaczyna od swojej wysokości.
+        if let Some(previous) = current.as_ref()
+            && previous.client_id == snapshot.client_id
+            && snapshot.height < previous.height
+        {
+            return Err(error(format!(
+                "aura gave the root of height {} of client {} after the root of height {}",
+                snapshot.height, snapshot.client_id, previous.height
+            )));
+        }
+        *current = Some(Arc::clone(&snapshot));
 
         Ok(snapshot)
     }
 
-    /// Pobiera korzeń z aury i sprawdza go zegarem strażnika.
+    /// Pobiera korzeń z przypięciem z aury i sprawdza go zegarem strażnika.
     async fn fetch(&self) -> Result<Snapshot, LedgerError> {
-        let params = self.aura.params().await?;
+        let PinnedRoot { root, params } = self.aura.latest().await?;
         if params.client_id.is_empty() {
             return Err(error("aura pins no Mirrorboards client"));
         }
@@ -222,7 +265,6 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             return Err(error("the pin has no age limit"));
         }
 
-        let root = self.aura.root().await?;
         if root.revision_height < 2 {
             return Err(error(
                 "the root is of a height without a proven height below it",
@@ -249,6 +291,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         }
 
         Ok(Snapshot {
+            client_id: params.client_id,
             height: root.revision_height,
             root: root.root,
             fetched: now,
@@ -292,15 +335,21 @@ impl<M: Mirrorboards> ProvenView<M> {
         self.snapshot.height
     }
 
+    /// Błąd, gdy nagłówek widoku przekroczył limit wieku według zegara strażnika.
+    fn alive(&self) -> Result<(), LedgerError> {
+        if nanos((self.clock)()) > self.snapshot.expires {
+            return Err(error(format!(
+                "the Mirrorboards header {} passed the age limit by the guard's clock",
+                self.snapshot.height
+            )));
+        }
+        Ok(())
+    }
+
     /// Wartość klucza `key` magazynu tożsamości, sprawdzona dowodem; `None`, gdy klucza nie ma.
     async fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>, LedgerError> {
         let snapshot = &self.snapshot;
-        if nanos((self.clock)()) > snapshot.expires {
-            return Err(error(format!(
-                "the Mirrorboards header {} passed the age limit by the guard's clock",
-                snapshot.height
-            )));
-        }
+        self.alive()?;
 
         if let Some(value) = snapshot
             .reads
@@ -314,15 +363,26 @@ impl<M: Mirrorboards> ProvenView<M> {
         let height =
             i64::try_from(snapshot.height - 1).map_err(|_| error("a height beyond i64"))?;
         let proven = self.mirrorboards.proven(key, height).await?;
-        let checked = if proven.value.is_empty() {
-            proof::verify_non_membership(&snapshot.root, STORE_KEY, &proven.ops, key)
-        } else {
-            proof::verify_membership(&snapshot.root, STORE_KEY, &proven.ops, key, &proven.value)
-        };
+        // Skróty dowodu liczą się poza wątkami asynchronicznymi: długi dowód nie wstrzymuje innych
+        // wywołań.
+        let root = snapshot.root.clone();
+        let owned = key.to_vec();
+        let value = proven.value.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            if value.is_empty() {
+                proof::verify_non_membership(&root, STORE_KEY, &proven.ops, &owned)
+            } else {
+                proof::verify_membership(&root, STORE_KEY, &proven.ops, &owned, &value)
+            }
+        })
+        .await
+        .map_err(|_| error("the check of a proof stopped"))?;
         checked.map_err(|invalid| {
             tracing::warn!(%invalid, height, "the Mirrorboards node gave an entry its proof does not prove");
             error(format!("the Mirrorboards node gave an invalid proof: {invalid}"))
         })?;
+        // Odczyt i sprawdzenie trwały: nagłówek mógł w tym czasie przekroczyć limit wieku.
+        self.alive()?;
 
         let value = (!proven.value.is_empty()).then_some(proven.value);
         let mut reads = snapshot
@@ -339,6 +399,21 @@ impl<M: Mirrorboards> ProvenView<M> {
 
 impl<M: Mirrorboards> View for ProvenView<M> {
     async fn identity_by_number(&self, number: u64) -> Result<Option<Identity>, LedgerError> {
+        // Numer spoza łańcucha (niesprawdzony numer z delegacji) kosztuje jeden odczyt na korzeń,
+        // wspólny dla wszystkich numerów, nie odczyt na numer.
+        let next = match self.read(&numbers_key()).await? {
+            None => 0,
+            Some(value) => u64::from_be_bytes(
+                value
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| error("a proven next identity number that is not 8 bytes"))?,
+            ),
+        };
+        if number >= next {
+            return Ok(None);
+        }
+
         let Some(value) = self.read(&identity_key(number)).await? else {
             return Ok(None);
         };
@@ -371,6 +446,10 @@ impl<M: Mirrorboards> View for ProvenView<M> {
             Some(_) => Err(error("a proven revocation with an unknown value")),
         }
     }
+
+    fn expires(&self) -> i128 {
+        self.snapshot.expires
+    }
 }
 
 /// Węzeł aury przez gRPC.
@@ -393,16 +472,9 @@ impl AuraNode {
 }
 
 impl Aura for AuraNode {
-    async fn root(&self) -> Result<Root, LedgerError> {
+    async fn latest(&self) -> Result<PinnedRoot, LedgerError> {
         self.chain
             .mirrorboards_root()
-            .await
-            .map_err(|failure| error(format!("aura: {failure}")))
-    }
-
-    async fn params(&self) -> Result<Params, LedgerError> {
-        self.chain
-            .mirrorlink_params()
             .await
             .map_err(|failure| error(format!("aura: {failure}")))
     }
@@ -421,7 +493,9 @@ impl MirrorboardsNode {
         Self {
             chain: mirrorboards_chain_sdk::chain::Chain::new(
                 connection,
-                ClientConfig::new(uri).with_protocol(Protocol::Grpc),
+                ClientConfig::new(uri)
+                    .with_protocol(Protocol::Grpc)
+                    .with_default_max_message_size(MIRRORBOARDS_MESSAGE_LIMIT),
             ),
         }
     }

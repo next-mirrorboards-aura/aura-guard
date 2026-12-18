@@ -29,6 +29,8 @@ pub(crate) struct Pending {
     identity: u64,
     call: VerifiedCall,
     delegation_ends: Timestamp,
+    /// Koniec życia korzenia, na którym sprawdzono dzwoniącego (nanosekundy od epoki).
+    root_expires: i128,
 }
 
 impl Pending {
@@ -162,11 +164,12 @@ pub(crate) async fn before_body<L: Ledger>(
         identity: issuer.number,
         call,
         delegation_ends: authorized.not_after().clone(),
+        root_expires: view.expires(),
     })
 }
 
-/// Kończy sprawdzenie ciałem `body`: skrót z podpisu, okno wywołania i okres delegacji na
-/// świeżym zegarze, nonce.
+/// Kończy sprawdzenie ciałem `body`: skrót z podpisu, okno wywołania, okres delegacji i życie
+/// korzenia, na którym sprawdzono dzwoniącego, na świeżym zegarze, nonce.
 pub(crate) fn after_body(
     pending: Pending,
     body: &[u8],
@@ -182,6 +185,14 @@ pub(crate) fn after_body(
             Reason::DelegationExpired,
             "the delegation ended while the body arrived",
         ));
+    }
+    // To, co strażnik przeczytał z łańcucha (tożsamość, brak odwołania), jest prawdą tylko
+    // na korzeniu, który jeszcze żyje.
+    if instant(&now) > pending.root_expires {
+        return Err(chain_refusal(LedgerError(
+            "the Mirrorboards header of the checks passed the age limit while the body arrived"
+                .to_owned(),
+        )));
     }
 
     nonces
