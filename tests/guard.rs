@@ -872,7 +872,6 @@ async fn a_call_whose_window_ends_while_its_body_arrives_is_refused() {
     echo.stop().await;
 }
 
-/// Klient Connect `zosia` przez strażnika.
 /// Strażnik otwiera połączenie z usługą z oknem strumienia `SERVICE_STREAM_WINDOW` i oknem
 /// połączenia na okna wszystkich `max_calls` wywołań, więc nieczytana odpowiedź zajmuje najwyżej
 /// własne okno. Atrapa usługi czyta surowe ramki HTTP/2, które strażnik wysyła zaraz po prefiksie:
@@ -904,7 +903,10 @@ async fn the_guard_opens_the_service_connection_with_its_windows() {
         .expect("the guard connects in time")
         .unwrap();
     let mut preface = [0; 24];
-    socket.read_exact(&mut preface).await.unwrap();
+    tokio::time::timeout(PATIENCE, socket.read_exact(&mut preface))
+        .await
+        .expect("the preface comes in time")
+        .unwrap();
     assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
     // Pusta ramka SETTINGS serwera.
     socket
@@ -923,7 +925,10 @@ async fn the_guard_opens_the_service_connection_with_its_windows() {
         let (kind, flags) = (header[3], header[4]);
         let stream = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
         let mut payload = vec![0; length];
-        socket.read_exact(&mut payload).await.unwrap();
+        tokio::time::timeout(PATIENCE, socket.read_exact(&mut payload))
+            .await
+            .expect("the frame comes whole in time")
+            .unwrap();
         match kind {
             // SETTINGS bez ACK; bez INITIAL_WINDOW_SIZE okno strumienia to 65 535.
             4 if flags & 1 == 0 => {
@@ -956,6 +961,7 @@ async fn the_guard_opens_the_service_connection_with_its_windows() {
     call.abort();
 }
 
+/// Klient Connect `zosia` przez strażnika.
 fn zosia_client(guard: &Running) -> EchoClient<Signing<HttpClient>> {
     let now = now().seconds;
     EchoClient::new(

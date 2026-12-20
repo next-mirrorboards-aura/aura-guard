@@ -12,7 +12,10 @@ use std::sync::Arc;
 use aura_chain_sdk::proto::aura::guard::v1::GUARD_SERVICE_NAME;
 use aura_guard::ledger::{AuraNode, MirrorboardsNode, ProvenLedger, Serving};
 use aura_guard::ratchet::Ratchet;
-use aura_guard::{BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Settings, nonces};
+use aura_guard::{
+    BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Settings, nonces,
+    service_connection_window,
+};
 use korea::caller::CallerEnvelope;
 use korea::envelope::{Envelope, NonZeroDuration};
 
@@ -153,6 +156,13 @@ fn limits(envelope: &GuardEnvelope) -> Result<(), String> {
             envelope.calls_per_identity, envelope.max_calls
         ));
     }
+    let max_calls = usize::try_from(envelope.max_calls.get()).expect("u32 fits in usize");
+    if service_connection_window(max_calls).is_none() {
+        return Err(format!(
+            "AURA_GUARD_MAX_CALLS ({}) is above the calls whose HTTP/2 windows fit in one connection to the service",
+            envelope.max_calls
+        ));
+    }
     Ok(())
 }
 
@@ -228,6 +238,12 @@ mod tests {
     #[test]
     fn the_share_of_an_identity_fits_in_the_limit_of_the_guard() {
         assert_eq!(limits(&envelope("32", "32")), Ok(()));
+        assert_eq!(limits(&envelope("8191", "32")), Ok(()));
+        assert!(
+            limits(&envelope("8192", "32"))
+                .unwrap_err()
+                .contains("AURA_GUARD_MAX_CALLS (8192)")
+        );
         assert_eq!(limits(&envelope("128", "32")), Ok(()));
         assert_eq!(
             limits(&envelope("32", "33")),

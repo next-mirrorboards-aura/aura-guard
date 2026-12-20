@@ -95,6 +95,19 @@ pub const MAX_CALLS: usize = 128;
 /// więc nieczytane odpowiedzi nie zajmą go całego i nie zatrzymają odpowiedzi innych wywołań.
 pub const SERVICE_STREAM_WINDOW: u32 = 256 * 1024;
 
+/// Największe okno HTTP/2 (RFC 9113, 6.9.1).
+const MAX_WINDOW: u32 = (1 << 31) - 1;
+
+/// Okno połączenia z usługą na okna wszystkich `max_calls` wywołań w locie: nieczytany strumień
+/// zajmuje najwyżej własne okno, a reszta połączenia zostaje dla innych. `None`, gdy się nie
+/// mieszczą w największym oknie HTTP/2 (od 8192 wywołań).
+pub fn service_connection_window(max_calls: usize) -> Option<u32> {
+    u32::try_from(max_calls)
+        .ok()
+        .and_then(|calls| calls.checked_mul(SERVICE_STREAM_WINDOW))
+        .filter(|window| *window <= MAX_WINDOW)
+}
+
 /// Domyślny przydział wywołań w locie jednej tożsamości.
 pub const CALLS_PER_IDENTITY: usize = 32;
 

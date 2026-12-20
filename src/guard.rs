@@ -27,7 +27,10 @@ use crate::quota::{Quota, QuotaError, Share};
 use crate::refusal::{Reason, Refusal};
 use crate::registry::Registry;
 use crate::response::{self, Held};
-use crate::{ENVELOPE, MAX_BODY_BYTES, MAX_MESSAGE_BYTES, SERVICE_STREAM_WINDOW, Settings};
+use crate::{
+    ENVELOPE, MAX_BODY_BYTES, MAX_MESSAGE_BYTES, SERVICE_STREAM_WINDOW, Settings,
+    service_connection_window,
+};
 
 /// Błąd ciała odpowiedzi.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -106,7 +109,10 @@ impl<L: Ledger> Guard<L> {
         );
         let connection = Http2Connection::builder()
             .initial_stream_window_size(SERVICE_STREAM_WINDOW)
-            .initial_connection_window_size(connection_window(settings.max_calls))
+            .initial_connection_window_size(
+                service_connection_window(settings.max_calls)
+                    .expect("the windows of all calls fit in the window of one connection"),
+            )
             .adaptive_window(false)
             .lazy_plaintext(service.clone())
             .shared(64);
@@ -450,23 +456,6 @@ impl<L: Ledger> Inner<L> {
 }
 
 /// Nagłówki kodowania treści: HTTP, wiadomości Connect i wiadomości gRPC (i gRPC-Web).
-/// Największe okno HTTP/2 (RFC 9113, 6.9.1).
-const MAX_WINDOW: u32 = (1 << 31) - 1;
-
-/// Okno połączenia z usługą mieści okna wszystkich `max_calls` wywołań w locie: nieczytany
-/// strumień zajmuje najwyżej własne okno, a reszta połączenia zostaje dla innych.
-///
-/// # Panics
-///
-/// Gdy okna wszystkich wywołań nie mieszczą się w największym oknie HTTP/2.
-fn connection_window(max_calls: usize) -> u32 {
-    u32::try_from(max_calls)
-        .ok()
-        .and_then(|calls| calls.checked_mul(SERVICE_STREAM_WINDOW))
-        .filter(|window| *window <= MAX_WINDOW)
-        .expect("the windows of all calls fit in the window of one connection")
-}
-
 const CONTENT_ENCODINGS: [HeaderName; 3] = [
     header::CONTENT_ENCODING,
     HeaderName::from_static("connect-content-encoding"),
@@ -772,17 +761,19 @@ mod tests {
 
     #[test]
     fn the_connection_window_holds_the_stream_windows_of_all_calls() {
-        use super::connection_window;
-        use crate::SERVICE_STREAM_WINDOW;
+        use crate::{SERVICE_STREAM_WINDOW, service_connection_window};
 
-        assert_eq!(connection_window(1), SERVICE_STREAM_WINDOW);
-        assert_eq!(connection_window(crate::MAX_CALLS), 32 * 1024 * 1024);
-        assert_eq!(connection_window(8191), 8191 * SERVICE_STREAM_WINDOW);
+        assert_eq!(service_connection_window(1), Some(SERVICE_STREAM_WINDOW));
+        assert_eq!(
+            service_connection_window(crate::MAX_CALLS),
+            Some(32 * 1024 * 1024)
+        );
+        assert_eq!(
+            service_connection_window(8191),
+            Some(8191 * SERVICE_STREAM_WINDOW)
+        );
         for calls in [8192, usize::MAX] {
-            assert!(
-                std::panic::catch_unwind(|| connection_window(calls)).is_err(),
-                "{calls}"
-            );
+            assert_eq!(service_connection_window(calls), None, "{calls}");
         }
     }
 

@@ -1051,6 +1051,7 @@ mod tests {
             "aura-caller-identity",
             HeaderValue::from_static("mania/ala"),
         );
+        trailers.insert("aura_guard", HeaderValue::from_static("x"));
         answer.service.send_trailers(trailers).await.unwrap();
         let trailers = answer
             .next()
