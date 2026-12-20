@@ -5,8 +5,9 @@ mod common;
 
 use aura_chain_sdk::proto::aura::guard::v1::{GuardClient, ViewRequest};
 use aura_guard::ledger::Standing;
+use bytes::Bytes;
 use common::*;
-use connectrpc::client::{ClientConfig, Http2Connection, HttpClient};
+use connectrpc::client::{ClientConfig, Http2Connection, HttpClient, full_body};
 use connectrpc::{ErrorCode, Protocol};
 use http::HeaderMap;
 use mirrorboards_chain_sdk::call;
@@ -161,6 +162,8 @@ async fn the_service_gets_the_caller_and_the_body_but_not_the_signature() {
     headers.push(("x_forwarded_host", "inny".to_owned()));
     headers.push(("forwarded", "for=10.0.0.1".to_owned()));
     headers.push(("x-request-id", "7".to_owned()));
+    headers.push(("accept-encoding", "gzip, br".to_owned()));
+    headers.push(("connect-accept-encoding", "gzip".to_owned()));
     let answer = say_raw(&guarding, BODY, &headers).await;
     assert_eq!(answer.status, http::StatusCode::OK);
     let seen = String::from_utf8(answer.body.to_vec()).unwrap();
@@ -174,6 +177,10 @@ async fn the_service_gets_the_caller_and_the_body_but_not_the_signature() {
         token.as_str(),
         "content-type: application/json",
         "x-request-id: 7",
+        // Odpowiedź bez kompresji (FW-294): strażnik nadpisuje każde ogłoszenie kodowań.
+        "accept-encoding: identity",
+        "connect-accept-encoding: identity",
+        "grpc-accept-encoding: identity",
     ] {
         assert!(lines.contains(&line), "{line} in {seen}");
     }
@@ -611,25 +618,40 @@ async fn a_full_nonce_share_refuses_only_its_identity() {
     echo.stop().await;
 }
 
+/// Ciało ponad wiadomość w kopercie odpada od razu, a wywołanie Connect bez strumienia z ciałem
+/// ponad wiadomość (FW-294) po przeczytaniu ciała.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_body_above_the_limit_is_refused() {
     let chain = FakeChain::new();
     let echo = echo().await;
-    let guard = guard(
-        aura_guard::Settings {
-            max_body_bytes: 16,
-            ..settings()
-        },
-        chain,
-        echo.uri(),
-    )
-    .await;
+    let guard = guard(settings(), chain, echo.uri()).await;
 
-    refused(
-        &say_raw(&guard, BODY, &signed(BODY)).await,
-        "resource_exhausted",
-        "body_too_large",
-    );
+    let connection = Http2Connection::connect_plaintext(guard.uri())
+        .await
+        .unwrap()
+        .shared(4);
+    for (length, detail) in [
+        (aura_guard::MAX_BODY_BYTES + 1, "the body has more than"),
+        (aura_guard::MAX_MESSAGE_BYTES + 1, "a message has more than"),
+    ] {
+        let body = vec![b' '; length];
+        let answer = send_request_with(
+            &connection,
+            &guard,
+            http::Method::POST,
+            SAY,
+            "application/json",
+            full_body(Bytes::from(body.clone())),
+            &signed(&body),
+        )
+        .await;
+        refused(&answer, "resource_exhausted", "body_too_large");
+        assert!(
+            answer.connect_error().1.contains(detail),
+            "{length}: {:?}",
+            answer.connect_error()
+        );
+    }
 
     guard.stop().await;
     echo.stop().await;
@@ -851,6 +873,89 @@ async fn a_call_whose_window_ends_while_its_body_arrives_is_refused() {
 }
 
 /// Klient Connect `zosia` przez strażnika.
+/// Strażnik otwiera połączenie z usługą z oknem strumienia `SERVICE_STREAM_WINDOW` i oknem
+/// połączenia na okna wszystkich `max_calls` wywołań, więc nieczytana odpowiedź zajmuje najwyżej
+/// własne okno. Atrapa usługi czyta surowe ramki HTTP/2, które strażnik wysyła zaraz po prefiksie:
+/// SETTINGS (`INITIAL_WINDOW_SIZE`) i WINDOW_UPDATE strumienia 0.
+#[tokio::test]
+async fn the_guard_opens_the_service_connection_with_its_windows() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let service: http::Uri = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let max_calls = 40;
+    let guarding = guard(
+        aura_guard::Settings {
+            max_calls,
+            ..settings()
+        },
+        FakeChain::new(),
+        service,
+    )
+    .await;
+    let call = tokio::spawn(async move {
+        say_raw(&guarding, BODY, &signed(BODY)).await;
+    });
+
+    let (mut socket, _) = tokio::time::timeout(PATIENCE, listener.accept())
+        .await
+        .expect("the guard connects in time")
+        .unwrap();
+    let mut preface = [0; 24];
+    socket.read_exact(&mut preface).await.unwrap();
+    assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+    // Pusta ramka SETTINGS serwera.
+    socket
+        .write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
+        .await
+        .unwrap();
+
+    let (mut stream_window, mut connection_window) = (None, None);
+    while stream_window.is_none() || connection_window.is_none() {
+        let mut header = [0; 9];
+        tokio::time::timeout(PATIENCE, socket.read_exact(&mut header))
+            .await
+            .expect("the frames of the guard come in time")
+            .unwrap();
+        let length = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
+        let (kind, flags) = (header[3], header[4]);
+        let stream = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+        let mut payload = vec![0; length];
+        socket.read_exact(&mut payload).await.unwrap();
+        match kind {
+            // SETTINGS bez ACK; bez INITIAL_WINDOW_SIZE okno strumienia to 65 535.
+            4 if flags & 1 == 0 => {
+                let initial = payload
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
+                    .filter(|setting| u16::from_be_bytes([setting[0], setting[1]]) == 4)
+                    .map(|setting| {
+                        u32::from_be_bytes([setting[2], setting[3], setting[4], setting[5]])
+                    })
+                    .next_back();
+                stream_window = Some(initial.unwrap_or(65_535));
+            }
+            // Pierwsza WINDOW_UPDATE połączenia, przed jakimikolwiek danymi.
+            8 if stream == 0 && connection_window.is_none() => {
+                let increment =
+                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        & 0x7fff_ffff;
+                connection_window = Some(65_535 + increment);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(stream_window, Some(aura_guard::SERVICE_STREAM_WINDOW));
+    assert_eq!(
+        connection_window,
+        Some(40 * aura_guard::SERVICE_STREAM_WINDOW)
+    );
+    call.abort();
+}
+
 fn zosia_client(guard: &Running) -> EchoClient<Signing<HttpClient>> {
     let now = now().seconds;
     EchoClient::new(
@@ -1034,8 +1139,8 @@ async fn a_service_that_does_not_answer_times_out() {
             &stream,
             SAY,
             "application/connect+json",
-            BODY,
-            &signed(BODY),
+            &enveloped(BODY),
+            &signed(&enveloped(BODY)),
         ),
     )
     .await
@@ -1048,8 +1153,9 @@ async fn a_service_that_does_not_answer_times_out() {
 }
 
 /// Akcja bez strumienia trwa dłużej niż limit otwarcia strumienia i przechodzi (przegląd K8, B2),
-/// a bajty jej ciała wracają, gdy usługa je weźmie, nie dopiero z odpowiedzią (B1): przydział
-/// mieści jedno ciało, a drugie wywołanie tej samej tożsamości przechodzi w trakcie pierwszego.
+/// a bajty jej ciała wracają, gdy usługa je weźmie, nie dopiero z odpowiedzią (B1): pierwsze
+/// ciało zajmuje cały przydział, a drugie wywołanie tej samej tożsamości przechodzi w trakcie
+/// pierwszego.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_slow_unary_action_passes_and_its_body_bytes_return_once_the_service_has_them() {
     let delay = std::time::Duration::from_secs(1);
@@ -1063,9 +1169,8 @@ async fn a_slow_unary_action_passes_and_its_body_bytes_return_once_the_service_h
         guard(
             aura_guard::Settings {
                 stream_timeout: std::time::Duration::from_millis(200),
-                max_body_bytes: BODY.len(),
-                body_bytes_per_identity: BODY.len(),
-                body_bytes_in_flight: BODY.len(),
+                body_bytes_per_identity: aura_guard::MAX_BODY_BYTES,
+                body_bytes_in_flight: aura_guard::MAX_BODY_BYTES,
                 ..settings()
             },
             FakeChain::new(),
@@ -1077,7 +1182,11 @@ async fn a_slow_unary_action_passes_and_its_body_bytes_return_once_the_service_h
     let started = tokio::time::Instant::now();
     let first = {
         let guard = guard.clone();
-        tokio::spawn(async move { say_raw(&guard, BODY, &signed(BODY)).await })
+        let body = vec![b' '; aura_guard::MAX_MESSAGE_BYTES];
+        tokio::spawn(async move {
+            let headers = with_length(signed(&body), body.len());
+            say_raw(&guard, &body, &headers).await
+        })
     };
     let deadline = tokio::time::Instant::now() + PATIENCE;
     while bodies.load(std::sync::atomic::Ordering::SeqCst) < 1 {
@@ -1169,6 +1278,12 @@ fn zosia_delegation() -> Vec<u8> {
     delegation_of(5, &ZOSIA, now - 60, now + 3600)
 }
 
+/// `body` w kopercie strumienia bez flag.
+fn enveloped(body: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(body.len()).unwrap().to_be_bytes();
+    [&[0][..], &length, body].concat()
+}
+
 /// Nagłówki z jawnym `Content-Length`.
 fn with_length(
     mut headers: Vec<(&'static str, String)>,
@@ -1188,9 +1303,8 @@ async fn body_bytes_are_limited_per_identity_and_in_total() {
     let guard = std::sync::Arc::new(
         guard(
             aura_guard::Settings {
-                max_body_bytes: 64,
-                body_bytes_per_identity: 64,
-                body_bytes_in_flight: 100,
+                body_bytes_per_identity: aura_guard::MAX_BODY_BYTES,
+                body_bytes_in_flight: aura_guard::MAX_BODY_BYTES + 36,
                 ..settings()
             },
             chain.clone(),
@@ -1220,7 +1334,8 @@ async fn body_bytes_are_limited_per_identity_and_in_total() {
     let answer = say_raw(&guard, BODY, &mania_say()).await;
     assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
 
-    // 74 bajty w locie: 30 więcej mania by się zmieściło w jej przydziale, ale nie w limicie.
+    // Przydział zosia i 10 bajtów mania w locie: 30 więcej mania by się zmieściło w jej
+    // przydziale, ale nie w limicie.
     let answer = send_request(
         &guard,
         http::Method::POST,
@@ -1507,6 +1622,132 @@ async fn a_grpc_answer_with_its_status_in_the_headers_keeps_it() {
     service.stop().await;
 }
 
+/// Unarna odpowiedź usługi (FW-294) przechodzi z dokładnym `Content-Length` do limitu wiadomości
+/// włącznie i bez nagłówków ani trailerów Connect `Aura-*` (FW-295); dłuższa, bez długości albo
+/// skompresowana to odmowa strażnika w protokole wywołania.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unary_answer_passes_only_whole_uncompressed_and_within_the_limit() {
+    let at_limit: &'static [u8] =
+        Box::leak(vec![b'a'; aura_guard::MAX_MESSAGE_BYTES].into_boxed_slice());
+    let above: &'static [u8] =
+        Box::leak(vec![b'a'; aura_guard::MAX_MESSAGE_BYTES + 1].into_boxed_slice());
+    let json = ("content-type", "application/json");
+
+    let service = canned_service(Canned {
+        headers: vec![
+            json,
+            ("aura-caller-identity", "mania/ala"),
+            ("trailer-aura-refusal", "x"),
+        ],
+        body: at_limit,
+    })
+    .await;
+    let guarding = guard(settings(), FakeChain::new(), service.uri()).await;
+    let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    assert_eq!(answer.body.len(), aura_guard::MAX_MESSAGE_BYTES);
+    assert!(
+        !answer
+            .headers
+            .keys()
+            .any(|name| name.as_str().contains("aura")),
+        "{:?}",
+        answer.headers
+    );
+    guarding.stop().await;
+    service.stop().await;
+
+    for (headers, body, code, reason) in [
+        (vec![json], above, "resource_exhausted", "answer_too_large"),
+        (
+            vec![json, ("content-encoding", "gzip")],
+            &b"{}"[..],
+            "internal",
+            "answer_not_supported",
+        ),
+        (
+            vec![json, ("connect-content-encoding", "gzip")],
+            &b"{}"[..],
+            "internal",
+            "answer_not_supported",
+        ),
+    ] {
+        let service = canned_service(Canned { headers, body }).await;
+        let guarding = guard(settings(), FakeChain::new(), service.uri()).await;
+        refused(&say_raw(&guarding, BODY, &signed(BODY)).await, code, reason);
+        guarding.stop().await;
+        service.stop().await;
+    }
+
+    // Pusta odpowiedź kończy się w nagłówkach: jej długość jest znana bez `Content-Length`.
+    let service = bodiless_service(Bodiless {
+        headers: vec![("content-type", "application/proto")],
+    })
+    .await;
+    let guarding = guard(settings(), FakeChain::new(), service.uri()).await;
+    let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    assert!(answer.body.is_empty());
+    guarding.stop().await;
+    service.stop().await;
+
+    let service = unsized_service(Unsized {
+        headers: vec![json],
+        body: b"{}",
+    })
+    .await;
+    let guarding = guard(settings(), FakeChain::new(), service.uri()).await;
+    let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
+    refused(&answer, "internal", "answer_not_supported");
+    assert!(
+        answer.connect_error().1.contains("Content-Length"),
+        "{:?}",
+        answer.connect_error()
+    );
+    guarding.stop().await;
+    service.stop().await;
+}
+
+/// Wywołanie przez strażnika idzie bez kompresji (FW-294): kodowanie treści, koperta
+/// skompresowana i `application/grpc-web-text` to odmowa, zanim usługa coś dostanie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_compressed_call_is_refused() {
+    let (_chain, echo, guarding) = pair().await;
+    for (content_type, header, body) in [
+        (
+            "application/json",
+            Some(("content-encoding", "gzip")),
+            BODY.to_vec(),
+        ),
+        (
+            "application/connect+json",
+            Some(("connect-content-encoding", "gzip")),
+            [&[0, 0, 0, 0, 2][..], b"{}"].concat(),
+        ),
+        (
+            "application/grpc",
+            Some(("grpc-encoding", "gzip")),
+            vec![0, 0, 0, 0, 0],
+        ),
+        ("application/grpc", None, vec![1, 0, 0, 0, 0]),
+        ("application/grpc-web-text", None, b"AAAAAAA=".to_vec()),
+    ] {
+        let mut headers = signed(&body);
+        if let Some((name, value)) = header {
+            headers.push((name, value.to_owned()));
+        }
+        let answer = send_raw(&guarding, SAY, content_type, &body, &headers).await;
+        let text =
+            String::from_utf8_lossy(&answer.body).into_owned() + &format!("{:?}", answer.headers);
+        assert!(
+            text.contains("request_not_supported"),
+            "{content_type} {header:?}: {text}"
+        );
+    }
+    guarding.stop().await;
+    echo.stop().await;
+}
+
 /// Strumień, który strażnik może skończyć sam, nie niesie długości ciała od usługi: łagodny
 /// koniec zmienia długość.
 #[tokio::test(flavor = "multi_thread")]
@@ -1523,8 +1764,8 @@ async fn a_stream_the_guard_can_end_does_not_carry_the_length_of_the_service() {
         &guarding,
         SAY,
         "application/connect+json",
-        BODY,
-        &signed(BODY),
+        &enveloped(BODY),
+        &signed(&enveloped(BODY)),
     )
     .await;
     assert_eq!(answer.status, http::StatusCode::OK);

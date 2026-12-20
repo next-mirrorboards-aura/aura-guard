@@ -20,7 +20,6 @@ use http::{Method, Request, Response, Uri, Version};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 
-use crate::Settings;
 use crate::check;
 use crate::ledger::Ledger;
 use crate::nonces::Nonces;
@@ -28,6 +27,7 @@ use crate::quota::{Quota, QuotaError, Share};
 use crate::refusal::{Reason, Refusal};
 use crate::registry::Registry;
 use crate::response::{self, Held};
+use crate::{ENVELOPE, MAX_BODY_BYTES, MAX_MESSAGE_BYTES, SERVICE_STREAM_WINDOW, Settings};
 
 /// Błąd ciała odpowiedzi.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -94,20 +94,28 @@ impl<L: Ledger> Guard<L> {
     ///
     /// # Panics
     ///
-    /// Gdy jedno ciało nie mieści się w przydziale bajtów ciał tożsamości albo przydział
+    /// Gdy okna wszystkich wywołań w locie ([`Settings::max_calls`] razy
+    /// [`crate::SERVICE_STREAM_WINDOW`]) nie mieszczą się w oknie połączenia HTTP/2, gdy jedno
+    /// ciało nie mieści się w przydziale bajtów ciał tożsamości albo przydział
     /// tożsamości (wywołań albo bajtów) w limicie strażnika, i poza środowiskiem tokio: strażnik
     /// uruchamia w nim ponowną ocenę odpowiedzi w locie, która trwa, póki ledger publikuje.
     pub fn new(settings: Settings, ledger: L, service: Uri) -> Self {
         assert!(
-            settings.max_body_bytes <= settings.body_bytes_per_identity,
+            MAX_BODY_BYTES <= settings.body_bytes_per_identity,
             "a body must fit in the body bytes of one identity"
         );
-        let connection = Http2Connection::lazy_plaintext(service.clone()).shared(64);
+        let connection = Http2Connection::builder()
+            .initial_stream_window_size(SERVICE_STREAM_WINDOW)
+            .initial_connection_window_size(connection_window(settings.max_calls))
+            .adaptive_window(false)
+            .lazy_plaintext(service.clone())
+            .shared(64);
         let registry = Registry::new(ledger.published());
         tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let ledger = Arc::new(ledger);
         let view =
             ConnectRpcService::new(Router::new().add_service(Arc::new(View(Arc::clone(&ledger)))))
+                .with_compression(connectrpc::CompressionRegistry::new())
                 .with_limits(
                     Limits::default()
                         .with_max_request_body_size(VIEW_BODY_BYTES)
@@ -258,6 +266,7 @@ impl<L: Ledger> Inner<L> {
                 "the path is not a method of the service behind this guard",
             ));
         }
+        uncompressed(&parts.headers)?;
 
         let pending = check::before_body(
             &self.settings,
@@ -281,7 +290,7 @@ impl<L: Ledger> Inner<L> {
 
         // Bajty ciała przed ciałem: tyle, ile zapowiada `Content-Length`, a bez niego najwięcej,
         // ile wolno (przegląd K8, B1). Wracają, gdy usługa weźmie ciało.
-        let max = self.settings.max_body_bytes;
+        let max = MAX_BODY_BYTES;
         let length = content_length(&parts.headers);
         let limit = match length {
             Some(length) if length > max => {
@@ -325,6 +334,7 @@ impl<L: Ledger> Inner<L> {
             }
         })?
         .to_bytes();
+        whole_messages(response::family(&parts.headers), &body)?;
 
         let identity = pending.caller().to_owned();
         let judged = pending.judged().clone();
@@ -333,6 +343,11 @@ impl<L: Ledger> Inner<L> {
         let mut headers = parts.headers;
         strip(&mut headers);
         caller.write(&mut headers, &self.settings.guard_token);
+        // Odpowiedź bez kompresji (FW-294): bez nagłówka connectrpc wziąłby kodowanie żądania,
+        // a przeglądarka dopisuje swoje `Accept-Encoding` sama.
+        for name in ACCEPT_ENCODINGS {
+            headers.insert(name, http::HeaderValue::from_static("identity"));
+        }
 
         let uri = Uri::builder()
             .scheme("http")
@@ -388,24 +403,175 @@ impl<L: Ledger> Inner<L> {
         for name in &HOP_BY_HOP {
             parts.headers.remove(name);
         }
-        let ending = response::ending(asked, parts.status, &parts.headers);
-        if ending.is_ok() {
-            // Łagodny koniec zmienia długość ciała.
-            parts.headers.remove(http::header::CONTENT_LENGTH);
+        response::strip_aura(&mut parts.headers);
+        if encoded(&parts.headers) {
+            return Err(Refusal::new(
+                Reason::AnswerNotSupported,
+                "the answer of the service is compressed (FW-294)",
+            ));
         }
-        let body = Held::new(
-            body.map_err(Into::into).boxed_unsync(),
-            ticket,
-            ending,
-            slot,
-        );
+        let ending = response::ending(asked, parts.status, &parts.headers);
+        let body = body.map_err(Into::into).boxed_unsync();
+        let body = if ending.is_ok() {
+            // Łagodny koniec zmienia długość ciała; wiadomości liczy `Held` z ich kopert.
+            parts.headers.remove(http::header::CONTENT_LENGTH);
+            body
+        } else {
+            // Bez kopert (unarna odpowiedź Connect) strażnik zna rozmiar wiadomości tylko
+            // z dokładnego `Content-Length` (FW-294); dłuższe ciało tnie `Limited`.
+            let length = if http_body::Body::is_end_stream(&body) {
+                Some(0)
+            } else {
+                content_length(&parts.headers)
+            };
+            match length {
+                Some(length) if length <= MAX_MESSAGE_BYTES => Limited::new(body, length)
+                    .map_err(Into::into)
+                    .boxed_unsync(),
+                Some(_) => {
+                    return Err(Refusal::new(
+                        Reason::AnswerTooLarge,
+                        format!(
+                            "the answer of the service has more than {MAX_MESSAGE_BYTES} bytes (FW-294)"
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(Refusal::new(
+                        Reason::AnswerNotSupported,
+                        "the answer of the service has no exact Content-Length (FW-294)",
+                    ));
+                }
+            }
+        };
+        let body = Held::new(body, ticket, ending, slot);
         Ok(Response::from_parts(parts, body.boxed_unsync()))
     }
 }
 
-/// `Content-Length` żądania: dokładnie jeden, liczba dziesiętna. HTTP/2 pilnuje, by ciało
-/// miało tyle bajtów; bez niego (albo z niepoprawnym, którego HTTP/2 i tak nie przepuści)
-/// strażnik liczy najwięcej, ile wolno.
+/// Nagłówki kodowania treści: HTTP, wiadomości Connect i wiadomości gRPC (i gRPC-Web).
+/// Największe okno HTTP/2 (RFC 9113, 6.9.1).
+const MAX_WINDOW: u32 = (1 << 31) - 1;
+
+/// Okno połączenia z usługą mieści okna wszystkich `max_calls` wywołań w locie: nieczytany
+/// strumień zajmuje najwyżej własne okno, a reszta połączenia zostaje dla innych.
+///
+/// # Panics
+///
+/// Gdy okna wszystkich wywołań nie mieszczą się w największym oknie HTTP/2.
+fn connection_window(max_calls: usize) -> u32 {
+    u32::try_from(max_calls)
+        .ok()
+        .and_then(|calls| calls.checked_mul(SERVICE_STREAM_WINDOW))
+        .filter(|window| *window <= MAX_WINDOW)
+        .expect("the windows of all calls fit in the window of one connection")
+}
+
+const CONTENT_ENCODINGS: [HeaderName; 3] = [
+    header::CONTENT_ENCODING,
+    HeaderName::from_static("connect-content-encoding"),
+    HeaderName::from_static("grpc-encoding"),
+];
+
+/// Nagłówki kodowań, które dzwoniący przyjmie w odpowiedzi.
+const ACCEPT_ENCODINGS: [HeaderName; 3] = [
+    header::ACCEPT_ENCODING,
+    HeaderName::from_static("connect-accept-encoding"),
+    HeaderName::from_static("grpc-accept-encoding"),
+];
+
+/// Wywołanie przez strażnika idzie bez kompresji (FW-294): każdy nagłówek kodowania treści
+/// w `headers` to `identity`, a `application/grpc-web-text` odpada, bo strażnik nie dekoduje
+/// base64 i nie zna długości jego wiadomości.
+fn uncompressed(headers: &HeaderMap) -> Result<(), Refusal> {
+    if encoded(headers) {
+        return Err(Refusal::new(
+            Reason::RequestNotSupported,
+            "the guard takes calls without compression (FW-294)",
+        ));
+    }
+    let text = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .get(..GRPC_WEB_TEXT.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(GRPC_WEB_TEXT))
+        });
+    if text {
+        return Err(Refusal::new(
+            Reason::RequestNotSupported,
+            "the guard takes no application/grpc-web-text (FW-294)",
+        ));
+    }
+    Ok(())
+}
+
+/// Czy któryś nagłówek kodowania treści w `headers` nie jest `identity`.
+fn encoded(headers: &HeaderMap) -> bool {
+    CONTENT_ENCODINGS.iter().any(|name| {
+        headers
+            .get_all(name)
+            .iter()
+            .any(|value| !value.as_bytes().eq_ignore_ascii_case(b"identity"))
+    })
+}
+
+/// Przedrostek typu treści gRPC-Web w base64.
+const GRPC_WEB_TEXT: &str = "application/grpc-web-text";
+
+/// Ciało żądania rodziny `family` ([`response::family`]) to całe wiadomości, każda najwyżej
+/// [`MAX_MESSAGE_BYTES`] i bez kompresji (FW-294): w rodzinach z kopertą każda koperta, bez
+/// koperty (wywołanie Connect bez strumienia) całe ciało.
+fn whole_messages(family: Option<response::Family>, body: &[u8]) -> Result<(), Refusal> {
+    let too_large = || {
+        Refusal::new(
+            Reason::BodyTooLarge,
+            format!("a message has more than {MAX_MESSAGE_BYTES} bytes (FW-294)"),
+        )
+    };
+    if family.is_none() {
+        return if body.len() > MAX_MESSAGE_BYTES {
+            Err(too_large())
+        } else {
+            Ok(())
+        };
+    }
+    let mut rest = body;
+    while !rest.is_empty() {
+        let Some((header, payload)) = rest.split_first_chunk::<ENVELOPE>() else {
+            return Err(Refusal::new(
+                Reason::BodyUnreadable,
+                "the body ends inside an envelope",
+            ));
+        };
+        if header[0] & 0x01 != 0 {
+            return Err(Refusal::new(
+                Reason::RequestNotSupported,
+                "the guard takes calls without compression (FW-294)",
+            ));
+        }
+        let length = usize::try_from(u32::from_be_bytes([
+            header[1], header[2], header[3], header[4],
+        ]))
+        .expect("a u32 fits in usize");
+        if length > MAX_MESSAGE_BYTES {
+            return Err(too_large());
+        }
+        if length > payload.len() {
+            return Err(Refusal::new(
+                Reason::BodyUnreadable,
+                "the body ends inside an envelope",
+            ));
+        }
+        rest = &payload[length..];
+    }
+    Ok(())
+}
+
+/// `Content-Length` żądania albo odpowiedzi: dokładnie jeden, liczba dziesiętna. HTTP/2 pilnuje,
+/// by ciało miało tyle bajtów; bez niego (albo z niepoprawnym, którego HTTP/2 i tak nie
+/// przepuści) strażnik liczy w żądaniu najwięcej, ile wolno, a odpowiedzi bez kopert odmawia.
 fn content_length(headers: &HeaderMap) -> Option<usize> {
     let mut values = headers.get_all(header::CONTENT_LENGTH).iter();
     let value = values.next()?;
@@ -513,7 +679,10 @@ fn strip(headers: &mut HeaderMap) {
 mod tests {
     use http::{HeaderMap, HeaderName, HeaderValue};
 
-    use super::{content_length, streams, strip};
+    use super::{
+        MAX_MESSAGE_BYTES, Reason, Refusal, content_length, encoded, response, streams, strip,
+        uncompressed, whole_messages,
+    };
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut map = HeaderMap::new();
@@ -559,6 +728,89 @@ mod tests {
         let mut map = headers(&[("te", "gzip")]);
         strip(&mut map);
         assert!(map.is_empty());
+    }
+
+    /// Koperta `flag` z zapowiedzianą długością `length` i treścią `payload`.
+    fn envelope(flag: u8, length: usize, payload: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(length).unwrap().to_be_bytes();
+        [&[flag][..], &length, payload].concat()
+    }
+
+    #[test]
+    fn a_request_is_whole_messages_within_the_limit_and_uncompressed() {
+        use response::Family;
+        let full = vec![b'a'; MAX_MESSAGE_BYTES];
+        let reason = |result: Result<(), Refusal>| result.map_err(|refusal| refusal.reason());
+        // Bez koperty (Connect bez strumienia): całe ciało.
+        assert_eq!(reason(whole_messages(None, &full)), Ok(()));
+        assert_eq!(
+            reason(whole_messages(None, &[full.as_slice(), b"a"].concat())),
+            Err(Reason::BodyTooLarge)
+        );
+        for family in [Family::Connect, Family::Grpc, Family::GrpcWeb] {
+            for (body, expected) in [
+                (Vec::new(), Ok(())),
+                (envelope(0, MAX_MESSAGE_BYTES, &full), Ok(())),
+                ([envelope(0, 1, b"a"), envelope(0, 0, b"")].concat(), Ok(())),
+                (
+                    envelope(0, MAX_MESSAGE_BYTES + 1, b"a"),
+                    Err(Reason::BodyTooLarge),
+                ),
+                (envelope(1, 1, b"a"), Err(Reason::RequestNotSupported)),
+                (envelope(0, 2, b"a"), Err(Reason::BodyUnreadable)),
+                (vec![0, 0, 0], Err(Reason::BodyUnreadable)),
+            ] {
+                assert_eq!(
+                    reason(whole_messages(Some(family), &body)),
+                    expected,
+                    "{family:?} {:?}",
+                    &body[..body.len().min(8)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_connection_window_holds_the_stream_windows_of_all_calls() {
+        use super::connection_window;
+        use crate::SERVICE_STREAM_WINDOW;
+
+        assert_eq!(connection_window(1), SERVICE_STREAM_WINDOW);
+        assert_eq!(connection_window(crate::MAX_CALLS), 32 * 1024 * 1024);
+        assert_eq!(connection_window(8191), 8191 * SERVICE_STREAM_WINDOW);
+        for calls in [8192, usize::MAX] {
+            assert!(
+                std::panic::catch_unwind(|| connection_window(calls)).is_err(),
+                "{calls}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_identity_encodings_pass() {
+        assert!(!encoded(&headers(&[])));
+        assert!(!encoded(&headers(&[
+            ("content-encoding", "identity"),
+            ("connect-content-encoding", "IDENTITY"),
+            ("grpc-encoding", "identity"),
+        ])));
+        for name in [
+            "content-encoding",
+            "connect-content-encoding",
+            "grpc-encoding",
+        ] {
+            for value in ["gzip", "br", "zstd", "deflate", "x-unknown", ""] {
+                assert!(encoded(&headers(&[(name, value)])), "{name}: {value}");
+            }
+        }
+        assert!(
+            uncompressed(&headers(&[(
+                "content-type",
+                "application/grpc-web-text+proto"
+            )]))
+            .is_err()
+        );
+        assert!(uncompressed(&headers(&[("content-type", "application/grpc-web+proto")])).is_ok());
     }
 
     #[test]

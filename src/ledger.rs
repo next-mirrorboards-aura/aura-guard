@@ -38,9 +38,8 @@ use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
 use aura_chain_sdk::{catalog, policy};
 use aura_policy::Policies;
 use buffa::Message;
-use connectrpc::Protocol;
-use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
-use mirrorboards_chain_sdk::chain::Proven;
+use connectrpc::client::{Http2Connection, SharedHttp2Connection};
+use mirrorboards_chain_sdk::chain::{Proven, node_config};
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{
     REVOKED_VALUE, STORE_KEY, identity_key, name_key, numbers_key, revocation_key,
@@ -62,9 +61,8 @@ pub use aura_chain_sdk::mirrorlink::MAX_CLOCK_DRIFT;
 /// Najwięcej odczytów w pamięci jednego korzenia; kolejne idą do węzła bez zapisu.
 pub const READS_PER_ROOT: usize = 4096;
 
-/// Najwięcej bajtów jednej odpowiedzi węzła Mirrorboards. Wpis tożsamości z dowodem ma kilka
-/// kilobajtów; więcej to węzeł, który kłamie.
-pub const MIRRORBOARDS_MESSAGE_LIMIT: usize = 64 * 1024;
+/// Najwięcej bajtów jednej odpowiedzi węzła Mirrorboards (ta sama stała co `x`).
+pub use mirrorboards_chain_sdk::chain::MESSAGE_LIMIT as MIRRORBOARDS_MESSAGE_LIMIT;
 
 /// Najwięcej znaków opisu błędu odczytu: opisy niosą napisy węzłów i idą do dziennika.
 const ERROR_CHARS: usize = 512;
@@ -1115,15 +1113,11 @@ async fn checked_aura(
     Ok((!proven.value.is_empty()).then_some(proven.value))
 }
 
-/// Najwięcej bajtów jednej odpowiedzi gRPC węzła aury: bieżący korzeń, przypięcie i głowa
-/// z dowodem mają kilka kilobajtów; więcej to węzeł, który się myli.
-pub const AURA_MESSAGE_LIMIT: usize = 64 * 1024;
-
-/// Najwięcej bajtów odpowiedzi węzła aury z treścią polityki: dowód treści niesie jej bajty drugi
-/// raz, więc treść największej polityki (64 KiB, `MAX_POLICY_BYTES`) z dowodem to 64 KiB
-/// wartości i 65 825 bajtów operacji dowodu (wektory `testdata/policy/proofs.json`), a zapas
-/// mieści głębsze drzewo i kodowanie odpowiedzi.
-pub const AURA_CONTENT_MESSAGE_LIMIT: usize = 160 * 1024;
+/// Najwięcej bajtów jednej odpowiedzi węzła aury bez treści i z treścią polityki (te same stałe
+/// co `x`).
+pub use aura_chain_sdk::chain::{
+    CONTENT_MESSAGE_LIMIT as AURA_CONTENT_MESSAGE_LIMIT, MESSAGE_LIMIT as AURA_MESSAGE_LIMIT,
+};
 
 /// Węzeł aury: nagłówek przez CometBFT RPC (`/commit`, HTTP/1.1), wpisy z dowodem przez gRPC.
 #[derive(Debug)]
@@ -1139,11 +1133,7 @@ impl AuraNode {
     /// nagłówku i przy pierwszym wpisie oraz po zerwaniu.
     pub fn new(uri: http::Uri, rpc: std::net::SocketAddr) -> Self {
         let connection = Http2Connection::lazy_plaintext(uri.clone()).shared(16);
-        let config = |limit| {
-            ClientConfig::new(uri.clone())
-                .with_protocol(Protocol::Grpc)
-                .with_default_max_message_size(limit)
-        };
+        let config = |limit| node_config(uri.clone(), limit);
         Self {
             chain: aura_chain_sdk::chain::Chain::new(
                 connection.clone(),
@@ -1234,9 +1224,7 @@ impl MirrorboardsNode {
         Self {
             chain: mirrorboards_chain_sdk::chain::Chain::new(
                 connection,
-                ClientConfig::new(uri)
-                    .with_protocol(Protocol::Grpc)
-                    .with_default_max_message_size(MIRRORBOARDS_MESSAGE_LIMIT),
+                node_config(uri, MIRRORBOARDS_MESSAGE_LIMIT),
             ),
         }
     }

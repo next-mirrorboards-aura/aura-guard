@@ -12,9 +12,7 @@ use std::sync::Arc;
 use aura_chain_sdk::proto::aura::guard::v1::GUARD_SERVICE_NAME;
 use aura_guard::ledger::{AuraNode, MirrorboardsNode, ProvenLedger, Serving};
 use aura_guard::ratchet::Ratchet;
-use aura_guard::{
-    BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, MAX_BODY_BYTES, Settings, nonces,
-};
+use aura_guard::{BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Settings, nonces};
 use korea::caller::CallerEnvelope;
 use korea::envelope::{Envelope, NonZeroDuration};
 
@@ -92,7 +90,6 @@ async fn main() -> ExitCode {
         service_identity: envelope.service_identity,
         guard_token,
         nonces_per_identity: nonces::PER_IDENTITY,
-        max_body_bytes: MAX_BODY_BYTES,
         chain_timeout: envelope.chain_timeout.get(),
         body_timeout: envelope.body_timeout.get(),
         stream_timeout: envelope.stream_timeout.get(),

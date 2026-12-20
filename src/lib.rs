@@ -21,7 +21,7 @@
 //!    widoku, ocenia wywołanie metody ścieżką żądania bez normalizacji; bez ważnej polityki
 //!    odmowa (FW-249);
 //! 7. miejsce wywołania w locie ([`quota`]): przydział tożsamości i limit strażnika;
-//! 8. ciało: bajty z `Content-Length`, a bez niego [`Settings::max_body_bytes`], w przydziale
+//! 8. ciało: bajty z `Content-Length`, a bez niego [`MAX_BODY_BYTES`], w przydziale
 //!    bajtów ciał tożsamości i w limicie strażnika ([`quota`]); najwyżej tyle bajtów w czasie
 //!    [`Settings::body_timeout`], jego skrót z podpisu, potem znów okno wywołania i okres
 //!    delegacji. Bajty wracają, gdy usługa weźmie ciało;
@@ -30,8 +30,15 @@
 //!     Connect albo w [`Settings::unary_timeout`] dla reszty: bez żadnego
 //!     nagłówka `Aura-*`, `Forwarded`, `X-Forwarded-*` ani nagłówków połączenia od dzwoniącego
 //!     (nazwy z `_` jak z `-`), z trzema nagłówkami dzwoniącego i tokenem strażnika
-//!     (`korea::caller`); ciało bez zmian, odpowiedź strumieniem. Miejsce wywołania wraca, gdy
-//!     odpowiedź się skończy albo klient ją porzuci.
+//!     (`korea::caller`), z ogłoszeniem kodowań odpowiedzi nadpisanym na `identity`; ciało bez
+//!     zmian, odpowiedź strumieniem. Miejsce wywołania wraca, gdy odpowiedź się skończy albo
+//!     klient ją porzuci;
+//! 11. odpowiedź (FW-294, FW-295): bez `Aura-*` w nagłówkach i trailerach HTTP, bez kompresji,
+//!     każda wiadomość najwyżej [`MAX_MESSAGE_BYTES`] (strumień z kopert, unarna z dokładnego
+//!     `Content-Length`); inaczej odmowa przed nagłówkami albo własny koniec strumienia.
+//!
+//! Wywołanie przez strażnika idzie bez kompresji w obie strony (FW-294): kodowanie treści inne
+//! niż `identity`, koperta z bitem kompresji i `application/grpc-web-text` to odmowa.
 //!
 //! Odmowę opisuje [`refusal`]: jedna tabela powodów i kodów, odpowiedź w protokole żądania.
 //! Kanał, polityka providerów, nagrywanie i umowa (FW-182, FW-185) przychodzą później.
@@ -53,8 +60,14 @@ mod response;
 
 pub use guard::{BoxError, Guard, GuardBody};
 
-/// Najdłuższe ciało żądania: 1 MiB (AF-Q185, P8).
-pub const MAX_BODY_BYTES: usize = 1 << 20;
+pub use mirrorboards_chain_sdk::call::MAX_MESSAGE_BYTES;
+
+/// Nagłówek koperty gRPC, gRPC-Web i strumienia Connect: flaga i długość (u32, big-endian).
+pub(crate) const ENVELOPE: usize = 5;
+
+/// Najdłuższe ciało żądania: jedna wiadomość [`MAX_MESSAGE_BYTES`] w kopercie (FW-294,
+/// AF-Q185, P8). Każda wiadomość żądania i odpowiedzi ma najwyżej [`MAX_MESSAGE_BYTES`].
+pub const MAX_BODY_BYTES: usize = MAX_MESSAGE_BYTES + ENVELOPE;
 
 /// Domyślny najdłuższy czas na jedno pytanie łańcucha Mirrorboards.
 pub const CHAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,6 +89,11 @@ pub const UNARY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Domyślny limit wywołań w locie całego strażnika; równy domyślnemu limitowi strumieni
 /// serwera Korei (`KOREA_SERVER_MAX_STREAMS`).
 pub const MAX_CALLS: usize = 128;
+
+/// Okno HTTP/2 jednego strumienia do usługi: tyle bajtów odpowiedzi, której dzwoniący nie
+/// odbiera, czeka w strażniku. Okno połączenia do usługi to [`Settings::max_calls`] takich okien,
+/// więc nieczytane odpowiedzi nie zajmą go całego i nie zatrzymają odpowiedzi innych wywołań.
+pub const SERVICE_STREAM_WINDOW: u32 = 256 * 1024;
 
 /// Domyślny przydział wywołań w locie jednej tożsamości.
 pub const CALLS_PER_IDENTITY: usize = 32;
@@ -103,8 +121,6 @@ pub struct Settings {
     pub guard_token: GuardToken,
     /// Przydział żywych wpisów nonce na tożsamość.
     pub nonces_per_identity: usize,
-    /// Najdłuższe ciało żądania.
-    pub max_body_bytes: usize,
     /// Najdłuższy czas na jedno pytanie łańcucha.
     pub chain_timeout: Duration,
     /// Najdłuższy czas na całe ciało żądania.
@@ -119,7 +135,6 @@ pub struct Settings {
     pub calls_per_identity: usize,
     /// Limit bajtów ciał w locie; nie mniejszy niż [`Settings::body_bytes_per_identity`].
     pub body_bytes_in_flight: usize,
-    /// Przydział bajtów ciał w locie jednej tożsamości; nie mniejszy niż
-    /// [`Settings::max_body_bytes`].
+    /// Przydział bajtów ciał w locie jednej tożsamości; nie mniejszy niż [`MAX_BODY_BYTES`].
     pub body_bytes_per_identity: usize,
 }

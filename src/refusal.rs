@@ -65,6 +65,11 @@ pub enum Reason {
     ChainUnavailable,
     /// Usługa za strażnikiem nie odpowiada.
     ServiceUnavailable,
+    /// Wiadomość odpowiedzi usługi ma więcej niż `MAX_MESSAGE_BYTES` (FW-294).
+    AnswerTooLarge,
+    /// Odpowiedź usługi łamie kontrakt strażnika (FW-294): kompresja albo unarna odpowiedź bez
+    /// dokładnego `Content-Length`.
+    AnswerNotSupported,
 }
 
 impl Reason {
@@ -96,6 +101,8 @@ impl Reason {
             Self::PolicyDenied => "policy_denied",
             Self::ChainUnavailable => "chain_unavailable",
             Self::ServiceUnavailable => "service_unavailable",
+            Self::AnswerTooLarge => "answer_too_large",
+            Self::AnswerNotSupported => "answer_not_supported",
         }
     }
 
@@ -121,7 +128,9 @@ impl Reason {
             Self::NonceMemoryFull
             | Self::CallsExhausted
             | Self::BodiesExhausted
-            | Self::BodyTooLarge => ErrorCode::ResourceExhausted,
+            | Self::BodyTooLarge
+            | Self::AnswerTooLarge => ErrorCode::ResourceExhausted,
+            Self::AnswerNotSupported => ErrorCode::Internal,
             Self::BodyUnreadable => ErrorCode::InvalidArgument,
             Self::BodyTooSlow => ErrorCode::DeadlineExceeded,
             Self::ChainUnavailable | Self::ServiceUnavailable => ErrorCode::Unavailable,

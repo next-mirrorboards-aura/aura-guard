@@ -28,7 +28,7 @@ use http_body::{Body as _, Frame};
 
 use crate::guard::{BoxError, GuardBody};
 use crate::quota::Share;
-use crate::refusal::Refusal;
+use crate::refusal::{Reason, Refusal};
 use crate::registry::{Open, Ticket};
 
 /// Najwięcej bajtów bieżącej wiadomości, które strażnik przekazuje po werdykcie.
@@ -37,8 +37,7 @@ pub(crate) const DRAIN_BYTES: u64 = 64 * 1024;
 /// Najdłużej, ile strażnik czeka po werdykcie na koniec bieżącej wiadomości.
 pub(crate) const DRAIN_TIME: Duration = Duration::from_secs(1);
 
-/// Nagłówek koperty: flaga i długość (u32, big-endian).
-const ENVELOPE: usize = 5;
+use crate::{ENVELOPE, MAX_MESSAGE_BYTES};
 
 /// Rodzina strumienia, który strażnik umie zakończyć.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,12 +84,6 @@ pub(crate) fn ending(
     if status != StatusCode::OK || family(response) != Some(asked) {
         return Err("the answer of the service is not a stream of the protocol of the call");
     }
-    if response
-        .get(header::CONTENT_ENCODING)
-        .is_some_and(|value| value != "identity")
-    {
-        return Err("the answer of the service is compressed as a whole");
-    }
     Ok(asked)
 }
 
@@ -103,8 +96,51 @@ enum At {
     Payload { remaining: u64, last: bool },
     /// Po końcu strumienia od usługi.
     Ended,
-    /// Strumień stracił porządek: strażnik nie wie, gdzie jest.
+    /// Koperta, której strażnik nie przekazuje (FW-294): ani bajtu z niej, ani nic po niej.
+    Refused(Excess),
+    /// Trailery HTTP w miejscu, w którym strumień ich nie ma: strażnik nie wie, gdzie jest. Po
+    /// trailerach HTTP nic już nie przychodzi.
     Lost,
+}
+
+/// Dlaczego strażnik nie przekazuje koperty usługi (FW-294).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Excess {
+    /// Wiadomość ma więcej niż [`MAX_MESSAGE_BYTES`].
+    TooLarge,
+    /// Wiadomość jest skompresowana.
+    Compressed,
+    /// Flaga koperty ma bity, których rodzina nie zna: strażnik nie wie, co niesie, więc nie
+    /// liczy jej jak wiadomości.
+    Unknown,
+    /// Bajty po końcu strumienia: koniec już przeszedł, więc strażnik kończy ciało bez nich.
+    AfterEnd,
+}
+
+impl Excess {
+    /// Odmowa, którą strażnik kończy odpowiedź zamiast tej koperty.
+    pub(crate) fn refusal(self) -> Refusal {
+        match self {
+            Self::TooLarge => Refusal::new(
+                Reason::AnswerTooLarge,
+                format!(
+                    "a message of the service has more than {MAX_MESSAGE_BYTES} bytes (FW-294)"
+                ),
+            ),
+            Self::Compressed => Refusal::new(
+                Reason::AnswerNotSupported,
+                "a message of the service is compressed (FW-294)",
+            ),
+            Self::Unknown => Refusal::new(
+                Reason::AnswerNotSupported,
+                "an envelope of the service has flags the guard does not know (FW-294)",
+            ),
+            Self::AfterEnd => Refusal::new(
+                Reason::AnswerNotSupported,
+                "the service sent bytes after the end of its stream (FW-294)",
+            ),
+        }
+    }
 }
 
 const BETWEEN: At = At::Header {
@@ -128,18 +164,27 @@ impl Framer {
     }
 
     /// Bajty do przekazania po `data`: wszystko poza niepełnym nagłówkiem koperty na końcu,
-    /// razem z nagłówkiem zatrzymanym wcześniej, jeśli się dopełnił.
+    /// razem z nagłówkiem zatrzymanym wcześniej, jeśli się dopełnił. Przy kopercie, której
+    /// strażnik nie przekazuje ([`At::Refused`]), tylko bajty przed jej nagłówkiem.
     fn feed(&mut self, data: &Bytes) -> Bytes {
+        if matches!(self.at, At::Refused(_)) {
+            return Bytes::new();
+        }
         let held = match self.at {
             At::Header { header, have } => header[..have].to_vec(),
             _ => Vec::new(),
         };
+        // Gdzie w bajtach `held` i `data` zaczyna się nagłówek bieżącej koperty: zatrzymany
+        // początek nagłówka to całe `held`.
+        let mut start = 0;
+        let mut refused = None;
         let mut index = 0;
         while index < data.len() {
             match &mut self.at {
-                At::Lost => index = data.len(),
+                At::Lost | At::Refused(_) => index = data.len(),
                 At::Ended => {
-                    self.at = At::Lost;
+                    self.at = At::Refused(Excess::AfterEnd);
+                    refused = Some(held.len() + index);
                     index = data.len();
                 }
                 At::Payload { remaining, last } => {
@@ -153,6 +198,9 @@ impl Framer {
                     }
                 }
                 At::Header { header, have } => {
+                    if *have == 0 {
+                        start = held.len() + index;
+                    }
                     let take = (ENVELOPE - *have).min(data.len() - index);
                     header[*have..*have + take].copy_from_slice(&data[index..index + take]);
                     *have += take;
@@ -160,6 +208,9 @@ impl Framer {
                     if *have == ENVELOPE {
                         let header = *header;
                         self.at = envelope(self.family, header);
+                        if matches!(self.at, At::Refused(_)) {
+                            refused = Some(start);
+                        }
                     }
                 }
             }
@@ -168,7 +219,7 @@ impl Framer {
             At::Header { have, .. } => have,
             _ => 0,
         };
-        let total = held.len() + data.len();
+        let total = refused.map_or(held.len() + data.len(), |start| start + keep);
         if held.is_empty() {
             data.slice(..total - keep)
         } else {
@@ -187,9 +238,18 @@ impl Framer {
         matches!(self.at, At::Header { have, .. } if have > 0)
     }
 
+    /// Koperta, której strażnik nie przekazuje, jeśli do niej doszedł.
+    fn refused(&self) -> Option<Excess> {
+        match self.at {
+            At::Refused(excess) => Some(excess),
+            _ => None,
+        }
+    }
+
     fn trailers(&mut self) {
         self.at = match (self.family, self.at) {
             (Family::Grpc, At::Header { have: 0, .. }) => At::Ended,
+            (_, At::Refused(excess)) => At::Refused(excess),
             _ => At::Lost,
         };
     }
@@ -208,7 +268,14 @@ fn envelope(family: Family, header: [u8; ENVELOPE]) -> At {
         Family::GrpcWeb => (0x81, 0x80),
     };
     if flag & !known != 0 {
-        return At::Lost;
+        return At::Refused(Excess::Unknown);
+    }
+    // Bit kompresji to 0x01 we wszystkich rodzinach: wywołania przez strażnika idą bez niej.
+    if flag & 0x01 != 0 {
+        return At::Refused(Excess::Compressed);
+    }
+    if length > MAX_MESSAGE_BYTES as u64 {
+        return At::Refused(Excess::TooLarge);
     }
     let last = flag & end != 0;
     match (length, last) {
@@ -299,11 +366,7 @@ impl Held {
             Ok(framer) => framer,
             Err(reason) => return Phase::Cut(reason),
         };
-        let end = match framer.family {
-            Family::Connect => Frame::data(refusal.connect_end()),
-            Family::Grpc => Frame::trailers(refusal.grpc_trailers()),
-            Family::GrpcWeb => Frame::data(refusal.grpc_web_trailers()),
-        };
+        let end = end_of(framer.family, refusal);
         match framer.at {
             At::Header { .. } => Phase::Ending(end),
             At::Payload { remaining, .. } if remaining > DRAIN_BYTES => {
@@ -315,9 +378,35 @@ impl Held {
                 end,
                 deadline: Box::pin(tokio::time::sleep(DRAIN_TIME)),
             },
-            At::Ended => Phase::Done,
+            At::Ended | At::Refused(_) => Phase::Done,
             At::Lost => Phase::Cut("the stream of the service lost its order"),
         }
+    }
+}
+
+/// Własny koniec strumienia rodziny `family` z odmową `refusal`.
+fn end_of(family: Family, refusal: &Refusal) -> Frame<Bytes> {
+    match family {
+        Family::Connect => Frame::data(refusal.connect_end()),
+        Family::Grpc => Frame::trailers(refusal.grpc_trailers()),
+        Family::GrpcWeb => Frame::data(refusal.grpc_web_trailers()),
+    }
+}
+
+/// Usuwa z nagłówków albo trailerów odpowiedzi usługi każdy `Aura-*`, także trailer unarnej
+/// odpowiedzi Connect (`Trailer-Aura-*`), z `_` jak z `-` (FW-295): dzwoniący nie bierze ich za
+/// słowa strażnika.
+pub(crate) fn strip_aura(headers: &mut HeaderMap) {
+    let dropped: Vec<http::HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let name = name.as_str().replace('_', "-");
+            name.starts_with("aura-") || name.starts_with("trailer-aura-")
+        })
+        .cloned()
+        .collect();
+    for name in dropped {
+        headers.remove(name);
     }
 }
 
@@ -399,10 +488,26 @@ impl http_body::Body for Held {
             }
             match &mut this.phase {
                 Phase::Open => match &mut this.framer {
-                    Err(_) => return Poll::Ready(Some(Ok(frame))),
+                    Err(_) => return Poll::Ready(Some(Ok(stripped(frame)))),
                     Ok(framer) => match frame.into_data() {
                         Ok(data) => {
                             let out = framer.feed(&data);
+                            if let Some(excess) = framer.refused() {
+                                let refusal = excess.refusal();
+                                tracing::warn!(
+                                    reason = refusal.reason().as_str(),
+                                    "ending an answer before a message of the service"
+                                );
+                                // Po bajtach za końcem strumienia koniec już przeszedł: drugiego
+                                // nie ma.
+                                this.phase = if excess == Excess::AfterEnd {
+                                    Phase::Done
+                                } else {
+                                    Phase::Ending(end_of(framer.family, &refusal))
+                                };
+                                // Usługa dostaje zamknięcie strumienia od razu.
+                                this.resources().take();
+                            }
                             if !out.is_empty() {
                                 return Poll::Ready(Some(Ok(Frame::data(out))));
                             }
@@ -413,7 +518,7 @@ impl http_body::Body for Held {
                         }
                         Err(frame) => {
                             framer.trailers();
-                            return Poll::Ready(Some(Ok(frame)));
+                            return Poll::Ready(Some(Ok(stripped(frame))));
                         }
                     },
                 },
@@ -468,6 +573,17 @@ impl http_body::Body for Held {
                 .map_or_else(http_body::SizeHint::default, |held| held.body.size_hint()),
             _ => http_body::SizeHint::default(),
         }
+    }
+}
+
+/// `frame` bez trailerów `Aura-*` (FW-295).
+fn stripped(frame: Frame<Bytes>) -> Frame<Bytes> {
+    match frame.into_trailers() {
+        Ok(mut trailers) => {
+            strip_aura(&mut trailers);
+            Frame::trailers(trailers)
+        }
+        Err(frame) => frame,
     }
 }
 
@@ -551,17 +667,6 @@ mod tests {
             )
             .is_err()
         );
-        let mut compressed = grpc.clone();
-        compressed.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        assert!(ending(Some(Family::Grpc), StatusCode::OK, &compressed).is_err());
-        compressed.insert(
-            header::CONTENT_ENCODING,
-            HeaderValue::from_static("identity"),
-        );
-        assert_eq!(
-            ending(Some(Family::Grpc), StatusCode::OK, &compressed),
-            Ok(Family::Grpc)
-        );
     }
 
     /// Strumień każdej rodziny, pocięty w każdym miejscu na trzy kawałki, przechodzi bajt w bajt,
@@ -571,12 +676,12 @@ mod tests {
         for (family, stream, end) in [
             (
                 Family::Connect,
-                [envelope(0, b"abc"), envelope(1, b""), envelope(2, b"{}")].concat(),
+                [envelope(0, b"abc"), envelope(0, b""), envelope(2, b"{}")].concat(),
                 At::Ended,
             ),
             (
                 Family::Grpc,
-                [envelope(0, b"abc"), envelope(1, b"de")].concat(),
+                [envelope(0, b"abc"), envelope(0, b"de")].concat(),
                 BETWEEN,
             ),
             (
@@ -604,6 +709,100 @@ mod tests {
         }
     }
 
+    /// Koperta ponad wiadomość albo skompresowana (FW-294), w strumieniu pociętym w każdym miejscu
+    /// na trzy kawałki: przechodzą tylko bajty przed jej nagłówkiem, ani bajt nagłówka, ani nic
+    /// po nim, także gdy poprawna wiadomość, nagłówek i treść leżą w jednym kawałku.
+    #[test]
+    fn the_framer_passes_nothing_from_a_refused_envelope_on_every_split() {
+        let too_large = u32::try_from(MAX_MESSAGE_BYTES + 1).unwrap().to_be_bytes();
+        let large_header = [0, too_large[0], too_large[1], too_large[2], too_large[3]];
+        for (family, refused, excess) in [
+            (Family::Connect, envelope(1, b"zz"), Excess::Compressed),
+            (Family::Connect, envelope(3, b"{}"), Excess::Compressed),
+            (Family::Grpc, envelope(1, b"zz"), Excess::Compressed),
+            (Family::GrpcWeb, envelope(0x81, b"zz"), Excess::Compressed),
+            (Family::GrpcWeb, envelope(1, b"zz"), Excess::Compressed),
+            (
+                Family::Connect,
+                Bytes::from([&large_header[..], b"abcdef"].concat()),
+                Excess::TooLarge,
+            ),
+            (
+                Family::Grpc,
+                Bytes::from([&large_header[..], b"abcdef"].concat()),
+                Excess::TooLarge,
+            ),
+            (
+                Family::GrpcWeb,
+                Bytes::from([&large_header[..], b"abcdef"].concat()),
+                Excess::TooLarge,
+            ),
+            // Nieznany bit z długością ponad limit: ani bajtu z niej.
+            (
+                Family::Connect,
+                Bytes::from([&[0x04][..], &large_header[1..], b"abcdef"].concat()),
+                Excess::Unknown,
+            ),
+            (Family::Grpc, envelope(0x80, b"zz"), Excess::Unknown),
+            (Family::GrpcWeb, envelope(0x40, b"zz"), Excess::Unknown),
+        ] {
+            let good = envelope(0, b"abc");
+            let stream =
+                Bytes::from([good.to_vec(), refused.to_vec(), envelope(0, b"x").to_vec()].concat());
+            for first in 0..=stream.len() {
+                for second in first..=stream.len() {
+                    let mut framer = Framer::new(family);
+                    let mut out = Vec::new();
+                    for part in [
+                        stream.slice(..first),
+                        stream.slice(first..second),
+                        stream.slice(second..),
+                    ] {
+                        out.extend_from_slice(&framer.feed(&part));
+                    }
+                    assert_eq!(out, good.to_vec(), "{family:?} {excess:?} {first} {second}");
+                    assert_eq!(
+                        framer.refused(),
+                        Some(excess),
+                        "{family:?} {first} {second}"
+                    );
+                }
+            }
+        }
+
+        // Po końcu strumienia nic: przechodzi wiadomość i koniec, nie bajt więcej.
+        for (family, end) in [
+            (Family::Connect, envelope(2, b"{}")),
+            (Family::GrpcWeb, envelope(0x80, b"grpc-status: 0\r\n")),
+        ] {
+            let good = Bytes::from([envelope(0, b"abc"), end].concat());
+            let stream = Bytes::from([good.to_vec(), envelope(0, b"after").to_vec()].concat());
+            for first in 0..=stream.len() {
+                for second in first..=stream.len() {
+                    let mut framer = Framer::new(family);
+                    let mut out = Vec::new();
+                    for part in [
+                        stream.slice(..first),
+                        stream.slice(first..second),
+                        stream.slice(second..),
+                    ] {
+                        out.extend_from_slice(&framer.feed(&part));
+                    }
+                    assert_eq!(out, good.to_vec(), "{family:?} {first} {second}");
+                    assert_eq!(framer.refused(), Some(Excess::AfterEnd));
+                }
+            }
+        }
+
+        // Wiadomość równa limitowi przechodzi.
+        let at_limit = u32::try_from(MAX_MESSAGE_BYTES).unwrap().to_be_bytes();
+        let mut framer = Framer::new(Family::Grpc);
+        let header =
+            Bytes::copy_from_slice(&[0, at_limit[0], at_limit[1], at_limit[2], at_limit[3]]);
+        assert_eq!(framer.feed(&header), header);
+        assert_eq!(framer.refused(), None);
+    }
+
     #[test]
     fn the_framer_holds_an_unfinished_header_and_loses_its_order_on_anomalies() {
         let mut framer = Framer::new(Family::Connect);
@@ -629,8 +828,12 @@ mod tests {
             (Family::GrpcWeb, 0x40),
         ] {
             let mut framer = Framer::new(family);
-            framer.feed(&envelope(flag, b"x"));
-            assert_eq!(framer.at, At::Lost, "{family:?} {flag:#x}");
+            assert_eq!(framer.feed(&envelope(flag, b"x")), Bytes::new());
+            assert_eq!(
+                framer.at,
+                At::Refused(Excess::Unknown),
+                "{family:?} {flag:#x}"
+            );
         }
 
         // Koniec strumienia bez treści też jest końcem, w obu rodzinach z końcem w ciele.
@@ -643,11 +846,8 @@ mod tests {
         let mut framer = Framer::new(Family::Connect);
         framer.feed(&envelope(2, b"{}"));
         assert_eq!(framer.at, At::Ended);
-        assert_eq!(
-            framer.feed(&Bytes::from_static(b"x")),
-            Bytes::from_static(b"x")
-        );
-        assert_eq!(framer.at, At::Lost);
+        assert_eq!(framer.feed(&Bytes::from_static(b"x")), Bytes::new());
+        assert_eq!(framer.at, At::Refused(Excess::AfterEnd));
 
         // Trailery HTTP: koniec gRPC między wiadomościami, a poza tym utrata porządku.
         let mut framer = Framer::new(Family::Grpc);
@@ -728,6 +928,162 @@ mod tests {
             Unready::Unpinned.to_string(),
         )
         .connect_end()
+    }
+
+    /// Koperta ponad wiadomość albo skompresowana (FW-294) kończy odpowiedź własnym końcem
+    /// rodziny z odmową, bez bajtu z niej, a usługa od razu traci strumień; w gRPC trailery
+    /// usługi tracą `Aura-*` (FW-295).
+    #[tokio::test]
+    async fn bytes_after_the_end_of_the_stream_end_the_answer_and_release_the_service() {
+        let mut answer = open(Ok(Family::Connect));
+        let good = Bytes::from([envelope(0, b"abc"), envelope(2, b"{}")].concat());
+        answer
+            .send(Bytes::from([good.clone(), envelope(0, b"after")].concat()))
+            .await;
+        assert_eq!(answer.data().await, good);
+        assert!(answer.next().await.is_none());
+        assert!(
+            answer.service.send_data(envelope(0, b"x")).await.is_err(),
+            "the service still has its stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_envelope_ends_the_answer_and_releases_the_service() {
+        for (family, refused, reason, code) in [
+            (
+                Family::Connect,
+                envelope(0x04, b"zz"),
+                "answer_not_supported",
+                "internal",
+            ),
+            (
+                Family::Connect,
+                envelope(1, b"zz"),
+                "answer_not_supported",
+                "internal",
+            ),
+            (
+                Family::Grpc,
+                envelope(1, b"zz"),
+                "answer_not_supported",
+                "13",
+            ),
+            (
+                Family::GrpcWeb,
+                envelope(0x81, b"zz"),
+                "answer_not_supported",
+                "13",
+            ),
+            (
+                Family::Grpc,
+                Bytes::from_static(&[0, 0, 0x10, 0, 1]),
+                "answer_too_large",
+                "8",
+            ),
+        ] {
+            let mut answer = open(Ok(family));
+            // Poprawna wiadomość i odmówiona koperta w jednym kawałku.
+            answer
+                .send(Bytes::from([envelope(0, b"abc"), refused].concat()))
+                .await;
+            assert_eq!(answer.data().await, envelope(0, b"abc"), "{family:?}");
+            let end = answer.next().await.unwrap().unwrap();
+            let text = match family {
+                Family::Connect => {
+                    String::from_utf8(end.into_data().unwrap()[5..].to_vec()).unwrap()
+                }
+                Family::Grpc => {
+                    let trailers = end.into_trailers().unwrap();
+                    format!(
+                        "{}: {}",
+                        trailers["grpc-status"].to_str().unwrap(),
+                        trailers["grpc-message"].to_str().unwrap()
+                    )
+                }
+                Family::GrpcWeb => {
+                    String::from_utf8(end.into_data().unwrap()[5..].to_vec()).unwrap()
+                }
+            };
+            assert!(
+                text.contains(reason) && text.contains(code),
+                "{family:?}: {text}"
+            );
+            assert!(answer.next().await.is_none(), "{family:?}");
+            assert!(
+                answer.service.send_data(envelope(0, b"x")).await.is_err(),
+                "{family:?}: the service still has its stream"
+            );
+        }
+
+        let mut answer = open(Ok(Family::Grpc));
+        answer.send(envelope(0, b"abc")).await;
+        assert_eq!(answer.data().await, envelope(0, b"abc"));
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        trailers.insert(
+            "aura-caller-identity",
+            HeaderValue::from_static("mania/ala"),
+        );
+        trailers.insert("aura_guard", HeaderValue::from_static("x"));
+        answer.service.send_trailers(trailers).await.unwrap();
+        let trailers = answer
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(trailers.len(), 1, "{trailers:?}");
+        assert_eq!(trailers["grpc-status"], "0");
+    }
+
+    /// Odpowiedź bez kopert (np. unarna gRPC poza rodziną wywołania) też traci `Aura-*`
+    /// z trailerów (FW-295).
+    #[tokio::test]
+    async fn the_trailers_of_an_answer_without_envelopes_lose_aura_headers() {
+        let mut answer = open(Err("the call is not a stream the guard can end"));
+        answer.send(Bytes::from_static(b"{}")).await;
+        assert_eq!(answer.data().await, Bytes::from_static(b"{}"));
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        trailers.insert(
+            "aura-caller-identity",
+            HeaderValue::from_static("mania/ala"),
+        );
+        answer.service.send_trailers(trailers).await.unwrap();
+        let trailers = answer
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(trailers.len(), 1, "{trailers:?}");
+        assert_eq!(trailers["grpc-status"], "0");
+    }
+
+    #[test]
+    fn aura_headers_and_connect_trailers_leave_an_answer() {
+        let mut headers = HeaderMap::new();
+        for name in [
+            "aura-caller-identity",
+            "Aura_Guard_Token",
+            "trailer-aura-refusal",
+            "trailer_aura_x",
+            "trailer-grpc-x",
+            "auraless",
+            "content-type",
+        ] {
+            headers.insert(
+                http::HeaderName::from_bytes(name.to_ascii_lowercase().as_bytes()).unwrap(),
+                HeaderValue::from_static("1"),
+            );
+        }
+        strip_aura(&mut headers);
+        let mut left: Vec<&str> = headers.keys().map(http::HeaderName::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["auraless", "content-type", "trailer-grpc-x"]);
     }
 
     #[tokio::test]
@@ -868,15 +1224,6 @@ mod tests {
         answer.send(message.slice(5..)).await;
         assert_eq!(answer.data().await, message.slice(5..));
         assert_eq!(answer.data().await, connect_end());
-
-        let mut answer = open(Ok(Family::Connect));
-        answer.send(envelope(0x40, b"x")).await;
-        answer.data().await;
-        answer.unpin();
-        assert_eq!(
-            answer.cut().await,
-            "the stream of the service lost its order"
-        );
 
         let mut answer = open(Ok(Family::Connect));
         answer.send(Bytes::from_static(&[0, 0, 0, 0, 3, 1])).await;

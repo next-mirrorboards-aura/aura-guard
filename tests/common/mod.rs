@@ -707,6 +707,106 @@ impl<B: Send + 'static> tower_service::Service<Request<B>> for Canned {
     }
 }
 
+/// Usługa, która odpowiada `body` z nagłówkami `headers` bez `Content-Length`: ciało idzie
+/// strumieniem bez rozmiaru.
+#[derive(Clone)]
+pub struct Unsized {
+    pub headers: Vec<(&'static str, &'static str)>,
+    pub body: &'static [u8],
+}
+
+type UnsizedBody = http_body_util::StreamBody<
+    futures::stream::Iter<
+        std::vec::IntoIter<Result<http_body::Frame<Bytes>, std::convert::Infallible>>,
+    >,
+>;
+
+impl<B: Send + 'static> tower_service::Service<Request<B>> for Unsized {
+    type Response = http::Response<UnsizedBody>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: Request<B>) -> Self::Future {
+        let mut response = http::Response::builder();
+        for (name, value) in &self.headers {
+            response = response.header(*name, *value);
+        }
+        let frames = vec![Ok(http_body::Frame::data(Bytes::from_static(self.body)))];
+        std::future::ready(Ok(response
+            .body(http_body_util::StreamBody::new(futures::stream::iter(
+                frames,
+            )))
+            .expect("an unsized answer is valid")))
+    }
+}
+
+/// Usługa, która odpowiada nagłówkami `headers` bez ciała i bez `Content-Length`: koniec
+/// strumienia przychodzi z nagłówkami.
+#[derive(Clone)]
+pub struct Bodiless {
+    pub headers: Vec<(&'static str, &'static str)>,
+}
+
+impl<B: Send + 'static> tower_service::Service<Request<B>> for Bodiless {
+    type Response = http::Response<http_body_util::Empty<Bytes>>;
+    type Error = std::convert::Infallible;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: Request<B>) -> Self::Future {
+        let mut response = http::Response::builder();
+        for (name, value) in &self.headers {
+            response = response.header(*name, *value);
+        }
+        std::future::ready(Ok(response
+            .body(http_body_util::Empty::new())
+            .expect("a bodiless answer is valid")))
+    }
+}
+
+/// Usługa `Bodiless` na wolnym porcie.
+pub async fn bodiless_service(answer: Bodiless) -> Running {
+    let server = bound().await;
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = tokio::spawn(server.serve_http(answer, &[], async move {
+        let _ = stopped.await;
+    }));
+    Running {
+        address,
+        stop: Some(stop),
+        served,
+    }
+}
+
+/// Usługa `Unsized` na wolnym porcie.
+pub async fn unsized_service(answer: Unsized) -> Running {
+    let server = bound().await;
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = tokio::spawn(server.serve_http(answer, &[], async move {
+        let _ = stopped.await;
+    }));
+    Running {
+        address,
+        stop: Some(stop),
+        served,
+    }
+}
+
 /// Usługa `Canned` na wolnym porcie.
 pub async fn canned_service(canned: Canned) -> Running {
     let server = bound().await;
@@ -754,7 +854,6 @@ pub fn settings() -> Settings {
         service_identity: TARGET.to_owned(),
         guard_token: token(),
         nonces_per_identity: aura_guard::nonces::PER_IDENTITY,
-        max_body_bytes: aura_guard::MAX_BODY_BYTES,
         chain_timeout: aura_guard::CHAIN_TIMEOUT,
         body_timeout: aura_guard::BODY_TIMEOUT,
         stream_timeout: aura_guard::STREAM_TIMEOUT,
@@ -837,6 +936,33 @@ pub async fn send_request(
     body: ClientBody,
     headers: &[(&str, String)],
 ) -> Answer {
+    send_request_with(
+        &HttpClient::plaintext(),
+        guard,
+        method,
+        path,
+        content_type,
+        body,
+        headers,
+    )
+    .await
+}
+
+/// [`send_request`] przez `transport`, np. HTTP/2, w którym odpowiedź przed końcem ciała
+/// (odmowa po `Content-Length`) nie zrywa żądania, jak w HTTP/1.
+pub async fn send_request_with<T: ClientTransport>(
+    transport: &T,
+    guard: &Running,
+    method: http::Method,
+    path: &str,
+    content_type: &str,
+    body: ClientBody,
+    headers: &[(&str, String)],
+) -> Answer
+where
+    T::ResponseBody: http_body::Body<Data = Bytes>,
+    <T::ResponseBody as http_body::Body>::Error: std::fmt::Debug,
+{
     let mut request = Request::builder()
         .method(method)
         .uri(format!("{}{}", guard.uri(), &path[1..]))
@@ -849,7 +975,7 @@ pub async fn send_request(
             HeaderValue::from_str(value).unwrap(),
         );
     }
-    let response = tokio::time::timeout(PATIENCE, HttpClient::plaintext().send(request))
+    let response = tokio::time::timeout(PATIENCE, transport.send(request))
         .await
         .expect("the guard answers in time")
         .expect("the guard answers");

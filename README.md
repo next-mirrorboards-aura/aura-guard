@@ -112,8 +112,7 @@ wiadomość końca strumienia, gRPC: trailery, gRPC-Web: wiadomość trailerów;
 Strażnik nie dekoduje wiadomości, śledzi tylko koperty, a niepełny nagłówek koperty (najwyżej
 4 bajty) zatrzymuje, aż przyjdzie cały. Twarde cięcie (RST_STREAM w HTTP/2), gdy łagodny koniec
 nie jest możliwy: bieżąca wiadomość ma po werdykcie więcej niż 64 KiB albo nie kończy się
-w 1 s; strumień usługi stracił porządek (nieznana flaga koperty, coś po końcu strumienia,
-trailery w złym miejscu); odpowiedź nie jest strumieniem rodziny wywołania (wywołanie Connect bez
+w 1 s; strumień usługi stracił porządek (trailery HTTP w złym miejscu); odpowiedź nie jest strumieniem rodziny wywołania (wywołanie Connect bez
 strumienia, inny typ treści, status inny niż 200, kompresja całego ciała) albo jest
 w `application/grpc-web-text`; strumień usługi kończy się w środku nagłówka koperty. Werdykt,
 który przychodzi, gdy ramka usługi jest w drodze, obowiązuje już tę ramkę: z niej przechodzi
@@ -192,13 +191,16 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    strażnika nie może być większy niż limit strumieni usługi na połączeniu strażnika
    (`KOREA_SERVER_MAX_STREAMS` usługi): strażnik ma do niej jedno połączenie HTTP/2.
 8. Ciało: przed czytaniem strażnik rezerwuje jego bajty, tyle, ile zapowiada `Content-Length`,
-   a bez niego 1 MiB (`Content-Length` ponad 1 MiB to od razu `body_too_large`). Rezerwacja
+   a bez niego `MAX_BODY_BYTES`, czyli jedną wiadomość w kopercie (1 MiB + 5 B; większy
+   `Content-Length` to od razu `body_too_large`). Rezerwacja
    mieści się w przydziale tożsamości (8 MiB) i w limicie strażnika (32 MiB); bez miejsca
    `bodies_exhausted`, więc jedna tożsamość z wolnymi ciałami nie blokuje innych. Bajty wracają,
    gdy usługa weźmie ciało, a nie dopiero z jej odpowiedzią. Ciało ma najwyżej zarezerwowane
    bajty i dochodzi w czasie `AURA_GUARD_BODY_TIMEOUT`, w buforze;
-   strumienie od klienta i dwukierunkowe nie przechodzą. Jego SHA-256 musi się zgadzać
-   z podpisem, a okno podpisu i okres delegacji nie mogą się skończyć, zanim ciało dojdzie.
+   strumienie od klienta i dwukierunkowe nie przechodzą. Ciało to całe wiadomości po najwyżej
+   1 MiB (FW-294): każda koperta, a bez kopert (Connect bez strumienia) całe ciało. Ciało, które
+   kończy się w kopercie, to `body_unreadable`. Jego SHA-256 musi się zgadzać z podpisem, a okno
+   podpisu i okres delegacji nie mogą się skończyć, zanim ciało dojdzie.
 9. Pamięć nonce: numer tożsamości i nonce raz w oknie (włącznie z jego końcem). Każda tożsamość
    ma przydział 4096 żywych wpisów; pełny odmawia tylko jej, nie zapomina. Wpisy po terminie
    wypadają z kolejki wygasania przy kolejnych zapisach, bez przeglądania całej pamięci.
@@ -213,8 +215,76 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
     `X-Forwarded-*` i każdy `Aura-*` od dzwoniącego; nazwę z `_` traktuje jak z `-`. Dopisuje
     `Aura-Caller-Identity`, `Aura-Caller-Namespace`, `Aura-Caller-Delegation`
     i `Aura-Guard-Token`, token, który zna tylko on i usługa (`korea::caller`): bez niego usługa
-    nie wierzy nagłówkom dzwoniącego, więc ominięcie strażnika nic nie daje. Ciało i odpowiedź
-    (także strumień i trailery) idą bez zmian.
+    nie wierzy nagłówkom dzwoniącego, więc ominięcie strażnika nic nie daje. `Accept-Encoding`,
+    `Connect-Accept-Encoding` i `Grpc-Accept-Encoding` strażnik nadpisuje na `identity`. Samo
+    usunięcie nie wystarcza: connectrpc wziąłby wtedy kodowanie żądania, a przeglądarka dopisuje
+    swoje `Accept-Encoding` sama. Ciało idzie bez zmian.
+11. Odpowiedź (FW-294, FW-295), opisana niżej w „Kontrakcie odpowiedzi usługi”.
+
+## Kompresja i rozmiar wiadomości (FW-294)
+
+Wywołania przez strażnika idą bez kompresji w obie strony, a każda wiadomość ma najwyżej
+`MAX_MESSAGE_BYTES` (1 MiB, stała w `mirrorboards-chain-sdk::call`, tę samą bierze `x`). Bez
+kompresji długość na drucie to długość wiadomości, więc strażnik pilnuje reguły bez
+rozpakowywania. Większe dane idą przez XS3 (AF-Q143).
+
+Żądanie:
+- odmowa `request_not_supported`, gdy któryś z nagłówków `Content-Encoding`,
+  `Connect-Content-Encoding` albo `Grpc-Encoding` nie jest `identity`, gdy koperta ma bit
+  kompresji (0x01) i dla `application/grpc-web-text` (strażnik nie dekoduje base64).
+
+## Kontrakt odpowiedzi usługi
+
+- Strażnik usuwa z nagłówków i trailerów HTTP odpowiedzi każdy `Aura-*`, także trailer unarnej
+  odpowiedzi Connect (`Trailer-Aura-*`), z `_` jak z `-` (FW-295). Treści strumienia nie
+  przepisuje: koperty trailerów gRPC-Web i JSON końca strumienia Connect są tekstem usługi.
+  Dzwoniący nie traktuje `Aura-*` z odpowiedzi jako słów strażnika.
+- Nagłówek kodowania treści inny niż `identity` to `answer_not_supported`, zanim strażnik odda
+  nagłówki.
+- Strumień (strumień Connect, gRPC, gRPC-Web): strażnik zna długość każdej koperty z jej
+  nagłówka. Koperta ponad 1 MiB (`answer_too_large`), z bitem kompresji (także koniec
+  strumienia Connect z flagą 0x03 i trailery gRPC-Web 0x81) albo z bitem flagi, którego rodzina
+  nie zna (`answer_not_supported`; dzwoniący connectrpc nieznane bity pomija, więc taka koperta
+  ominęłaby limit):
+  - przechodzą bajty przed jej nagłówkiem, ani bajt z niej;
+  - odpowiedź kończy się własnym końcem rodziny z odmową, jak przy werdykcie;
+  - usługa od razu traci strumień.
+  Bajty po końcu strumienia w ciele (Connect, gRPC-Web) nie przechodzą: koniec usługi już
+  przeszedł, więc strażnik kończy ciało bez nich, a usługa od razu traci strumień.
+  Takie zdarzenia działają tylko przed werdyktem. Po werdykcie przechodzi już tylko reszta
+  bieżącej, przyjętej wiadomości.
+- Unarna odpowiedź Connect ma dokładny `Content-Length`, inaczej strażnik odmawia
+  (`answer_not_supported`): bez długości nie zna rozmiaru wiadomości, zanim ją przekaże.
+  `Content-Length` ponad 1 MiB to `answer_too_large`. Ciało dłuższe niż jego `Content-Length`
+  strażnik tnie (`Limited`, poza tym pilnuje tego HTTP/2). Serwer Korei (`korea::server::run`)
+  dopisuje długość sam, a usługa spoza Korei musi ją wysyłać. To samo dotyczy każdej odpowiedzi
+  bez kopert: statusu innego niż 200 i innej rodziny niż wywołanie.
+
+Świadome decyzje (przegląd zagrożeń RSL, 20.12.2026):
+- Strażnik nie odróżnia dzwoniącemu swojej odmowy od błędu usługi. Usługa może wysłać ten sam
+  tekst `<powód>: <szczegół>` w końcu strumienia albo w trailerach, a pełnego uwierzytelnienia
+  końca Connect strażnik nie da bez parsowania JSON. `x` mówi więc „refused by the guard or the
+  service”.
+- Strumień nie ma łącznego limitu bajtów. Bajty idą przez strażnika z backpressure: strażnik
+  trzyma najwyżej 4 bajty nagłówka koperty, a z odpowiedzi, której dzwoniący nie odbiera,
+  najwyżej jedno okno strumienia HTTP/2 do usługi (`SERVICE_STREAM_WINDOW`, 256 KiB). Okno
+  połączenia z usługą to `max_calls` takich okien (domyślnie 32 MiB), więc odpowiedzi, których
+  nikt nie czyta, nie zatrzymują odpowiedzi innych wywołań. Gwarancja wynika z tej arytmetyki
+  okien (test `the_connection_window_holds_the_stream_windows_of_all_calls`) i z tego, że
+  strażnik naprawdę ogłasza te okna usłudze: test `the_guard_opens_the_service_connection_with_its_windows`
+  czyta surowe ramki SETTINGS i WINDOW_UPDATE połączenia. Test zachowania z dwoma dzwoniącymi
+  wypadł: na loopbacku nie odróżniał tych okien od domyślnych okien hyper (bajty nieczytanych
+  strumieni stają wcześniej, w buforach wysyłki i gniazd). Długi strumień zajmuje
+  miejsce wywołania (przydział tożsamości) do końca albo do przerwania przez dzwoniącego.
+- `DRAIN_BYTES` zostaje 64 KiB. Werdykt w trakcie wiadomości 64 KiB–1 MiB to twarde cięcie.
+  Większy drenaż to więcej danych po zakazie.
+- Budżet elementów buffa zostaje domyślny (32 MiB), czyli około 32× wzmocnienia na wiadomość
+  1 MiB przy dekodowaniu. Dla dzwoniącego CLI to akceptowalne.
+- Nagłówki i trailery HTTP ogranicza HTTP/2 (`max_header_list_size` klienta, 16 KiB). Koperty
+  trailerów gRPC-Web i końca strumienia Connect obejmuje limit wiadomości.
+- Cechy kompresji connectrpc wracają do grafu przez unifikację cech (`connectrpc-health` bierze
+  domyślne), więc o braku kompresji nie decyduje lista cech: widok strażnika, jego klienci
+  węzłów, serwer Korei i klienci `x` ustawiają jawnie pusty `CompressionRegistry`.
 
 ## Odmowy
 
@@ -232,7 +302,8 @@ z żądania.
 | `target_unknown`, `target_not_here`, `policy_denied` | `permission_denied` |
 | `policy_unavailable` | `failed_precondition` |
 | `service_not_here`, `request_not_supported` | `unimplemented` |
-| `body_too_large`, `nonce_memory_full`, `calls_exhausted`, `bodies_exhausted` | `resource_exhausted` |
+| `body_too_large`, `nonce_memory_full`, `calls_exhausted`, `bodies_exhausted`, `answer_too_large` | `resource_exhausted` |
+| `answer_not_supported` | `internal` |
 | `body_unreadable` | `invalid_argument` |
 | `body_too_slow` | `deadline_exceeded` |
 | `chain_unavailable`, `service_unavailable` | `unavailable` |
