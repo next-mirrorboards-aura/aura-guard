@@ -148,10 +148,27 @@ where
             .is_some_and(|(service, _)| service == GUARD_SERVICE_NAME)
         {
             let mut view = self.inner.view.clone();
+            let timeout = self.inner.settings.body_timeout;
+            let headers = request.headers().clone();
             let request = request.map(|body| body.map_err(|error| ViewBodyError(error.into())));
+            // Pytanie, którego ciało nie przychodzi, nie trzyma strumienia dłużej niż ciało wywołania.
             return Box::pin(async move {
-                let Ok(response) = tower_service::Service::call(&mut view, request).await;
-                Ok(response.map(|body| body.map_err(|never| match never {}).boxed_unsync()))
+                match tokio::time::timeout(
+                    timeout,
+                    tower_service::Service::call(&mut view, request),
+                )
+                .await
+                {
+                    Ok(Ok(response)) => Ok(
+                        response.map(|body| body.map_err(|never| match never {}).boxed_unsync())
+                    ),
+                    Err(_) => Ok(Refusal::new(
+                        Reason::BodyTooSlow,
+                        "the body did not arrive in time",
+                    )
+                    .response(&headers)
+                    .map(|body| body.map_err(|never| match never {}).boxed_unsync())),
+                }
             });
         }
         let inner = Arc::clone(&self.inner);

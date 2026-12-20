@@ -1431,3 +1431,48 @@ async fn the_view_takes_no_long_body() {
     );
     assert_eq!(answer.connect_error().0, "resource_exhausted", "{message}");
 }
+
+/// Pytanie o widok, którego ciało nie przychodzi, kończy się po czasie ciała, jak wywołanie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_whose_body_does_not_come_times_out() {
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let quick = aura_guard::Settings {
+        body_timeout: std::time::Duration::from_millis(200),
+        ..settings()
+    };
+    let guarding = guard(quick, chain, echo.uri()).await;
+    let answer = send_request(
+        &guarding,
+        http::Method::POST,
+        "/aura.guard.v1.Guard/View",
+        "application/json",
+        endless_body(b"{"),
+        &[],
+    )
+    .await;
+    refused(&answer, "deadline_exceeded", "body_too_slow");
+
+    guarding.stop().await;
+    echo.stop().await;
+}
+
+/// Inna metoda usługi strażnika zostaje u strażnika: usługa za nim jej nie dostaje.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_method_of_the_guard_service_stays_with_the_guard() {
+    let chain = FakeChain::new();
+    let service = headers_service().await;
+    let guarding = guard(settings(), chain, service.uri()).await;
+    let answer = send_raw(
+        &guarding,
+        "/aura.guard.v1.Guard/Other",
+        "application/json",
+        b"{}",
+        &signed(b"{}"),
+    )
+    .await;
+    assert_eq!(answer.connect_error().0, "unimplemented");
+
+    guarding.stop().await;
+    service.stop().await;
+}
