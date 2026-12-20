@@ -19,10 +19,10 @@ use aura_guard::ledger::{
     ProvenLedger, Serving, Standing, View,
 };
 use aura_guard::ratchet::Ratchet;
-use mirrorboards_chain_sdk::chain::Proven;
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{REVOCATIONS_PREFIX, identity_key, name_key, numbers_key};
 use mirrorboards_chain_sdk::proof::Op;
+use mirrorboards_chain_sdk::proof::Proven;
 use serde::Deserialize;
 
 const CHAIN_ID: &str = "mirrorboards-test";

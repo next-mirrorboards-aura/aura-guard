@@ -39,12 +39,12 @@ use aura_chain_sdk::{catalog, policy};
 use aura_policy::Policies;
 use buffa::Message;
 use connectrpc::client::{Http2Connection, SharedHttp2Connection};
-use mirrorboards_chain_sdk::chain::{Proven, node_config};
+use mirrorboards_chain_sdk::chain::node_config;
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{
     REVOKED_VALUE, STORE_KEY, identity_key, name_key, numbers_key, revocation_key,
 };
-use mirrorboards_chain_sdk::proof;
+use mirrorboards_chain_sdk::proof::{self, Proven};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
 use tokio::sync::watch;
 

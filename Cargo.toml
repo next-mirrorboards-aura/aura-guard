@@ -11,7 +11,7 @@ name = "aura-guard"
 path = "src/main.rs"
 
 [dependencies]
-aura-chain-sdk = { workspace = true }
+aura-chain-sdk = { workspace = true, features = ["rpc"] }
 aura-policy = { workspace = true }
 buffa = { workspace = true }
 buffa-types = { workspace = true }
@@ -24,7 +24,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 korea = { workspace = true }
-mirrorboards-chain-sdk = { workspace = true }
+mirrorboards-chain-sdk = { workspace = true, features = ["rpc"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
