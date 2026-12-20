@@ -19,7 +19,7 @@ use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::s
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::DelegationKind;
 
 use crate::Settings;
-use crate::ledger::{Ledger, LedgerError, View};
+use crate::ledger::{Expiry, Ledger, LedgerError, View};
 use crate::nonces::{NonceError, Nonces};
 use crate::refusal::{Reason, Refusal};
 
@@ -30,7 +30,7 @@ pub(crate) struct Pending {
     call: VerifiedCall,
     delegation_ends: Timestamp,
     /// Koniec życia korzenia, na którym sprawdzono dzwoniącego (nanosekundy od epoki).
-    root_expires: i128,
+    root_expires: Expiry,
 }
 
 impl Pending {
@@ -188,7 +188,7 @@ pub(crate) fn after_body(
     }
     // To, co strażnik przeczytał z łańcucha (tożsamość, brak odwołania), jest prawdą tylko
     // na korzeniu, który jeszcze żyje.
-    if instant(&now) > pending.root_expires {
+    if pending.root_expires.passed(instant(&now)) {
         return Err(chain_refusal(LedgerError(
             "the Mirrorboards header of the checks passed the age limit while the body arrived"
                 .to_owned(),

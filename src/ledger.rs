@@ -22,12 +22,13 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aura_chain_sdk::header::{COMMIT_LIMIT, Header};
-use aura_chain_sdk::mirrorlink::{self, CurrentRootError};
-use aura_chain_sdk::proto::aura::mirrorlink::v1::CurrentRoot;
+use aura_chain_sdk::mirrorlink::{self, Aged, CurrentRootError};
+use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
 use buffa::Message;
 use connectrpc::Protocol;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
@@ -43,9 +44,8 @@ use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
 pub const ROOT_REFRESH: Duration = Duration::from_secs(3);
 
 /// Najdalsza przyszłość czasu nagłówka (aury i Mirrorboards) według zegara strażnika:
-/// `max_clock_drift` klienta Mirrorboards w aurze (E5). Nagłówek dalej w przyszłości byłby świeży
-/// dłużej niż limit wieku.
-pub const MAX_CLOCK_DRIFT: Duration = Duration::from_secs(20);
+/// `max_clock_drift` klienta Mirrorboards w aurze (E5), ta sama stała co w SDK.
+pub use aura_chain_sdk::mirrorlink::MAX_CLOCK_DRIFT;
 
 /// Najwięcej odczytów w pamięci jednego korzenia; kolejne idą do węzła bez zapisu.
 pub const READS_PER_ROOT: usize = 4096;
@@ -119,9 +119,49 @@ pub trait View: Send + Sync + 'static {
         key: &[u8],
     ) -> impl Future<Output = Result<Revocation, LedgerError>> + Send;
 
-    /// Koniec życia widoku w nanosekundach od epoki według zegara strażnika: po nim to, co widok
-    /// przeczytał, już nie wystarcza do przepuszczenia wywołania.
-    fn expires(&self) -> i128;
+    /// Koniec życia widoku: po nim to, co widok przeczytał, już nie wystarcza do przepuszczenia
+    /// wywołania.
+    fn expires(&self) -> Expiry;
+}
+
+/// Koniec życia korzenia: chwila zegara strażnika (nanosekundy od epoki) i ten sam czas życia na
+/// zegarze monotonicznym od pobrania. Mija, gdy minie na którymkolwiek: zegar strażnika cofnięty
+/// po pobraniu (NTP, przywrócona maszyna) nie wydłuża życia korzenia. Mija też od razu, gdy aura
+/// udowodni stan bez korzenia ([`Expiry::end`]), także dla widoków i wywołań w locie.
+#[derive(Debug, Clone)]
+pub struct Expiry {
+    at: i128,
+    since: Instant,
+    life: Duration,
+    ended: Arc<AtomicBool>,
+}
+
+impl Expiry {
+    /// Koniec w chwili `at` zegara strażnika, który teraz wskazuje `now`.
+    pub fn new(at: i128, now: i128) -> Self {
+        let life = u64::try_from(at.saturating_sub(now).max(0)).unwrap_or(u64::MAX);
+        Self {
+            at,
+            since: Instant::now(),
+            life: Duration::from_nanos(life),
+            ended: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Kończy życie teraz, dla każdej kopii.
+    pub fn end(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+    }
+
+    /// Chwila końca według zegara strażnika.
+    pub fn at(&self) -> i128 {
+        self.at
+    }
+
+    /// Czy koniec minął, gdy zegar strażnika wskazuje `now`.
+    pub fn passed(&self, now: i128) -> bool {
+        now > self.at || self.since.elapsed() > self.life || self.ended.load(Ordering::SeqCst)
+    }
 }
 
 /// Węzeł aury: najnowszy nagłówek (strażnik mu ufa) i wpisy magazynów aury z dowodem.
@@ -159,8 +199,47 @@ pub struct ProvenLedger<A, M> {
     installation: String,
     refresh: Duration,
     clock: Clock,
-    current: Mutex<Option<Arc<Snapshot>>>,
+    current: Mutex<Current>,
     fetching: tokio::sync::Mutex<()>,
+}
+
+/// Ostatnie, co strażnik wie z aury.
+struct Current {
+    /// Najwyższa wysokość nagłówka aury, z którego strażnik przyjął stan (korzeń albo jego brak);
+    /// nie cofa się.
+    aura_height: u64,
+    /// Ostatni przyjęty korzeń: klient i wysokość nagłówka Mirrorboards; nie cofa się w tym samym
+    /// kliencie, także po okresie bez korzenia.
+    last_root: Option<(String, u64)>,
+    /// Korzeń do odczytów albo powód, dla którego go nie ma.
+    snapshot: Result<Arc<Snapshot>, String>,
+}
+
+/// Przypięcie z rekordu, któremu strażnik służy.
+struct Pinned {
+    client_id: String,
+    max_age_seconds: u64,
+    root: Root,
+}
+
+/// Wynik pobrania z aury, które przeszło dowód: korzeń albo udowodniony stan bez korzenia.
+enum Fetched {
+    Root(Snapshot),
+    /// Aura dowodzi stanu, z którego korzeń nie służy (klient nieaktywny albo przypięcie, które
+    /// strażnik odrzuca): ostatni korzeń przestaje służyć od razu, a nie z limitem wieku.
+    Gone {
+        aura_height: u64,
+        reason: String,
+    },
+}
+
+impl Fetched {
+    fn aura_height(&self) -> u64 {
+        match self {
+            Self::Root(snapshot) => snapshot.aura_height,
+            Self::Gone { aura_height, .. } => *aura_height,
+        }
+    }
 }
 
 impl<A, M> std::fmt::Debug for ProvenLedger<A, M> {
@@ -183,9 +262,8 @@ struct Snapshot {
     /// Wysokość nagłówka Mirrorboards; dowody są z wysokości o jeden niższej.
     height: u64,
     root: Vec<u8>,
-    /// Koniec życia: wcześniejszy z czasów nagłówków aury i Mirrorboards + limit wieku,
-    /// w nanosekundach.
-    expires: i128,
+    /// Koniec życia: wcześniejszy z czasów nagłówków aury i Mirrorboards + limit wieku.
+    expires: Expiry,
     reads: Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>,
 }
 
@@ -226,7 +304,11 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             installation: installation.to_owned(),
             refresh,
             clock,
-            current: Mutex::new(None),
+            current: Mutex::new(Current {
+                aura_height: 0,
+                last_root: None,
+                snapshot: Err("no root from aura yet".to_owned()),
+            }),
             fetching: tokio::sync::Mutex::new(()),
         }
     }
@@ -258,49 +340,68 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         }
     }
 
-    /// Pobiera i sprawdza korzeń teraz; jedno pobranie naraz.
+    /// Pobiera i sprawdza korzeń teraz; jedno pobranie naraz. Błąd pobrania (węzeł, czas,
+    /// dowód) zostawia ostatni korzeń do końca jego życia; udowodniony stan bez korzenia kończy go
+    /// od razu.
     pub async fn refresh_now(&self) -> Result<(), LedgerError> {
         let _fetching = self.fetching.lock().await;
-        let snapshot = Arc::new(self.fetch().await?);
+        let fetched = self.fetch().await?;
         let mut current = self.current.lock().expect("the root lock is not poisoned");
-        if let Some(previous) = current.as_ref() {
-            // Nagłówek aury nie cofa się: niższy to węzeł, który się myli albo kłamie.
-            if snapshot.aura_height < previous.aura_height {
-                return Err(error(format!(
-                    "aura gave the header of height {} after the header of height {}",
-                    snapshot.aura_height, previous.aura_height
-                )));
+
+        // Nagłówek aury nie cofa się: niższy to węzeł, który się myli albo kłamie.
+        let aura_height = fetched.aura_height();
+        if aura_height < current.aura_height {
+            return Err(error(format!(
+                "aura gave the header of height {aura_height} after the header of height {}",
+                current.aura_height
+            )));
+        }
+
+        match fetched {
+            Fetched::Gone { reason, .. } => {
+                if let Ok(snapshot) = &current.snapshot {
+                    snapshot.expires.end();
+                }
+                current.aura_height = aura_height;
+                current.snapshot = Err(reason.clone());
+                Err(error(reason))
             }
-            // Korzeń tego samego klienta nie cofa się. Nowy klient (po odpięciu i przypięciu)
-            // zaczyna od swojej wysokości.
-            if previous.client_id == snapshot.client_id && snapshot.height < previous.height {
-                return Err(error(format!(
-                    "aura gave the root of height {} of client {} after the root of height {}",
-                    snapshot.height, snapshot.client_id, previous.height
-                )));
+            Fetched::Root(snapshot) => {
+                // Korzeń tego samego klienta nie cofa się. Nowy klient (po odpięciu i przypięciu)
+                // zaczyna od swojej wysokości.
+                if let Some((client_id, height)) = &current.last_root
+                    && *client_id == snapshot.client_id
+                    && snapshot.height < *height
+                {
+                    return Err(error(format!(
+                        "aura gave the root of height {} of client {} after the root of height {height}",
+                        snapshot.height, snapshot.client_id
+                    )));
+                }
+                current.aura_height = aura_height;
+                current.last_root = Some((snapshot.client_id.clone(), snapshot.height));
+                current.snapshot = Ok(Arc::new(snapshot));
+                Ok(())
             }
         }
-        *current = Some(snapshot);
-
-        Ok(())
     }
 
     /// Ostatni korzeń, gdy jeszcze żyje.
     fn snapshot(&self) -> Result<Arc<Snapshot>, LedgerError> {
         let now = self.now();
         let current = self.current.lock().expect("the root lock is not poisoned");
-        match current.as_ref() {
-            None => Err(error("no root from aura yet")),
-            Some(snapshot) if now > snapshot.expires => Err(error(format!(
+        match &current.snapshot {
+            Err(reason) => Err(error(reason.clone())),
+            Ok(snapshot) if snapshot.expires.passed(now) => Err(error(format!(
                 "the last root from aura (Mirrorboards header {}) passed the age limit by the guard's clock",
                 snapshot.height
             ))),
-            Some(snapshot) => Ok(Arc::clone(snapshot)),
+            Ok(snapshot) => Ok(Arc::clone(snapshot)),
         }
     }
 
     /// Pobiera nagłówek aury i bieżący korzeń z dowodem i sprawdza je zegarem strażnika.
-    async fn fetch(&self) -> Result<Snapshot, LedgerError> {
+    async fn fetch(&self) -> Result<Fetched, LedgerError> {
         let header = self.aura.header().await?;
         if header.chain_id != self.installation {
             return Err(error(format!(
@@ -330,9 +431,15 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             tokio::task::spawn_blocking(move || mirrorlink::current_root(&app_hash, &proven))
                 .await
                 .map_err(|_| error("the check of a proof stopped"))?;
+        let gone = |reason: &str| {
+            Ok(Fetched::Gone {
+                aura_height: header.height,
+                reason: reason.to_owned(),
+            })
+        };
         let record = match record {
             Ok(Some(record)) => record,
-            Ok(None) => return Err(error("aura has no active Mirrorboards client")),
+            Ok(None) => return gone("aura has no active Mirrorboards client"),
             Err(CurrentRootError::Proof(invalid)) => {
                 tracing::warn!(%invalid, height, "the aura node gave a current root its proof does not prove");
                 return Err(error(format!(
@@ -340,15 +447,19 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 )));
             }
             Err(CurrentRootError::Undecodable) => {
-                return Err(error("aura holds a current root that does not decode"));
+                return gone("aura holds a current root that does not decode");
             }
         };
 
-        self.checked(&header, record)
+        match self.pinned(record) {
+            Ok(pinned) => self.fresh(&header, pinned).map(Fetched::Root),
+            Err(reason) => gone(&reason),
+        }
     }
 
-    /// Sprawdza rekord bieżącego korzenia i wiek obu nagłówków zegarem strażnika.
-    fn checked(&self, header: &Header, record: CurrentRoot) -> Result<Snapshot, LedgerError> {
+    /// Klient i korzeń z rekordu, gdy przypięcie jest tym, któremu strażnik służy: inaczej
+    /// powód, dla którego udowodniony rekord nie daje korzenia.
+    fn pinned(&self, record: CurrentRoot) -> Result<Pinned, String> {
         let CurrentRoot {
             client_id,
             chain_id,
@@ -356,61 +467,64 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             root,
             ..
         } = record;
-        let root = root
-            .into_option()
-            .ok_or_else(|| error("a current root without a root"))?;
+        let root = root.into_option().ok_or("a current root without a root")?;
         if client_id.is_empty() {
-            return Err(error("aura pins no Mirrorboards client"));
+            return Err("aura pins no Mirrorboards client".to_owned());
         }
         if chain_id != self.chain_id {
-            return Err(error(format!(
+            return Err(format!(
                 "aura pins a client of chain {:?}, not {:?}",
                 chain_id, self.chain_id
-            )));
-        }
-        if max_age_seconds == 0 {
-            return Err(error("the pin has no age limit"));
-        }
-        if root.revision_height < 2 {
-            return Err(error(
-                "the root is of a height without a proven height below it",
             ));
         }
+        if max_age_seconds == 0 {
+            return Err("the pin has no age limit".to_owned());
+        }
+        if root.revision_height < 2 {
+            return Err("the root is of a height without a proven height below it".to_owned());
+        }
         if root.root.len() != 32 {
-            return Err(error("the root is not 32 bytes"));
+            return Err("the root is not 32 bytes".to_owned());
         }
+        Ok(Pinned {
+            client_id,
+            max_age_seconds,
+            root,
+        })
+    }
 
+    /// Korzeń, gdy oba nagłówki, aury i Mirrorboards, są świeże według zegara strażnika.
+    fn fresh(&self, header: &Header, pinned: Pinned) -> Result<Snapshot, LedgerError> {
+        let Pinned {
+            client_id,
+            max_age_seconds,
+            root,
+        } = pinned;
         let now = self.now();
-        let limit = i128::from(max_age_seconds) * 1_000_000_000;
-        let drift = i128::try_from(MAX_CLOCK_DRIFT.as_nanos()).expect("the drift fits");
-        let mut expires = i128::MAX;
-        for (name, height, time) in [
-            ("aura", header.height, header.time),
-            (
-                "Mirrorboards",
-                root.revision_height,
-                i128::from(root.timestamp),
-            ),
-        ] {
-            if time > now + drift {
-                return Err(error(format!(
-                    "the {name} header {height} is from the future by the guard's clock"
-                )));
-            }
-            if now - time > limit {
-                return Err(error(format!(
-                    "the {name} header {height} is older than the age limit by the guard's clock"
-                )));
-            }
-            expires = expires.min(time + limit);
-        }
+        let expires = mirrorlink::expires(
+            now,
+            max_age_seconds,
+            &[
+                Aged {
+                    chain: "aura",
+                    height: header.height,
+                    time: header.time,
+                },
+                Aged {
+                    chain: "Mirrorboards",
+                    height: root.revision_height,
+                    time: i128::from(root.timestamp),
+                },
+            ],
+        )
+        .map_err(|stale| error(stale.to_string()))?;
 
         Ok(Snapshot {
             aura_height: header.height,
             client_id,
             height: root.revision_height,
             root: root.root,
-            expires,
+            expires: Expiry::new(expires, now),
             reads: Mutex::new(HashMap::new()),
         })
     }
@@ -452,7 +566,7 @@ impl<M: Mirrorboards> ProvenView<M> {
 
     /// Błąd, gdy nagłówek widoku przekroczył limit wieku według zegara strażnika.
     fn alive(&self) -> Result<(), LedgerError> {
-        if nanos((self.clock)()) > self.snapshot.expires {
+        if self.snapshot.expires.passed(nanos((self.clock)())) {
             return Err(error(format!(
                 "the Mirrorboards header {} passed the age limit by the guard's clock",
                 self.snapshot.height
@@ -562,8 +676,8 @@ impl<M: Mirrorboards> View for ProvenView<M> {
         }
     }
 
-    fn expires(&self) -> i128 {
-        self.snapshot.expires
+    fn expires(&self) -> Expiry {
+        self.snapshot.expires.clone()
     }
 }
 
@@ -607,7 +721,9 @@ impl AuraNode {
             hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
                 .await
                 .map_err(|failure| failed("handshake", &failure))?;
-        let driver = tokio::spawn(connection);
+        // hyper kończy połączenie, gdy giną nadawca i odpowiedź: z tym wywołaniem, także przy
+        // błędzie i przy limicie czasu, który porzuca wywołanie.
+        tokio::spawn(connection);
 
         let request = http::Request::get("/commit")
             .header(http::header::HOST, self.rpc.to_string())
@@ -618,7 +734,6 @@ impl AuraNode {
             .await
             .map_err(|failure| failed("request", &failure))?;
         if response.status() != http::StatusCode::OK {
-            driver.abort();
             return Err(error(format!(
                 "aura RPC {}: status {}",
                 self.rpc,
@@ -631,7 +746,6 @@ impl AuraNode {
             .await
             .map_err(|failure| failed("body", &failure))?
             .to_bytes();
-        driver.abort();
 
         Ok(bytes.to_vec())
     }

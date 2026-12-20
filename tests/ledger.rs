@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aura_chain_sdk::header::Header;
 use aura_chain_sdk::mirrorlink;
 use aura_guard::ledger::{
-    Aura, Clock, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards, ProvenLedger, View,
+    Aura, AuraNode, Clock, Expiry, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards,
+    ProvenLedger, View,
 };
 use mirrorboards_chain_sdk::chain::Proven;
 use mirrorboards_chain_sdk::delegation::Revocation;
@@ -571,7 +572,7 @@ async fn a_stalled_aura_stops_the_guard_while_its_record_is_still_there() {
     s.refresh().await.unwrap();
     let view = s.ledger.view().await.unwrap();
     assert_eq!(
-        view.expires(),
+        view.expires().at(),
         i128::from(s.clock.now()) + i128::from(10 * SECOND)
     );
 
@@ -713,7 +714,7 @@ async fn a_read_that_outlives_its_header_is_refused() {
     let s = fetched(Duration::from_secs(50)).await;
     let view = s.ledger.view().await.unwrap();
     assert_eq!(
-        view.expires(),
+        view.expires().at(),
         i128::from(s.clock.now()) + i128::from(10 * SECOND)
     );
 
@@ -775,4 +776,218 @@ async fn the_root_is_kept_fresh_in_the_background() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     task.abort();
+}
+
+/// Aura dowodzi, że klient Mirrorboards nie jest aktywny (zamrożony, wygasły, odpięty) albo że
+/// przypięcie nie jest tym, któremu strażnik służy: ostatni korzeń przestaje służyć od razu, a nie
+/// dopiero z limitem wieku (przegląd KP3, M1).
+#[tokio::test]
+async fn a_proven_state_without_a_root_ends_the_last_root_at_once() {
+    for (name, part) in [
+        ("absent", "no active Mirrorboards client"),
+        ("other chain", "a client of chain"),
+        ("no age limit", "no age limit"),
+        ("no client", "pins no Mirrorboards client"),
+        ("short root", "not 32 bytes"),
+    ] {
+        let s = fetched(Duration::from_secs(5)).await;
+        let view = s.ledger.view().await.unwrap();
+
+        let expiry = view.expires();
+        assert!(!expiry.passed(i128::from(s.clock.now())));
+
+        s.aura.to(name);
+        refused(s.refresh().await, part);
+        refused(s.ledger.view().await, part);
+        // Widok i wywołanie w locie (koniec życia wzięty przed stanem bez korzenia) też.
+        refused(view.identity_by_number(7).await, "passed the age limit");
+        assert!(expiry.passed(i128::from(s.clock.now())));
+    }
+
+    // Po stanie bez korzenia nagłówek aury dalej nie cofa się.
+    let s = fetched(Duration::from_secs(5)).await;
+    s.aura.to("other chain");
+    refused(s.refresh().await, "a client of chain");
+    s.aura.to("higher");
+    refused(s.refresh().await, "aura gave the header of height 3 after");
+}
+
+/// Zegar strażnika cofnięty po pobraniu nie wydłuża życia korzenia: liczy się też czas od
+/// pobrania na zegarze monotonicznym (przegląd KP3, L1).
+#[tokio::test]
+async fn a_clock_set_back_does_not_extend_the_life_of_a_root() {
+    let s = fetched(Duration::from_secs(MAX_AGE) - Duration::from_millis(100)).await;
+    let view = s.ledger.view().await.unwrap();
+
+    s.clock.0.fetch_sub(30 * SECOND, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    refused(s.ledger.view().await, "passed the age limit");
+    refused(view.identity_by_number(7).await, "passed the age limit");
+}
+
+#[test]
+fn an_expiry_passes_on_either_clock() {
+    let expiry = Expiry::new(100 * SECOND as i128, 99 * SECOND as i128);
+    let copy = expiry.clone();
+    assert_eq!(expiry.at(), 100 * SECOND as i128);
+    assert!(!expiry.passed(100 * SECOND as i128));
+    assert!(expiry.passed(100 * SECOND as i128 + 1));
+    assert!(!expiry.passed(0));
+    copy.end();
+    assert!(expiry.passed(0));
+
+    // Koniec już minął przy utworzeniu: zero życia na zegarze monotonicznym.
+    let gone = Expiry::new(SECOND as i128, 2 * SECOND as i128);
+    std::thread::sleep(Duration::from_millis(1));
+    assert!(gone.passed(0));
+}
+
+/// Serwer CometBFT RPC na próbę: na każde połączenie czyta żądanie i odpowiada bajtami
+/// `answer`, potem trzyma połączenie, dopóki klient go nie zamknie; wysyła na `closed`, gdy klient
+/// zamknął połączenie.
+async fn rpc(
+    answer: Vec<u8>,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (requests, received) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let answer = answer.clone();
+            let requests = requests.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    if read == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let line = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                let _ = stream.write_all(&answer).await;
+                // Czeka, aż klient zamknie połączenie.
+                while stream
+                    .read(&mut buffer)
+                    .await
+                    .map(|read| read > 0)
+                    .unwrap_or(false)
+                {}
+                let _ = requests.send(format!("{line} closed"));
+            });
+        }
+    });
+    (address, received)
+}
+
+fn http_answer(status: &str, body: &[u8]) -> Vec<u8> {
+    let mut answer = format!(
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    answer.extend_from_slice(body);
+    answer
+}
+
+fn aura_node(rpc: std::net::SocketAddr) -> AuraNode {
+    AuraNode::new("http://127.0.0.1:9".parse().unwrap(), rpc)
+}
+
+const COMMIT: &str = r#"{"jsonrpc":"2.0","id":-1,"result":{"signed_header":{"header":{"chain_id":"aura-test","height":"12","time":"2027-01-15T08:00:00Z","app_hash":"5C3F0E8F2B1A4D6C7E9F0A1B2C3D4E5F60718293A4B5C6D7E8F9011223344556"},"commit":{"height":"12"}},"canonical":true}}"#;
+
+/// Węzeł aury przez HTTP/1.1: `GET /commit` daje nagłówek, a połączenie kończy się z wywołaniem.
+#[tokio::test]
+async fn the_aura_node_reads_the_header_from_commit() {
+    let (address, mut requests) = rpc(http_answer("200 OK", COMMIT.as_bytes())).await;
+    let header = aura_node(address).header().await.unwrap();
+    assert_eq!(
+        (
+            header.chain_id.as_str(),
+            header.height,
+            header.app_hash.len()
+        ),
+        ("aura-test", 12, 32)
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        "GET /commit HTTP/1.1 closed"
+    );
+}
+
+/// Odpowiedź inna niż 200, za długa (bez czytania reszty) albo nie nagłówek nie daje nagłówka.
+#[tokio::test]
+async fn the_aura_node_refuses_an_answer_that_is_not_a_header() {
+    for (answer, part) in [
+        (
+            http_answer("500 Internal Server Error", COMMIT.as_bytes()),
+            "status 500",
+        ),
+        (
+            http_answer(
+                "200 OK",
+                &vec![b' '; aura_chain_sdk::header::COMMIT_LIMIT + 1],
+            ),
+            "body",
+        ),
+        (http_answer("200 OK", b"{}"), "without a result"),
+    ] {
+        let (address, mut requests) = rpc(answer).await;
+        refused(aura_node(address).header().await, part);
+        // Połączenie nie zostaje po odmowie.
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .expect("the connection closes with the refusal")
+                .unwrap(),
+            "GET /commit HTTP/1.1 closed",
+            "{part}"
+        );
+    }
+
+    // Nikt nie słucha.
+    let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = unused.local_addr().unwrap();
+    drop(unused);
+    refused(aura_node(address).header().await, "connect");
+}
+
+/// Węzeł, który zaczyna odpowiedź i staje: limit czasu odświeżania porzuca wywołanie, a z nim
+/// połączenie (przegląd KP3, L2): hyper kończy połączenie, gdy giną nadawca i odpowiedź.
+#[tokio::test]
+async fn a_hanging_answer_is_dropped_with_its_connection() {
+    // Odpowiedź urwana w treści i odpowiedź bez nagłówków.
+    let mut body = b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n".to_vec();
+    body.extend_from_slice(&COMMIT.as_bytes()[..20]);
+    for answer in [body, Vec::new()] {
+        let (address, mut requests) = rpc(answer).await;
+
+        let node = aura_node(address);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), node.header())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), requests.recv())
+                .await
+                .expect("the connection closes with the dropped call")
+                .unwrap(),
+            "GET /commit HTTP/1.1 closed"
+        );
+    }
 }

@@ -33,8 +33,12 @@ Sam strażnik sprawdza też:
 - przypięcie z rekordu: jest, jest klientem łańcucha `AURA_GUARD_CHAIN_ID` i ma limit wieku;
 - wiek obu nagłówków, aury i Mirrorboards, **swoim zegarem**: korzeń, którego któryś nagłówek
   jest starszy niż `max_age_seconds` z przypięcia albo z czasem dalej niż 20 s w przyszłości
-  (`max_clock_drift` klienta), nie służy. Rekord mówi tylko, że klient był aktywny w bloku L−1,
-  więc gdy aura stoi, korzeń kończy życie z wiekiem jej ostatniego nagłówka;
+  (`max_clock_drift` klienta, `aura_chain_sdk::mirrorlink::expires`), nie służy. Rekord mówi
+  tylko, że klient był aktywny w bloku L−1, więc gdy aura stoi, korzeń kończy życie z wiekiem jej
+  ostatniego nagłówka. Limit dla nagłówka aury jest tymczasowo limitem z przypięcia, do decyzji
+  AF-Q232;
+- życie korzenia także na zegarze monotonicznym od pobrania: zegar strażnika cofnięty po
+  pobraniu nie wydłuża życia korzenia;
 - jedną wysokość na wywołanie: tożsamość dzwoniącego, odwołanie jego klucza i wpis usługi
   strażnika pochodzą z jednego korzenia, który żyje także po sprawdzeniu dowodu i po przyjściu
   ciała (korzeń, który przekroczył limit wieku w czasie wywołania, to `chain_unavailable`);
@@ -48,8 +52,11 @@ korzeń, dopóki nie minie `czas nagłówka + max_age_seconds` (wcześniejszego 
 i Mirrorboards) według zegara strażnika. Odczyty sprawdzone na korzeniu żyją razem z nim
 (najwyżej 4096 na korzeń). Odwołanie delegacji działa więc po bloku z odwołaniem, jego nagłówku
 w kopii, bloku aury z nowym rekordem i odświeżeniu korzenia: na localnecie po kilku sekundach.
-Gdy kopia albo aura stoi, strażnik odpowiada z ostatniego korzenia do limitu wieku, a potem
-odmawia `chain_unavailable`; przed pierwszym pobraniem też odmawia.
+Gdy kopia albo aura stoi albo węzeł aury nie odpowiada, strażnik odpowiada z ostatniego korzenia
+do limitu wieku, a potem odmawia `chain_unavailable`; przed pierwszym pobraniem też odmawia. Gdy
+aura **udowodni** stan bez korzenia (klient zamrożony, wygasły albo odpięty, przypięcie innego
+łańcucha albo bez limitu wieku), ostatni korzeń kończy życie od razu, także dla wywołań w locie.
+Koniec zadania odświeżania (panika) kończy proces strażnika.
 
 ## Przebieg wywołania
 

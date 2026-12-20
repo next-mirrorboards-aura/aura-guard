@@ -104,13 +104,21 @@ async fn main() -> ExitCode {
         &settings.installation,
         envelope.root_refresh.get(),
     ));
-    tokio::spawn(Arc::clone(&ledger).keep_fresh(settings.chain_timeout));
+    let mut refreshing = tokio::spawn(Arc::clone(&ledger).keep_fresh(settings.chain_timeout));
     let guard = Guard::new(settings, ledger, uri(envelope.service));
 
-    match korea::server::run_http(|_| guard, &[]).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("aura-guard: {error}");
+    // Odświeżanie korzenia nie kończy się samo: jego koniec (panika) to koniec strażnika, który
+    // inaczej odmawiałby bez słowa po limicie wieku.
+    tokio::select! {
+        served = korea::server::run_http(|_| guard, &[]) => match served {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("aura-guard: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        ended = &mut refreshing => {
+            eprintln!("aura-guard: the refresh of the root from aura ended: {ended:?}");
             ExitCode::FAILURE
         }
     }

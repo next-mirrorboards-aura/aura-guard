@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aura_guard::ledger::{Ledger, LedgerError, View};
+use aura_guard::ledger::{Expiry, Ledger, LedgerError, View};
 use aura_guard::{Guard, Settings};
 use buffa_types::google::protobuf::Timestamp;
 use bytes::Bytes;
@@ -245,8 +245,18 @@ impl View for SharedChain {
             .await
     }
 
-    fn expires(&self) -> i128 {
-        self.0.root_expires.lock().unwrap().unwrap_or(i128::MAX)
+    fn expires(&self) -> Expiry {
+        let now = i128::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        Expiry::new(
+            self.0.root_expires.lock().unwrap().unwrap_or(i128::MAX),
+            now,
+        )
     }
 }
 
