@@ -877,10 +877,14 @@ async fn the_root_is_kept_fresh_in_the_background() {
         Duration::from_millis(20),
         clock.clock(),
     ));
-    let task = tokio::spawn(Arc::clone(&ledger).keep_fresh(Duration::from_millis(50)));
+    // Limit pobrania z zapasem na obciążony serwer testów: przy 50 ms pobrania (z zapisem zapadki)
+    // kończyły się limitem, zanim pierwsze dało korzeń (heavy 20261220T111803Z-efeb7d).
+    let task = tokio::spawn(Arc::clone(&ledger).keep_fresh(Duration::from_millis(500)));
 
+    // Kilka odświeżeń, z których co najmniej jedno skończone: licznik nagłówków liczy pobrania
+    // rozpoczęte, a widok jest dopiero po skończonym.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while aura.headers() < 3 {
+    while aura.headers() < 3 || ledger.view().await.is_err() {
         assert!(tokio::time::Instant::now() < deadline, "no refreshes");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -889,6 +893,7 @@ async fn the_root_is_kept_fresh_in_the_background() {
     // Węzeł wisi: każde pobranie kończy limit czasu, a następne idą dalej.
     aura.delay(Duration::from_secs(3600));
     let hung = aura.headers();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while aura.headers() < hung + 2 {
         assert!(
             tokio::time::Instant::now() < deadline,

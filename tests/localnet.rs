@@ -517,7 +517,6 @@ async fn aura_send(
 /// wysokości bloku przypięcia albo wyższej. Konto aury jest losowe: zasila je operator localnetu przez `akash`.
 async fn pin_allow_anyone(chain: &Chain<SharedHttp2Connection>) {
     use aura_chain_sdk::proto::aura::guard::v1::{GuardClient, ViewRequest};
-    use aura_chain_sdk::proto::aura::policy::v1::{MsgCreatePolicyRequest, MsgWritePolicyRequest};
     use aura_policy::proto::aura::policy::v1::__buffa::oneof::rule::Who;
     use aura_policy::proto::aura::policy::v1::__buffa::oneof::what::Call;
     use aura_policy::proto::aura::policy::v1::{ActionPolicy, All, Effect, Rule, What};
@@ -568,11 +567,7 @@ async fn pin_allow_anyone(chain: &Chain<SharedHttp2Connection>) {
     aura_send(
         &aura,
         &admin_key,
-        tx::message(&MsgCreatePolicyRequest {
-            signer: admin.clone(),
-            owner: service.owner,
-            ..Default::default()
-        }),
+        aura_chain_sdk::policy::create_message(&admin, service.owner),
         &POLICY_GAS,
     )
     .await
@@ -610,13 +605,7 @@ async fn pin_allow_anyone(chain: &Chain<SharedHttp2Connection>) {
     aura_send(
         &aura,
         &admin_key,
-        tx::message(&MsgWritePolicyRequest {
-            signer: admin.clone(),
-            id,
-            expected_version: 0,
-            policy,
-            ..Default::default()
-        }),
+        aura_chain_sdk::policy::write_message(&admin, id, 0, policy),
         &POLICY_GAS,
     )
     .await
