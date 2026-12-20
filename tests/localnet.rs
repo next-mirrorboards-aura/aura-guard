@@ -148,6 +148,7 @@ async fn send(
             sequence,
         },
         gas::IDENTITY_GAS_LIMIT,
+        0,
     )
     .sign(private)
     .unwrap();
@@ -499,6 +500,7 @@ async fn aura_send(
                 sequence: account.sequence,
             },
             gas_limit,
+            0,
         )
     };
     let simulated = aura
