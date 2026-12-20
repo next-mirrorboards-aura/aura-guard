@@ -12,17 +12,22 @@ path = "src/main.rs"
 
 [dependencies]
 aura-chain-sdk = { workspace = true }
+aura-policy = { workspace = true }
 buffa = { workspace = true }
 buffa-types = { workspace = true }
 bytes = { workspace = true }
 connectrpc = { workspace = true, features = ["client"] }
 http = { workspace = true }
 http-body = { workspace = true }
+hex = { workspace = true, features = ["serde"] }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 korea = { workspace = true }
 mirrorboards-chain-sdk = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tower-service = { workspace = true }
@@ -32,11 +37,10 @@ tracing = { workspace = true }
 connectrpc = { workspace = true, features = ["client", "server"] }
 futures = { workspace = true }
 getrandom = { workspace = true }
-hex = { workspace = true }
+http-body-util = { workspace = true, features = ["channel"] }
 k256 = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
 xboards-echo-api = { workspace = true }
 xboards-echo-server = { workspace = true }
 

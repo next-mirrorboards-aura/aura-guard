@@ -16,7 +16,10 @@
 //!    łańcucha ma [`Settings::chain_timeout`]), podpis i treść delegacji jej kluczem, zaraz
 //!    potem podpis wywołania kluczem z delegacji; dopiero wtedy pytanie o odwołanie, a po nim,
 //!    na świeżym zegarze, okres delegacji i okno wywołania;
-//! 6. usługa strażnika na łańcuchu: wpis usługi tej instalacji i tego typu;
+//! 6. usługa strażnika na łańcuchu: wpis usługi tej instalacji i tego typu, a potem bramka polityki
+//!    ([`gate`]): polityka, którą usługa przypięła w aurze, z tej samej migawki co reszta
+//!    widoku, ocenia wywołanie metody ścieżką żądania bez normalizacji; bez ważnej polityki
+//!    odmowa (FW-249);
 //! 7. miejsce wywołania w locie ([`quota`]): przydział tożsamości i limit strażnika;
 //! 8. ciało: bajty z `Content-Length`, a bez niego [`Settings::max_body_bytes`], w przydziale
 //!    bajtów ciał tożsamości i w limicie strażnika ([`quota`]); najwyżej tyle bajtów w czasie
@@ -31,18 +34,22 @@
 //!     odpowiedź się skończy albo klient ją porzuci.
 //!
 //! Odmowę opisuje [`refusal`]: jedna tabela powodów i kodów, odpowiedź w protokole żądania.
-//! Kanał, polityka akcji i providerów, nagrywanie i umowa (FW-182, FW-185) przychodzą później.
+//! Kanał, polityka providerów, nagrywanie i umowa (FW-182, FW-185) przychodzą później.
 
 use std::time::Duration;
 
 use korea::caller::GuardToken;
 
 mod check;
+pub mod gate;
 mod guard;
 pub mod ledger;
 pub mod nonces;
 pub mod quota;
+pub mod ratchet;
 pub mod refusal;
+mod registry;
+mod response;
 
 pub use guard::{BoxError, Guard, GuardBody};
 

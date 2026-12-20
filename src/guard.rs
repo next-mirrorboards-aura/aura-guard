@@ -26,6 +26,8 @@ use crate::ledger::Ledger;
 use crate::nonces::Nonces;
 use crate::quota::{Quota, QuotaError, Share};
 use crate::refusal::{Reason, Refusal};
+use crate::registry::Registry;
+use crate::response::{self, Held};
 
 /// Błąd ciała odpowiedzi.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -84,6 +86,7 @@ struct Inner<L> {
     bodies: Quota,
     service: SharedHttp2Connection,
     service_uri: Uri,
+    registry: Arc<Registry>,
 }
 
 impl<L: Ledger> Guard<L> {
@@ -92,13 +95,16 @@ impl<L: Ledger> Guard<L> {
     /// # Panics
     ///
     /// Gdy jedno ciało nie mieści się w przydziale bajtów ciał tożsamości albo przydział
-    /// tożsamości (wywołań albo bajtów) w limicie strażnika.
+    /// tożsamości (wywołań albo bajtów) w limicie strażnika, i poza środowiskiem tokio: strażnik
+    /// uruchamia w nim ponowną ocenę odpowiedzi w locie, która trwa, póki ledger publikuje.
     pub fn new(settings: Settings, ledger: L, service: Uri) -> Self {
         assert!(
             settings.max_body_bytes <= settings.body_bytes_per_identity,
             "a body must fit in the body bytes of one identity"
         );
         let connection = Http2Connection::lazy_plaintext(service.clone()).shared(64);
+        let registry = Registry::new(ledger.published());
+        tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let ledger = Arc::new(ledger);
         let view =
             ConnectRpcService::new(Router::new().add_service(Arc::new(View(Arc::clone(&ledger)))))
@@ -120,6 +126,7 @@ impl<L: Ledger> Guard<L> {
                 view,
                 service: connection,
                 service_uri: service,
+                registry,
             }),
         }
     }
@@ -320,6 +327,7 @@ impl<L: Ledger> Inner<L> {
         .to_bytes();
 
         let identity = pending.caller().to_owned();
+        let judged = pending.judged().clone();
         let caller = check::after_body(pending, &body, &self.nonces)?;
 
         let mut headers = parts.headers;
@@ -342,6 +350,7 @@ impl<L: Ledger> Inner<L> {
         } else {
             self.settings.unary_timeout
         };
+        let asked = response::family(&headers);
         let mut forwarded = Request::new(forwarded_body(body, reserved));
         *forwarded.method_mut() = parts.method;
         *forwarded.uri_mut() = uri;
@@ -354,26 +363,42 @@ impl<L: Ledger> Inner<L> {
                 "the service behind the guard did not answer",
             )
         };
-        let response = tokio::time::timeout(timeout, self.service.send(forwarded))
-            .await
-            .map_err(|_| {
-                tracing::warn!("the service behind the guard did not answer in time");
-                unavailable()
-            })?
-            .map_err(|error| {
-                tracing::warn!(%error, "the service behind the guard did not answer");
-                unavailable()
-            })?;
+        // Wpis przed przekazaniem: zmiana bramki od oceny wywołania (w trakcie ciała) albo
+        // w trakcie czekania na nagłówki usługi kończy wywołanie odmową (FW-262).
+        let ticket = self.registry.enter(judged)?;
+        let response = tokio::select! {
+            biased;
+            refusal = ticket.open().closed() => {
+                tracing::info!(reason = refusal.reason().as_str(), "closing a call before its answer");
+                return Err(refusal);
+            }
+            sent = tokio::time::timeout(timeout, self.service.send(forwarded)) => sent
+                .map_err(|_| {
+                    tracing::warn!("the service behind the guard did not answer in time");
+                    unavailable()
+                })?
+                .map_err(|error| {
+                    tracing::warn!(%error, "the service behind the guard did not answer");
+                    unavailable()
+                })?,
+        };
         tracing::debug!(caller = identity, path, "forwarded");
 
         let (mut parts, body) = response.into_parts();
         for name in &HOP_BY_HOP {
             parts.headers.remove(name);
         }
-        let body = Held {
-            body: body.map_err(Into::into).boxed_unsync(),
-            _slot: slot,
-        };
+        let ending = response::ending(asked, parts.status, &parts.headers);
+        if ending.is_ok() {
+            // Łagodny koniec zmienia długość ciała.
+            parts.headers.remove(http::header::CONTENT_LENGTH);
+        }
+        let body = Held::new(
+            body.map_err(Into::into).boxed_unsync(),
+            ticket,
+            ending,
+            slot,
+        );
         Ok(Response::from_parts(parts, body.boxed_unsync()))
     }
 }
@@ -436,32 +461,6 @@ impl http_body::Body for Reserved {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
-        Pin::new(&mut self.body).poll_frame(context)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.body.size_hint()
-    }
-}
-
-/// Ciało odpowiedzi, które trzyma miejsce wywołania, aż się skończy albo zniknie.
-struct Held {
-    body: GuardBody,
-    _slot: Share,
-}
-
-impl http_body::Body for Held {
-    type Data = Bytes;
-    type Error = BoxError;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, BoxError>>> {
         Pin::new(&mut self.body).poll_frame(context)
     }
 

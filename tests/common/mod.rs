@@ -5,12 +5,14 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aura_guard::ledger::{Expiry, Ledger, LedgerError, Standing, View};
+use aura_guard::gate::{Gate, GateState, Ready};
+use aura_guard::ledger::{Expiry, Ledger, LedgerError, Published, Standing, View};
 use aura_guard::{Guard, Settings};
+use aura_policy::Policies;
 use buffa_types::google::protobuf::Timestamp;
 use bytes::Bytes;
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport, HttpClient, full_body};
@@ -67,7 +69,9 @@ pub fn at(seconds: i64) -> Timestamp {
 /// Atrapa łańcucha: `mania` (1) z usługą `mania/echo` (2) w tej instalacji, `mania/away` (3)
 /// w innej, `mania/other` (4) innego typu, `zosia` (5) i `zosia/echo` (6), druga usługa tego
 /// typu w tej instalacji. Liczy pytania; może nie odpowiadać albo milczeć. Korzeń widoku żyje
-/// bez końca, póki test nie ustawi mu końca życia.
+/// bez końca, póki test nie ustawi mu końca życia. Bramka to polityka `mania/echo`, która
+/// wpuszcza każdego ([`ALLOW_ANYONE`]), póki test nie ustawi innej; każda zmiana bramki albo końca
+/// życia podnosi epokę i idzie do rejestru strażnika jak nowa migawka.
 #[derive(Default)]
 pub struct FakeChain {
     identities: Vec<Identity>,
@@ -79,6 +83,44 @@ pub struct FakeChain {
     queries: AtomicUsize,
     root_expires: Mutex<Option<i128>>,
     standing: Mutex<Option<Standing>>,
+    gate: Mutex<Option<GateState>>,
+    /// Zmiany bramki: epoka to 1 + ich liczba.
+    changes: AtomicU64,
+    published: tokio::sync::watch::Sender<Option<Published>>,
+}
+
+/// Kanoniczna reguła: zgoda na wywołanie każdej metody dla każdego.
+pub const ALLOW_ANYONE: &[u8] = &[0x08, 0x01, 0x2a, 0x00, 0x32, 0x02, 0x12, 0x00];
+
+/// Kanoniczna reguła: zgoda na wywołanie każdej metody dla przestrzeni 99, której nie ma.
+pub const ALLOW_NAMESPACE_99: &[u8] = &[
+    0x08, 0x01, 0x1a, 0x03, 0x0a, 0x01, 99, 0x32, 0x02, 0x12, 0x00,
+];
+
+/// Gotowa bramka usługi o numerze `service`: polityka 1 przestrzeni `mania` (1) w wersji 1
+/// z jedną regułą `rule`.
+pub fn ready(service: u64, rule: &[u8]) -> GateState {
+    use sha2::Digest;
+
+    let mut content = vec![
+        0x08,
+        0x01,
+        0x10,
+        0x01,
+        0x18,
+        0x01,
+        0x22,
+        u8::try_from(rule.len()).unwrap(),
+    ];
+    content.extend_from_slice(rule);
+    GateState::Ready(Ready {
+        service,
+        pin_sequence: 1,
+        policy: 1,
+        version: 1,
+        hash: sha2::Sha256::digest(&content).into(),
+        policies: Arc::new(Policies::decode(&[&content]).unwrap()),
+    })
 }
 
 fn identity(number: u64, name: &str, key: &[u8], service: Option<(&str, &str)>) -> Identity {
@@ -106,7 +148,7 @@ fn identity(number: u64, name: &str, key: &[u8], service: Option<(&str, &str)>) 
 
 impl FakeChain {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+        let chain = Arc::new(Self {
             identities: vec![
                 identity(1, "mania", &public(&MANIA), None),
                 identity(
@@ -136,13 +178,57 @@ impl FakeChain {
                 ),
             ],
             ..Default::default()
-        })
+        });
+        chain.publish();
+        chain
     }
 
     /// Korzeń widoków kończy życie w chwili `at` od teraz.
     pub fn root_expires_in(&self, at: Duration) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + at;
         *self.root_expires.lock().unwrap() = Some(i128::try_from(now.as_nanos()).unwrap());
+        self.publish();
+    }
+
+    /// Bramka widoków jest w stanie `state`, w nowej epoce.
+    pub fn gate(&self, state: GateState) {
+        *self.gate.lock().unwrap() = Some(state);
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        self.publish();
+    }
+
+    /// Migawki nie ma: aura udowodniła stan bez korzenia.
+    pub fn gone(&self) {
+        self.published.send_replace(None);
+    }
+
+    fn current_gate(&self) -> Arc<Gate> {
+        let state = self
+            .gate
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| ready(2, ALLOW_ANYONE));
+        Arc::new(Gate::new(1 + self.changes.load(Ordering::SeqCst), state))
+    }
+
+    fn expiry(&self) -> Expiry {
+        let now = i128::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        )
+        .unwrap();
+        Expiry::new(self.root_expires.lock().unwrap().unwrap_or(i128::MAX), now)
+    }
+
+    fn publish(&self) {
+        self.published.send_replace(Some(Published {
+            gate: self.current_gate(),
+            expires: self.expiry(),
+            clock: Arc::new(SystemTime::now),
+        }));
     }
 
     /// Strażnik stoi na stanie `standing`; bez tego nie ma korzenia.
@@ -215,6 +301,10 @@ impl Ledger for SharedChain {
             .clone()
             .ok_or_else(|| LedgerError("the test chain has no root".to_owned()))
     }
+
+    fn published(&self) -> tokio::sync::watch::Receiver<Option<Published>> {
+        self.0.published.subscribe()
+    }
 }
 
 impl View for SharedChain {
@@ -261,17 +351,11 @@ impl View for SharedChain {
     }
 
     fn expires(&self) -> Expiry {
-        let now = i128::try_from(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        )
-        .unwrap();
-        Expiry::new(
-            self.0.root_expires.lock().unwrap().unwrap_or(i128::MAX),
-            now,
-        )
+        self.0.expiry()
+    }
+
+    fn gate(&self) -> Arc<Gate> {
+        self.0.current_gate()
     }
 }
 
@@ -578,6 +662,57 @@ pub async fn silent_service() -> Running {
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
     let served = tokio::spawn(server.serve_http(Silent, &[], async move {
+        let _ = stopped.await;
+    }));
+    Running {
+        address,
+        stop: Some(stop),
+        served,
+    }
+}
+
+/// Usługa, która na każde wywołanie odpowiada tym samym: status 200, nagłówki `headers`
+/// i ciało `body` z jego długością w `content-length`.
+#[derive(Clone)]
+pub struct Canned {
+    pub headers: Vec<(&'static str, &'static str)>,
+    pub body: &'static [u8],
+}
+
+impl<B: Send + 'static> tower_service::Service<Request<B>> for Canned {
+    type Response = http::Response<String>;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _: Request<B>) -> Self::Future {
+        let canned = self.clone();
+        Box::pin(async move {
+            let body = String::from_utf8(canned.body.to_vec()).expect("a canned body is text");
+            let mut response = http::Response::builder()
+                .header(http::header::CONTENT_LENGTH, body.len().to_string());
+            for (name, value) in canned.headers {
+                response = response.header(name, value);
+            }
+            Ok(response.body(body).expect("a canned answer is valid"))
+        })
+    }
+}
+
+/// Usługa `Canned` na wolnym porcie.
+pub async fn canned_service(canned: Canned) -> Running {
+    let server = bound().await;
+    let address = server.local_addr();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = tokio::spawn(server.serve_http(canned, &[], async move {
         let _ = stopped.await;
     }));
     Running {

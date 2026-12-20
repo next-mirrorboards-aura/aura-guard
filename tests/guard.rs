@@ -1476,3 +1476,247 @@ async fn another_method_of_the_guard_service_stays_with_the_guard() {
     guarding.stop().await;
     service.stop().await;
 }
+
+/// Odpowiedź gRPC Trailers-Only (status w samych nagłówkach) dochodzi do klienta z tym statusem:
+/// strażnik kończy ją w nagłówkach, nie dopisuje pustego ciała.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grpc_answer_with_its_status_in_the_headers_keeps_it() {
+    let chain = FakeChain::new();
+    let service = canned_service(Canned {
+        headers: vec![
+            ("content-type", "application/grpc"),
+            ("grpc-status", "5"),
+            ("grpc-message", "nothing here"),
+        ],
+        body: b"",
+    })
+    .await;
+    let guarding = guard(settings(), chain, service.uri()).await;
+    let connection = Http2Connection::connect_plaintext(guarding.uri())
+        .await
+        .unwrap()
+        .shared(8);
+    let client = EchoClient::new(
+        Signing::new(connection, delegation()),
+        ClientConfig::new(guarding.uri()).with_protocol(Protocol::Grpc),
+    );
+    let error = client.say(say("echo")).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::NotFound, "{error:?}");
+
+    guarding.stop().await;
+    service.stop().await;
+}
+
+/// Strumień, który strażnik może skończyć sam, nie niesie długości ciała od usługi: łagodny
+/// koniec zmienia długość.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_the_guard_can_end_does_not_carry_the_length_of_the_service() {
+    const ENDED: &[u8] = b"\x02\x00\x00\x00\x02{}";
+    let chain = FakeChain::new();
+    let service = canned_service(Canned {
+        headers: vec![("content-type", "application/connect+json")],
+        body: ENDED,
+    })
+    .await;
+    let guarding = guard(settings(), chain, service.uri()).await;
+    let answer = send_raw(
+        &guarding,
+        SAY,
+        "application/connect+json",
+        BODY,
+        &signed(BODY),
+    )
+    .await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    assert_eq!(answer.headers.get(http::header::CONTENT_LENGTH), None);
+    assert_eq!(answer.body.as_ref(), ENDED);
+
+    guarding.stop().await;
+    service.stop().await;
+}
+
+/// Bramka polityki (KP3, FW-249): bez ważnej przypiętej polityki odmowa `failed_precondition`,
+/// polityka, która nie wpuszcza dzwoniącego, `permission_denied`, a bramka innej usługi niż ta,
+/// którą widok przeczytał, to łańcuch, który odpowiada o czym innym. Odmowa nie niesie numerów
+/// ani treści polityki, a echo nie dostaje wywołania.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pinned_policy_of_the_service_lets_the_caller_in_or_not() {
+    use aura_guard::gate::{GateState, Unready};
+
+    // Usługa, która liczy ciała, zamiast echo: odmowy nie mogą do niej dojść.
+    let bodies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let service = slow_service(Slow {
+        delay: std::time::Duration::ZERO,
+        bodies: bodies.clone(),
+    })
+    .await;
+    let chain = FakeChain::new();
+    let guard = guard(settings(), chain.clone(), service.uri()).await;
+    let delegation = delegation();
+    let guarding = &guard;
+    let call = || {
+        let headers = vec![
+            ("aura-delegation", call::encode_header(&delegation)),
+            (
+                "aura-signature",
+                Signature::new().header(SAY, &delegation, BODY),
+            ),
+        ];
+        async move { say_raw(guarding, BODY, &headers).await }
+    };
+
+    chain.gate(GateState::Unready(Unready::NotPinned));
+    let answer = call().await;
+    refused(&answer, "failed_precondition", "policy_unavailable");
+    assert_eq!(
+        answer.connect_error().1,
+        "policy_unavailable: the service pins no policy"
+    );
+
+    chain.gate(ready(2, ALLOW_NAMESPACE_99));
+    let answer = call().await;
+    refused(&answer, "permission_denied", "policy_denied");
+    assert_eq!(
+        answer.connect_error().1,
+        "policy_denied: the policy of the service does not let the caller call this method"
+    );
+
+    chain.gate(ready(6, ALLOW_ANYONE));
+    refused(&call().await, "unavailable", "chain_unavailable");
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    chain.gate(ready(2, ALLOW_ANYONE));
+    let answer = call().await;
+    assert_eq!(
+        answer.status,
+        http::StatusCode::OK,
+        "{:?}",
+        answer.connect_error()
+    );
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    guard.stop().await;
+    service.stop().await;
+}
+
+/// Zmiana bramki w trakcie ciała: wywołanie ocenione na starej bramce nie idzie do usługi
+/// (FW-262, przegląd zagrożeń KP3, H1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_that_changes_while_the_body_comes_stops_the_call_before_the_service() {
+    let bodies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let service = slow_service(Slow {
+        delay: std::time::Duration::ZERO,
+        bodies: bodies.clone(),
+    })
+    .await;
+    let chain = FakeChain::new();
+    let guard = guard(settings(), chain.clone(), service.uri()).await;
+
+    let changing = {
+        let chain = chain.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            chain.gate(ready(2, ALLOW_NAMESPACE_99));
+        })
+    };
+    let answer = send_request(
+        &guard,
+        http::Method::POST,
+        SAY,
+        "application/json",
+        late_body(BODY, std::time::Duration::from_millis(800)),
+        &signed(BODY),
+    )
+    .await;
+    changing.await.unwrap();
+    refused(&answer, "permission_denied", "policy_denied");
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    guard.stop().await;
+    service.stop().await;
+}
+
+/// Zmiana bramki, gdy strażnik czeka na nagłówki usługi: odmowa od razu, nie po limicie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_that_changes_while_the_service_thinks_ends_the_call_at_once() {
+    use aura_guard::gate::{GateState, Unready};
+
+    let service = silent_service().await;
+    let chain = FakeChain::new();
+    let guard = guard(settings(), chain.clone(), service.uri()).await;
+    let changing = {
+        let chain = chain.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            chain.gate(GateState::Unready(Unready::Unpinned));
+        })
+    };
+    let started = std::time::Instant::now();
+    let answer = say_raw(&guard, BODY, &signed(BODY)).await;
+    changing.await.unwrap();
+    refused(&answer, "failed_precondition", "policy_unavailable");
+    assert!(
+        started.elapsed() < settings().unary_timeout,
+        "{:?}",
+        started.elapsed()
+    );
+
+    guard.stop().await;
+    service.stop().await;
+}
+
+/// Otwarty `watch --follow` kończy się, gdy bramka przestaje wpuszczać dzwoniącego, bez nowej
+/// wiadomości echo, w każdym protokole: własny koniec strażnika z odmową.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_stream_ends_when_the_gate_stops_letting_the_caller_in() {
+    use aura_guard::gate::{GateState, Unready};
+
+    for (protocol, gate, code, reason) in [
+        (
+            Protocol::Connect,
+            GateState::Unready(Unready::Unpinned),
+            ErrorCode::FailedPrecondition,
+            "policy_unavailable",
+        ),
+        (
+            Protocol::Grpc,
+            ready(2, ALLOW_NAMESPACE_99),
+            ErrorCode::PermissionDenied,
+            "policy_denied",
+        ),
+        (
+            Protocol::GrpcWeb,
+            GateState::Unready(Unready::OlderPin),
+            ErrorCode::FailedPrecondition,
+            "policy_unavailable",
+        ),
+    ] {
+        let (chain, echo, guard) = pair().await;
+        let config = ClientConfig::new(guard.uri()).with_protocol(protocol);
+        let connection = Http2Connection::connect_plaintext(guard.uri())
+            .await
+            .unwrap()
+            .shared(8);
+        let client = EchoClient::new(Signing::new(connection, delegation()), config);
+        let mut follow = client.watch(follow()).await.unwrap();
+        client.say(say("przed")).await.unwrap();
+        tokio::time::timeout(PATIENCE, follow.message())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("the said before the change comes");
+
+        chain.gate(gate);
+        let error = match tokio::time::timeout(PATIENCE, follow.message())
+            .await
+            .expect("the guard ends the stream")
+        {
+            Err(error) => error,
+            Ok(message) => panic!("{protocol:?}: the stream goes on with {message:?}"),
+        };
+        rejected(&error, code, reason);
+
+        guard.stop().await;
+        echo.stop().await;
+    }
+}

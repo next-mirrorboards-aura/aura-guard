@@ -35,8 +35,8 @@ Sam strażnik sprawdza też:
   jest starszy niż `max_age_seconds` z przypięcia albo z czasem dalej niż 20 s w przyszłości
   (`max_clock_drift` klienta, `aura_chain_sdk::mirrorlink::expires`), nie służy. Rekord mówi
   tylko, że klient był aktywny w bloku L−1, więc gdy aura stoi, korzeń kończy życie z wiekiem jej
-  ostatniego nagłówka. Limit dla nagłówka aury jest tymczasowo limitem z przypięcia, do decyzji
-  AF-Q232;
+  ostatniego nagłówka. Limit dla nagłówka aury to ten sam limit instalacji z przypięcia
+  (FW-283, FW-11);
 - życie korzenia także na zegarze monotonicznym od pobrania: zegar strażnika cofnięty po
   pobraniu nie wydłuża życia korzenia;
 - jedną wysokość na wywołanie: tożsamość dzwoniącego, odwołanie jego klucza i wpis usługi
@@ -57,6 +57,98 @@ do limitu wieku, a potem odmawia `chain_unavailable`; przed pierwszym pobraniem 
 aura **udowodni** stan bez korzenia (klient zamrożony, wygasły albo odpięty, przypięcie innego
 łańcucha albo bez limitu wieku), ostatni korzeń kończy życie od razu, także dla wywołań w locie.
 Koniec zadania odświeżania (panika) kończy proces strażnika.
+
+## Bramka polityki usługi
+
+Usługa za strażnikiem wpuszcza tylko tych, których wpuszcza polityka, którą sama przypięła w aurze
+(KP3; FW-249, FW-256, FW-282). Bez ważnej przypiętej polityki strażnik odmawia każdemu.
+Bramkę liczy zadanie w tle razem z korzeniem, z tych samych wysokości, i publikuje je naraz, więc
+żadne wywołanie nie widzi nowego korzenia ze starą bramką ani odwrotnie:
+
+1. tożsamość usługi (`AURA_GUARD_SERVICE_IDENTITY`) z dowodem z Mirrorboards: numer, właściciel,
+   klucz; usługa najwyższego poziomu nie ma przestrzeni, do której należałaby jej polityka;
+2. przypięcie usługi w magazynie `catalog` aury z dowodem z L−1: przypięta polityka, łańcuch
+   Mirrorboards strażnika, klient mirrorlink bieżącego korzenia i bieżący klucz usługi;
+3. głowa przypiętej polityki w magazynie `policy`: wersja różna od 0, właściciel równy przestrzeni
+   usługi, 32-bajtowy skrót;
+4. treść, raz na głowę (i raz po starcie), także gdy jej wynik to odmowa: SHA-256 równy skrótowi
+   z głowy, dokładnie jedna polityka czytelna dla `aura-policy`, z tym samym numerem,
+   właścicielem i wersją. Odpowiedź węzła z treścią ma
+   osobny limit 160 KiB: dowód treści niesie jej bajty drugi raz (największa polityka to 64 KiB
+   wartości i 65 825 bajtów dowodu, wektory `aura-chain-sdk/testdata/policy/proofs.json`).
+
+Błąd węzła albo dowodu nie jest faktem: odrzuca całe odświeżenie, a ostatni korzeń z bramką
+służy do swojego końca, jak przy odwołaniach. Fakt udowodniony, który bramki nie otwiera
+(brak przypięcia, odpięcie, inny klucz, klient albo łańcuch, wersja 0, zły skrót, nieczytelna
+treść, cofnięcie), działa od razu w nowej migawce. Każda zmiana stanu bramki podnosi jej epokę,
+także pierwsza migawka po okresie bez żywej migawki.
+
+Wywołanie ocenia jedna kratka `aura-policy` jako `call` metody ze ścieżki żądania, bez żadnej
+normalizacji: ścieżka spoza składni FW-277 to odmowa, a strażnik przekazuje usłudze tę samą
+ścieżkę, którą ocenił. Ocena idzie po usłudze na łańcuchu, przed miejscem wywołania i ciałem.
+Strażnik nie zna ról dzwoniącego w obiektach usługi (do KP6), więc ocenia z rolami nieznanymi:
+zgoda dla roli nie wpuszcza nikogo, a zakaz dla roli zatrzymuje każdego. Bez przypiętej polityki
+odmowa to `policy_unavailable` (`failed_precondition`: ponowienie nic nie da, dopóki usługa nie
+przypnie polityki), polityka, która nie wpuszcza, to `policy_denied`. Odmowy i dziennik nie niosą
+numeru ani treści polityki.
+
+### Odpowiedzi w locie
+
+Bramka obowiązuje też odpowiedzi, które już płyną (FW-262). Każde przekazywane wywołanie ma wpis
+w rejestrze z faktami oceny (usługa, dzwoniący, ścieżka) i epoką bramki, na której przeszło.
+Wpis powstaje przed przekazaniem usłudze, pod tą samą blokadą co ponowna ocena: wywołanie
+ocenione na innej epoce niż bieżąca (bramka zmieniła się w trakcie ciała) rejestr ocenia od razu,
+a takie, które już nie przechodzi, nie dochodzi do usługi. Rejestr ocenia wszystkie wpisy od nowa
+przy każdej nowej epoce, przy stanie bez korzenia i w chwili końca życia migawki (zegar
+monotoniczny, a co sekundę także zegar strażnika). Odpowiedź, która już nie przechodzi, dostaje
+werdykt: `policy_denied` albo `policy_unavailable`, a bez żywej migawki `chain_unavailable`, jak
+przy nowym wywołaniu (polityka za stara to odmowa, FW-256; stan aury za stary zamyka otwarte
+strumienie, FW-283; decyzja w jednym miejscu rejestru).
+Werdykt w trakcie czekania na nagłówki usługi kończy wywołanie odmową od razu.
+
+Werdykt budzi ciało odpowiedzi, także strumienia bezczynnego. Łagodny koniec: strażnik kończy
+bieżącą wiadomość usługi, nowej już nie przekazuje i dopisuje własny koniec z błędem (Connect:
+wiadomość końca strumienia, gRPC: trailery, gRPC-Web: wiadomość trailerów; bez kompresji).
+Strażnik nie dekoduje wiadomości, śledzi tylko koperty, a niepełny nagłówek koperty (najwyżej
+4 bajty) zatrzymuje, aż przyjdzie cały. Twarde cięcie (RST_STREAM w HTTP/2), gdy łagodny koniec
+nie jest możliwy: bieżąca wiadomość ma po werdykcie więcej niż 64 KiB albo nie kończy się
+w 1 s; strumień usługi stracił porządek (nieznana flaga koperty, coś po końcu strumienia,
+trailery w złym miejscu); odpowiedź nie jest strumieniem rodziny wywołania (wywołanie Connect bez
+strumienia, inny typ treści, status inny niż 200, kompresja całego ciała) albo jest
+w `application/grpc-web-text`; strumień usługi kończy się w środku nagłówka koperty. Werdykt,
+który przychodzi, gdy ramka usługi jest w drodze, obowiązuje już tę ramkę: z niej przechodzi
+tylko reszta bieżącej wiadomości.
+
+Strumień, który strażnik może skończyć sam, nie niesie `content-length` usługi (łagodny koniec
+zmienia długość). Odpowiedź już cała, np. gRPC Trailers-Only ze statusem w nagłówkach, kończy
+się w nagłówkach i nie dostaje dopisanego ciała. Dzwoniący, który po werdykcie nie odbiera
+odpowiedzi (np. nie otwiera okna HTTP/2), nie trzyma niczego dłużej niż łagodny koniec:
+1 s po werdykcie rejestr zwalnia strumień usługi, wpis i miejsce wywołania, a gdy dzwoniący
+wróci, dostaje koniec strażnika albo, w środku wiadomości, cięcie.
+
+### Zapadka
+
+W katalogu stanu (`AURA_GUARD_STATE`, musi istnieć) strażnik trzyma plik `ratchet.json` z tym, czego
+stan aury już nie może cofnąć, także po restarcie: najwyższą przyjętą wysokość nagłówka aury,
+najwyższe przypięcie usługi (licznik z polityką, kluczem i klientem) i najwyższą wersję każdej
+polityki ze skrótem treści, dla każdej instalacji. Niższy nagłówek aury nie przechodzi, starsze
+przypięcie albo wersja dają `policy_unavailable`, a inne przypięcie o tym samym liczniku albo inna
+treść tej samej wersji też. Zapis jest atomowy (plik obok, fsync, zmiana nazwy, fsync katalogu)
+i idzie przed publikacją migawki. Błąd zapisu tylko zamyka: stan, który otwiera bramkę, czeka na
+zapis, a udowodniony stan bez korzenia albo bramka niegotowa wchodzą od razu. Znaki z nieudanego
+zapisu zostają w pamięci (w tym procesie nic starszego już nie przejdzie), a następna migawka
+próbuje zapisać je znowu. Sama wysokość
+nagłówka idzie na dysk co 64 bloki: niższa zapisana wysokość to dalej poprawna dolna granica.
+Pełna zapadka (4 instalacje, 64 przypięcia i 1024 wersje na instalację) mieści się w 1 MiB,
+a dłuższej strażnik nie zapisuje. Uszkodzony plik zatrzymuje start strażnika. Katalog stanu ma
+jeden strażnik naraz: blokada `ratchet.lock` trwa całe jego życie, a drugi strażnik na tym samym
+katalogu nie startuje.
+
+Zapadka to obrona w głąb: główną ochroną przed starym stanem jest limit wieku nagłówka. Do
+lekkiego klienta aury (Z1) węzeł aury, któremu strażnik ufa, może wbić zapadkę wysoko (np. przy
+resecie łańcucha z tym samym chain-id) i zablokować usługę na tym strażniku. Wtedy trzeba ręcznie
+usunąć `ratchet.json` po sprawdzeniu, że aura jest tą, której strażnik ma służyć. Reset localnetu
+daje strażnikowi świeży katalog stanu.
 
 ## Widok strażnika
 
@@ -90,7 +182,9 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    (`AURA_GUARD_CHAIN_TIMEOUT`).
 6. Usługa strażnika na łańcuchu: publiczny wpis usługi tej instalacji i tego typu. Odpowiedź
    węzła o innej tożsamości, niż o którą strażnik pytał (inny numer z delegacji, inna nazwa
-   usługi), to `chain_unavailable`: łańcuchowi nie można wtedy wierzyć.
+   usługi), to `chain_unavailable`: łańcuchowi nie można wtedy wierzyć. Potem bramka polityki
+   z tej samej migawki (sekcja wyżej); bramka innej usługi niż przeczytana to też
+   `chain_unavailable`.
 7. Miejsce wywołania w locie: przydział tożsamości (`AURA_GUARD_CALLS_PER_IDENTITY`) i limit
    strażnika (`AURA_GUARD_MAX_CALLS`). Bez miejsca odmowa od razu (`calls_exhausted`), zamiast
    kolejki do usługi. Miejsce trzyma czytanie ciała, przekazanie i cała odpowiedź, także
@@ -135,7 +229,8 @@ z żądania.
 | `header_missing`, `header_repeated`, `header_invalid` | `unauthenticated` |
 | `delegation_invalid`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_revoked` | `unauthenticated` |
 | `identity_unknown`, `signature_invalid`, `time_outside_window`, `nonce_used` | `unauthenticated` |
-| `target_unknown`, `target_not_here` | `permission_denied` |
+| `target_unknown`, `target_not_here`, `policy_denied` | `permission_denied` |
+| `policy_unavailable` | `failed_precondition` |
 | `service_not_here`, `request_not_supported` | `unimplemented` |
 | `body_too_large`, `nonce_memory_full`, `calls_exhausted`, `bodies_exhausted` | `resource_exhausted` |
 | `body_unreadable` | `invalid_argument` |
@@ -158,6 +253,7 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | `AURA_GUARD_SERVICE` | adres usługi za strażnikiem (h2c), np. `127.0.0.1:8091` |
 | `AURA_GUARD_SERVICE_TYPE` | typ usługi, np. `xboards.echo.v1.Echo` |
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
+| `AURA_GUARD_STATE` | katalog stanu strażnika, który musi istnieć: zapadka `ratchet.json`; bez niego strażnik nie wstaje |
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
 | `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury w tle; domyślnie `3s` |
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |

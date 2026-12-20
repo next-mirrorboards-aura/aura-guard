@@ -1,15 +1,17 @@
 //! Proces strażnika. Konfiguracja: koperta `korea_server` (adres, dziennik, zamykanie), koperta
 //! `aura_guard` (węzeł aury z kopią nagłówków Mirrorboards, węzeł Mirrorboards z dowodami,
-//! instalacja, usługa za strażnikiem, czasy) i koperta
+//! instalacja, usługa za strażnikiem, katalog stanu, czasy) i koperta
 //! `korea_caller` (token strażnika, który zna usługa za nim).
 
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use aura_chain_sdk::proto::aura::guard::v1::GUARD_SERVICE_NAME;
-use aura_guard::ledger::{AuraNode, MirrorboardsNode, ProvenLedger};
+use aura_guard::ledger::{AuraNode, MirrorboardsNode, ProvenLedger, Serving};
+use aura_guard::ratchet::Ratchet;
 use aura_guard::{
     BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, MAX_BODY_BYTES, Settings, nonces,
 };
@@ -37,6 +39,9 @@ struct GuardEnvelope {
     service_type: String,
     /// Pełna nazwa tożsamości usługi za strażnikiem, np. `mania/echo`.
     service_identity: String,
+    /// Katalog stanu strażnika, który musi istnieć: zapadka (`ratchet.json`), czyli to, czego
+    /// stan aury nie może cofnąć także po restarcie. Bez niego strażnik nie wstaje.
+    state: PathBuf,
     /// Najdłuższy czas na jedno pytanie łańcucha.
     #[field(default = "5s")]
     chain_timeout: NonZeroDuration,
@@ -98,11 +103,22 @@ async fn main() -> ExitCode {
         body_bytes_in_flight: BODY_BYTES_IN_FLIGHT,
         body_bytes_per_identity: BODY_BYTES_PER_IDENTITY,
     };
+    let ratchet = match Ratchet::open(&envelope.state) {
+        Ok(ratchet) => Arc::new(ratchet),
+        Err(error) => {
+            eprintln!("aura-guard: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let ledger = Arc::new(ProvenLedger::new(
         AuraNode::new(uri(envelope.aura), envelope.aura_rpc),
         MirrorboardsNode::new(uri(envelope.chain)),
-        &settings.chain_id,
-        &settings.installation,
+        Serving {
+            chain_id: settings.chain_id.clone(),
+            installation: settings.installation.clone(),
+            service_identity: settings.service_identity.clone(),
+        },
+        ratchet,
         envelope.root_refresh.get(),
     ));
     let mut refreshing = tokio::spawn(Arc::clone(&ledger).keep_fresh(settings.chain_timeout));
@@ -163,6 +179,7 @@ mod tests {
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", service_type),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+            ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
             ("AURA_GUARD_MAX_CALLS", max_calls),
             ("AURA_GUARD_CALLS_PER_IDENTITY", calls_per_identity),
         ]))
@@ -180,12 +197,34 @@ mod tests {
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+            ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
         ]))
         .unwrap_err();
         assert!(error.to_string().contains("AURA_GUARD_AURA_RPC"), "{error}");
         assert_eq!(
             envelope("32", "32").aura_rpc,
             "127.0.0.1:26757".parse().unwrap()
+        );
+    }
+
+    /// Katalog stanu z zapadką jest wymagany (KP3): bez niego strażnik nie wstaje.
+    #[test]
+    fn the_state_of_the_guard_is_given_explicitly() {
+        let error = GuardEnvelope::read(&Variables::from_pairs([
+            ("AURA_GUARD_AURA", "127.0.0.1:9190"),
+            ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
+            ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
+            ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
+            ("AURA_GUARD_INSTALLATION", "aura-test"),
+            ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+            ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+            ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+        ]))
+        .unwrap_err();
+        assert!(error.to_string().contains("AURA_GUARD_STATE"), "{error}");
+        assert_eq!(
+            envelope("32", "32").state,
+            std::path::PathBuf::from("/var/lib/aura-guard")
         );
     }
 

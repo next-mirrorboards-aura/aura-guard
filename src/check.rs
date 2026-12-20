@@ -1,7 +1,7 @@
 //! Sprawdzenie dzwoniącego (FW-103, FW-182, AF-Q185) w dwóch fazach. [`before_body`]: treść
 //! podpisu i nonce bez łańcucha, potem delegacja z łańcucha Mirrorboards, zaraz po niej podpis
-//! wywołania kluczem z niej, odwołanie i usługa strażnika na łańcuchu, wszystko z jednego
-//! widoku ([`crate::ledger::View`]), czyli z jednej wysokości. [`after_body`]: skrót
+//! wywołania kluczem z niej, odwołanie, usługa strażnika na łańcuchu i bramka jej polityki,
+//! wszystko z jednego widoku ([`crate::ledger::View`]), czyli z jednej migawki. [`after_body`]: skrót
 //! ciała, okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce.
 
 use std::future::Future;
@@ -19,9 +19,11 @@ use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::s
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::DelegationKind;
 
 use crate::Settings;
+use crate::gate::{self, GateState};
 use crate::ledger::{Expiry, Ledger, LedgerError, View};
 use crate::nonces::{NonceError, Nonces};
 use crate::refusal::{Reason, Refusal};
+use crate::registry::Judged;
 
 /// Wywołanie sprawdzone bez ciała.
 pub(crate) struct Pending {
@@ -31,6 +33,8 @@ pub(crate) struct Pending {
     delegation_ends: Timestamp,
     /// Koniec życia korzenia, na którym sprawdzono dzwoniącego (nanosekundy od epoki).
     root_expires: Expiry,
+    /// Fakty oceny bramki, do ponownej oceny odpowiedzi.
+    judged: Judged,
 }
 
 impl Pending {
@@ -42,6 +46,11 @@ impl Pending {
     /// Numer tożsamości dzwoniącego.
     pub(crate) fn identity(&self) -> u64 {
         self.identity
+    }
+
+    /// Fakty, na których bramka przepuściła wywołanie.
+    pub(crate) fn judged(&self) -> &Judged {
+        &self.judged
     }
 }
 
@@ -143,6 +152,28 @@ pub(crate) async fn before_body<L: Ledger>(
         ));
     }
 
+    // Bramka polityki z tej samej migawki co usługa: ta sama tożsamość usługi, ta sama ścieżka,
+    // którą strażnik przekaże usłudze.
+    let gate = view.gate();
+    let ready = match gate.state() {
+        GateState::Ready(ready) => ready,
+        GateState::Unready(unready) => {
+            return Err(Refusal::new(Reason::PolicyUnavailable, unready.to_string()));
+        }
+    };
+    if ready.service != service.number {
+        return Err(wrong_answer());
+    }
+    gate::admits(ready, issuer.number, issuer.owner, path)
+        .map_err(|denied| Refusal::new(Reason::PolicyDenied, denied.to_string()))?;
+    let judged = Judged {
+        epoch: gate.epoch(),
+        service: service.number,
+        number: issuer.number,
+        owner: issuer.owner,
+        path: path.to_owned(),
+    };
+
     let kind = match authorized.kind() {
         DelegationKind::DELEGATION_KIND_CLIENT => Delegation::Client,
         DelegationKind::DELEGATION_KIND_UNSPECIFIED => {
@@ -165,6 +196,7 @@ pub(crate) async fn before_body<L: Ledger>(
         call,
         delegation_ends: authorized.not_after().clone(),
         root_expires: view.expires(),
+        judged,
     })
 }
 

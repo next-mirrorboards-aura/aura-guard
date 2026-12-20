@@ -2,7 +2,8 @@
 //! Cosmos SDK: atrapa aury daje nagłówki i rekordy bieżącego korzenia ze stanów
 //! `aura-chain-sdk` (`testdata/mirrorlink/readers.json`), których korzeniem jest korzeń wektorów
 //! tożsamości `mirrorboards-chain-sdk` (`testdata/proof/vectors.json`), a atrapa węzła
-//! Mirrorboards wpisy z dowodami tych wektorów.
+//! Mirrorboards wpisy z dowodami tych wektorów. Stany aury mają obok rekordu wpisy bramki polityki
+//! usługi `mania/echo` (7) z dowodami z tej samej wysokości.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -11,10 +12,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aura_chain_sdk::header::Header;
 use aura_chain_sdk::mirrorlink;
+use aura_chain_sdk::{catalog, policy};
+use aura_guard::gate::{GateState, Unready};
 use aura_guard::ledger::{
     Aura, AuraNode, Clock, Expiry, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards,
-    ProvenLedger, Standing, View,
+    ProvenLedger, Serving, Standing, View,
 };
+use aura_guard::ratchet::Ratchet;
 use mirrorboards_chain_sdk::chain::Proven;
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{REVOCATIONS_PREFIX, identity_key, name_key, numbers_key};
@@ -22,6 +26,12 @@ use mirrorboards_chain_sdk::proof::Op;
 use serde::Deserialize;
 
 const CHAIN_ID: &str = "mirrorboards-test";
+/// Usługa strażnika w testach bramki: tożsamość 7 wektorów (przestrzeń 5).
+const ECHO: &str = "mania/echo";
+/// Usługa strażnika w testach korzenia i odczytów: nazwa, której wektory dowodzą braku. Bramka
+/// czyta wtedy tylko tę nazwę (niegotowa, bez usługi) i nie zapełnia pamięci odczytów korzenia
+/// wpisami tożsamości 7, które te testy liczą.
+const ABSENT: &str = "mania/nope";
 /// Chain-id aury instalacji.
 const INSTALLATION: &str = "aura-test";
 /// Wysokość nagłówka Mirrorboards w rekordzie „current”; dowody są z wysokości o jeden niższej.
@@ -79,6 +89,16 @@ struct State {
     name: String,
     height: i64,
     app_hash: String,
+    value: Option<String>,
+    ops: Vec<VectorOp>,
+    entries: Vec<GateEntry>,
+}
+
+/// Wpis bramki stanu aury z dowodem.
+#[derive(Deserialize, Clone)]
+struct GateEntry {
+    store: String,
+    key: String,
     value: Option<String>,
     ops: Vec<VectorOp>,
 }
@@ -173,6 +193,10 @@ struct AuraState {
     headers: AtomicUsize,
     asked: Mutex<Vec<(String, Vec<u8>, i64)>>,
     delay: Mutex<Duration>,
+    /// Ile razy strażnik pobrał treść polityki.
+    contents: AtomicUsize,
+    /// Magazyn, którego wpisy bramki węzeł daje ze zmienioną wartością.
+    corrupt: Mutex<Option<String>>,
 }
 
 impl FakeAura {
@@ -187,6 +211,8 @@ impl FakeAura {
             headers: AtomicUsize::new(0),
             asked: Mutex::new(Vec::new()),
             delay: Mutex::new(Duration::ZERO),
+            contents: AtomicUsize::new(0),
+            corrupt: Mutex::new(None),
         }))
     }
 
@@ -221,6 +247,16 @@ impl FakeAura {
 
     fn asked(&self) -> Vec<(String, Vec<u8>, i64)> {
         self.0.asked.lock().unwrap().clone()
+    }
+
+    fn contents(&self) -> usize {
+        self.0.contents.load(Ordering::SeqCst)
+    }
+
+    /// Węzeł daje wpisy bramki magazynu `store` (albo, przy `None`, prawdziwe) z wartością,
+    /// której dowód nie dowodzi.
+    fn corrupt(&self, store: Option<&str>) {
+        *self.0.corrupt.lock().unwrap() = store.map(str::to_owned);
     }
 }
 
@@ -262,10 +298,33 @@ impl Aura for FakeAura {
                 "the test aura has no state at height {height}"
             )));
         }
-        Ok(Proven {
-            value: state.value.as_deref().map(unhex).unwrap_or_default(),
-            ops: ops(&state.ops),
-        })
+        if store == mirrorlink::STORE_KEY && key == mirrorlink::current_root_key() {
+            return Ok(Proven {
+                value: state.value.as_deref().map(unhex).unwrap_or_default(),
+                ops: ops(&state.ops),
+            });
+        }
+        state
+            .entries
+            .iter()
+            .find(|entry| entry.store == store && unhex(&entry.key) == key)
+            .map(|entry| {
+                let mut value = entry.value.as_deref().map(unhex).unwrap_or_default();
+                if self.0.corrupt.lock().unwrap().as_deref() == Some(store) {
+                    value.push(0);
+                }
+                Proven {
+                    value,
+                    ops: ops(&entry.ops),
+                }
+            })
+            .ok_or_else(|| LedgerError("the test aura has no such entry".to_owned()))
+    }
+
+    async fn policy_content(&self, id: u64, height: i64) -> Result<Proven, LedgerError> {
+        self.0.contents.fetch_add(1, Ordering::SeqCst);
+        self.proven(policy::STORE_KEY, &policy::content_key(id), height)
+            .await
     }
 }
 
@@ -338,6 +397,21 @@ struct Setup {
     aura: FakeAura,
     node: FakeMirrorboards,
     ledger: ProvenLedger<FakeAura, FakeMirrorboards>,
+    /// Katalog stanu strażnika z zapadką.
+    state: tempfile::TempDir,
+}
+
+fn serving(service: &str) -> Serving {
+    Serving {
+        chain_id: CHAIN_ID.to_owned(),
+        installation: INSTALLATION.to_owned(),
+        service_identity: service.to_owned(),
+    }
+}
+
+/// Zapadka w katalogu `dir`.
+fn ratchet(dir: &std::path::Path) -> Arc<Ratchet> {
+    Arc::new(Ratchet::open(dir).unwrap())
 }
 
 impl Setup {
@@ -349,14 +423,20 @@ impl Setup {
 
 /// Korzeń Mirrorboards sprzed `age` według zegara strażnika, z nagłówkiem aury sprzed sekundy.
 fn setup(age: Duration) -> Setup {
+    setup_for(age, ABSENT)
+}
+
+/// To samo dla strażnika usługi `service`.
+fn setup_for(age: Duration, service: &str) -> Setup {
     let clock = TestClock::at(ROOT_TIME + nanos(age));
     let aura = FakeAura::new(clock.now() - SECOND);
     let node = FakeMirrorboards::new();
+    let state = tempfile::tempdir().unwrap();
     let ledger = ProvenLedger::with_clock(
         aura.clone(),
         node.clone(),
-        CHAIN_ID,
-        INSTALLATION,
+        serving(service),
+        ratchet(state.path()),
         REFRESH,
         clock.clock(),
     );
@@ -365,6 +445,7 @@ fn setup(age: Duration) -> Setup {
         aura,
         node,
         ledger,
+        state,
     }
 }
 
@@ -467,20 +548,12 @@ async fn an_entry_its_proof_does_not_prove_is_refused() {
         "more than 64 operations",
     );
 
-    // Prawdziwy dowód, ale bieżący korzeń w aurze jest korzeniem nagłówka innej wysokości.
+    // Prawdziwy dowód, ale bieżący korzeń w aurze jest korzeniem nagłówka innej wysokości: już
+    // odczyt bramki przy odświeżeniu go nie przyjmuje, więc korzeń nie zostaje przyjęty.
     let other = setup(Duration::from_secs(5));
     other.aura.to("older root");
-    other.refresh().await.unwrap();
-    refused(
-        other
-            .ledger
-            .view()
-            .await
-            .unwrap()
-            .identity_by_number(7)
-            .await,
-        "invalid proof",
-    );
+    refused(other.refresh().await, "invalid proof");
+    refused(other.ledger.view().await, "no root from aura yet");
 }
 
 /// Rekord bieżącego korzenia przechodzi tylko z dowodem z wysokości L−1 względem AppHash
@@ -522,8 +595,15 @@ async fn the_aura_header_must_be_of_the_installation() {
 async fn the_age_of_the_headers_counts_by_the_guards_clock() {
     let limit = Duration::from_secs(MAX_AGE);
 
-    // Na granicy limitu korzeń jeszcze przechodzi, a nanosekundę dalej już nie, choć aura go daje.
-    assert!(setup(limit).refresh().await.is_ok());
+    // Przed granicą limitu korzeń przechodzi, a nanosekundę za nią już nie, choć aura go daje.
+    // Na samej granicy korzeń ma zerowe życie: odczyt bramki przy odświeżeniu już go nie dostaje.
+    assert!(
+        setup(limit - Duration::from_secs(1))
+            .refresh()
+            .await
+            .is_ok()
+    );
+    refused(setup(limit).refresh().await, "passed the age limit");
     refused(
         setup(limit + Duration::from_nanos(1)).refresh().await,
         "the Mirrorboards header 10 is older than the age limit",
@@ -550,7 +630,8 @@ async fn the_age_of_the_headers_counts_by_the_guards_clock() {
         s.aura.time(s.clock.now() - age);
         s
     };
-    assert!(aura(nanos(limit)).refresh().await.is_ok());
+    assert!(aura(nanos(limit) - SECOND).refresh().await.is_ok());
+    refused(aura(nanos(limit)).refresh().await, "passed the age limit");
     refused(
         aura(nanos(limit) + 1).refresh().await,
         "the aura header 2 is older than the age limit",
@@ -620,7 +701,11 @@ async fn the_standing_tells_the_heights_of_the_last_root() {
             mirrorboards_time: u64::try_from(ROOT_TIME).unwrap(),
         }
     );
-    assert_eq!((s.aura.headers(), s.node.asked().len()), (1, 0));
+    // Jedno pytanie aury o nagłówek i jedno węzła Mirrorboards: nazwa usługi dla bramki.
+    assert_eq!(
+        (s.aura.headers(), s.node.asked()),
+        (1, vec![(name_key(ABSENT), 9)])
+    );
 
     s.aura.to("higher");
     s.refresh().await.unwrap();
@@ -651,13 +736,13 @@ async fn the_root_and_its_reads_live_until_the_next_refresh_and_a_view_keeps_its
     let s = fetched(Duration::from_secs(5)).await;
     let first = s.ledger.view().await.unwrap();
     first.identity_by_number(7).await.unwrap();
-    // Następny wolny numer i tożsamość.
-    assert_eq!(s.node.asked().len(), 2);
+    // Nazwa usługi dla bramki, następny wolny numer i tożsamość.
+    assert_eq!(s.node.asked().len(), 3);
 
     // Ten sam korzeń: odczyt z pamięci.
     let second = s.ledger.view().await.unwrap();
     second.identity_by_number(7).await.unwrap();
-    assert_eq!(s.node.asked().len(), 2);
+    assert_eq!(s.node.asked().len(), 3);
 
     // Po odświeżeniu: nowy korzeń z aury, a odczyty od nowa, z jego wysokości.
     s.aura.to("higher");
@@ -668,8 +753,9 @@ async fn the_root_and_its_reads_live_until_the_next_refresh_and_a_view_keeps_its
     assert_eq!(s.node.asked().last().unwrap().1, 12);
 
     // Widok sprzed odświeżenia czyta dalej na swojej wysokości.
-    first.identity("mania/nope").await.unwrap();
-    assert_eq!(s.node.asked().last().unwrap(), &(name_key("mania/nope"), 9));
+    let key = delegation_key(&case("delegation key not revoked"));
+    first.revocation(7, &key).await.unwrap();
+    assert_eq!(s.node.asked().last().unwrap().1, 9);
 }
 
 /// Odświeżanie, które nie przechodzi, zostawia ostatni korzeń, a ten żyje do swojego końca.
@@ -714,11 +800,12 @@ async fn the_system_clock_is_the_default_clock() {
         (7_258_118_400 * SECOND, "from the future"),
     ] {
         let aura = FakeAura::new(time);
+        let state = tempfile::tempdir().unwrap();
         let ledger = ProvenLedger::new(
             aura,
             FakeMirrorboards::new(),
-            CHAIN_ID,
-            INSTALLATION,
+            serving(ABSENT),
+            ratchet(state.path()),
             REFRESH,
         );
         refused(ledger.refresh_now().await, part);
@@ -734,7 +821,10 @@ async fn a_number_not_on_the_chain_costs_one_read_per_root() {
     for number in [21, 22, 1_000_000, u64::MAX] {
         assert_eq!(view.identity_by_number(number).await.unwrap(), None);
     }
-    assert_eq!(s.node.asked(), vec![(numbers_key(), 9)]);
+    assert_eq!(
+        s.node.asked(),
+        vec![(name_key(ABSENT), 9), (numbers_key(), 9)]
+    );
 }
 
 /// Odczyt, który trwał, aż nagłówek przekroczył limit wieku, nie daje wyniku (przegląd K12, N2),
@@ -778,11 +868,12 @@ async fn neither_the_root_of_the_same_client_nor_the_aura_header_goes_back() {
 async fn the_root_is_kept_fresh_in_the_background() {
     let clock = TestClock::at(ROOT_TIME + 5 * SECOND);
     let aura = FakeAura::new(clock.now() - SECOND);
+    let state = tempfile::tempdir().unwrap();
     let ledger = Arc::new(ProvenLedger::with_clock(
         aura.clone(),
         FakeMirrorboards::new(),
-        CHAIN_ID,
-        INSTALLATION,
+        serving(ABSENT),
+        ratchet(state.path()),
         Duration::from_millis(20),
         clock.clock(),
     ));
@@ -846,11 +937,12 @@ async fn a_proven_state_without_a_root_ends_the_last_root_at_once() {
 /// pobrania na zegarze monotonicznym (przegląd KP3, L1).
 #[tokio::test]
 async fn a_clock_set_back_does_not_extend_the_life_of_a_root() {
-    let s = fetched(Duration::from_secs(MAX_AGE) - Duration::from_millis(100)).await;
+    // Zapas na pobranie pod obciążeniem testów równoległych: 100 ms bywało za mało.
+    let s = fetched(Duration::from_secs(MAX_AGE) - Duration::from_secs(1)).await;
     let view = s.ledger.view().await.unwrap();
 
     s.clock.0.fetch_sub(30 * SECOND, Ordering::SeqCst);
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_millis(1050)).await;
     refused(s.ledger.view().await, "passed the age limit");
     refused(view.identity_by_number(7).await, "passed the age limit");
 }
@@ -1020,4 +1112,246 @@ async fn a_hanging_answer_is_dropped_with_its_connection() {
             "GET /commit HTTP/1.1 closed"
         );
     }
+}
+
+/// Stan bramki ostatniej migawki i jej epoka.
+async fn gate_of(s: &Setup) -> (GateState, u64) {
+    let gate = s.ledger.view().await.unwrap().gate();
+    (gate.state().clone(), gate.epoch())
+}
+
+#[track_caller]
+fn ready(state: &GateState) -> &aura_guard::gate::Ready {
+    match state {
+        GateState::Ready(ready) => ready,
+        GateState::Unready(unready) => panic!("the gate is not ready: {unready}"),
+    }
+}
+
+/// Bramka idzie za przypięciem, głową i treścią polityki usługi z dowodem z wysokości korzenia
+/// (KP3): każdy fakt udowodniony od razu, treść tylko przy zmianie głowy, epoka przy każdej
+/// zmianie stanu, a zapadka nie przyjmuje przypięcia ani wersji starszych niż widziane.
+#[tokio::test]
+async fn the_gate_follows_the_pin_head_and_content_of_the_service() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.refresh().await.unwrap();
+    assert_eq!(
+        gate_of(&s).await,
+        (GateState::Unready(Unready::NotPinned), 1)
+    );
+
+    s.aura.to("pinned");
+    s.refresh().await.unwrap();
+    let (state, epoch) = gate_of(&s).await;
+    let first = ready(&state).clone();
+    assert_eq!(
+        (
+            first.service,
+            first.pin_sequence,
+            first.policy,
+            first.version
+        ),
+        (7, 1, 1, 1)
+    );
+    assert_eq!(first.policies.policies()[0].owner(), 5);
+    assert_eq!((epoch, s.aura.contents()), (2, 1));
+
+    // Ta sama głowa: bez pobrania treści i bez nowej epoki.
+    s.refresh().await.unwrap();
+    assert_eq!(gate_of(&s).await, (GateState::Ready(first.clone()), 2));
+    assert_eq!(s.aura.contents(), 1);
+
+    s.aura.to("pinned version 2");
+    s.refresh().await.unwrap();
+    let (state, epoch) = gate_of(&s).await;
+    assert_eq!((ready(&state).version, epoch, s.aura.contents()), (2, 3, 2));
+
+    s.aura.to("repinned");
+    s.refresh().await.unwrap();
+    let (state, epoch) = gate_of(&s).await;
+    let repinned = ready(&state);
+    assert_eq!(
+        (
+            repinned.policy,
+            repinned.version,
+            repinned.pin_sequence,
+            epoch
+        ),
+        (2, 1, 2, 4)
+    );
+
+    for (name, unready, epoch) in [
+        ("unpinned", Unready::Unpinned, 5),
+        ("pinned with another key", Unready::PinOfAnotherKey, 6),
+        ("older pin", Unready::OlderPin, 7),
+        ("content of another hash", Unready::ContentOfAnotherHash, 8),
+        ("older version", Unready::OlderVersion, 9),
+    ] {
+        s.aura.to(name);
+        s.refresh().await.unwrap();
+        assert_eq!(
+            gate_of(&s).await,
+            (GateState::Unready(unready), epoch),
+            "{name}"
+        );
+    }
+}
+
+/// Zapadka trwa po restarcie: nagłówek aury niższy niż przyjęty i przypięcie starsze niż widziane
+/// nie przechodzą także w nowym strażniku na tym samym katalogu stanu.
+#[tokio::test]
+async fn the_ratchet_holds_across_a_restart() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("pinned with another key");
+    s.refresh().await.unwrap();
+    assert_eq!(
+        gate_of(&s).await.0,
+        GateState::Unready(Unready::PinOfAnotherKey)
+    );
+    // Restart: stary strażnik oddaje katalog stanu.
+    let Setup {
+        ledger,
+        clock,
+        state: dir,
+        ..
+    } = s;
+    drop(ledger);
+
+    let restarted = |state: &str| {
+        let aura = FakeAura::new(clock.now() - SECOND);
+        aura.to(state);
+        ProvenLedger::with_clock(
+            aura,
+            FakeMirrorboards::new(),
+            serving(ECHO),
+            ratchet(dir.path()),
+            REFRESH,
+            clock.clock(),
+        )
+    };
+
+    let lower = restarted("pinned");
+    refused(lower.refresh_now().await, "aura gave the header of height");
+    refused(lower.view().await, "no root from aura yet");
+    drop(lower);
+
+    let older = restarted("older pin");
+    older.refresh_now().await.unwrap();
+    assert_eq!(
+        *older.view().await.unwrap().gate().state(),
+        GateState::Unready(Unready::OlderPin)
+    );
+}
+
+/// Wpis bramki, którego dowód nie dowodzi, to błąd węzła, nie fakt: odświeżenie nie przechodzi,
+/// a ostatnia migawka z bramką żyje dalej do swojego końca.
+#[tokio::test]
+async fn an_entry_of_the_gate_its_proof_does_not_prove_keeps_the_last_snapshot() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("pinned");
+    s.refresh().await.unwrap();
+    let last = gate_of(&s).await;
+    let height = s.ledger.standing().unwrap().aura_height;
+
+    for store in [catalog::STORE_KEY, policy::STORE_KEY] {
+        s.aura.to("pinned version 2");
+        s.aura.corrupt(Some(store));
+        refused(s.refresh().await, &format!("invalid proof of {store}"));
+        assert_eq!(gate_of(&s).await, last, "{store}");
+        assert_eq!(s.ledger.standing().unwrap().aura_height, height);
+    }
+
+    // Prawdziwe wpisy: odświeżenie przechodzi.
+    s.aura.corrupt(None);
+    s.refresh().await.unwrap();
+    assert_eq!(ready(&gate_of(&s).await.0).version, 2);
+}
+
+/// Treść polityki idzie z aury raz na głowę, także gdy jej wynik to bramka niegotowa (przegląd
+/// KP3 kroku 3, M2).
+#[tokio::test]
+async fn the_content_of_a_head_is_read_once_also_when_it_does_not_serve() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("content of another hash");
+    for _ in 0..3 {
+        s.refresh().await.unwrap();
+        assert_eq!(
+            gate_of(&s).await.0,
+            GateState::Unready(Unready::ContentOfAnotherHash)
+        );
+    }
+    assert_eq!(s.aura.contents(), 1);
+}
+
+/// Migawka, która minęła limit wieku, to okres bez migawki: następna, choćby z tym samym stanem
+/// bramki, ma nową epokę (przegląd KP3 kroku 3, L3).
+#[tokio::test]
+async fn a_snapshot_after_one_that_passed_its_age_has_a_new_epoch() {
+    let s = setup(Duration::from_secs(5));
+    s.aura.time(s.clock.now() - 50 * SECOND);
+    s.refresh().await.unwrap();
+    assert_eq!(
+        gate_of(&s).await,
+        (GateState::Unready(Unready::ServiceUnknown), 1)
+    );
+
+    s.clock
+        .advance(Duration::from_secs(10) + Duration::from_nanos(1));
+    refused(s.ledger.view().await, "passed the age limit");
+    s.aura.time(s.clock.now() - SECOND);
+    s.aura.to("higher");
+    s.refresh().await.unwrap();
+    assert_eq!(
+        gate_of(&s).await,
+        (GateState::Unready(Unready::ServiceUnknown), 2)
+    );
+}
+
+/// Zapadka, której nie da się zapisać, tylko zamyka: bramka niegotowa wchodzi od razu, a gotowa
+/// czeka na zapis (przegląd bezpieczeństwa KP3 kroku 3, L3).
+#[tokio::test]
+async fn a_ratchet_that_cannot_be_written_only_closes_the_gate() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("pinned");
+    s.refresh().await.unwrap();
+    let pinned = gate_of(&s).await;
+    ready(&pinned.0);
+
+    let permissions = |mode: u32| {
+        std::fs::set_permissions(s.state.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    permissions(0o500);
+    // Nowa wersja otwiera: bez zapisu zostaje ostatnia migawka.
+    s.aura.to("pinned version 2");
+    refused(s.refresh().await, "the ratchet");
+    assert_eq!(gate_of(&s).await, pinned);
+    // Odpięcie zamyka: wchodzi bez zapisu.
+    s.aura.to("unpinned");
+    refused(s.refresh().await, "the ratchet");
+    assert_eq!(gate_of(&s).await.0, GateState::Unready(Unready::Unpinned));
+    permissions(0o700);
+}
+
+/// Ledger publikuje rejestrowi odpowiedzi w locie każdą migawkę z bramką i końcem życia, a stan
+/// bez korzenia jako brak migawki (FW-262).
+#[tokio::test]
+async fn the_ledger_publishes_each_snapshot_and_its_absence() {
+    let s = setup(Duration::from_secs(5));
+    let mut published = s.ledger.published();
+    assert!(published.borrow_and_update().is_none());
+
+    s.refresh().await.unwrap();
+    assert!(published.has_changed().unwrap());
+    let snapshot = published.borrow_and_update().clone().unwrap();
+    let view = s.ledger.view().await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&snapshot.gate, &view.gate()));
+    assert_eq!(snapshot.expires.at(), view.expires().at());
+    assert!(!snapshot.passed());
+
+    s.aura.to("absent");
+    refused(s.refresh().await, "no active Mirrorboards client");
+    assert!(published.has_changed().unwrap());
+    assert!(published.borrow_and_update().is_none());
 }

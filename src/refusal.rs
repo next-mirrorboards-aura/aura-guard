@@ -56,6 +56,11 @@ pub enum Reason {
     BodyUnreadable,
     /// Ciało żądania nie doszło w czasie.
     BodyTooSlow,
+    /// Usługa nie ma ważnej przypiętej polityki (FW-249): stan trwały, ponowienie nic nie da,
+    /// dopóki usługa nie przypnie polityki.
+    PolicyUnavailable,
+    /// Przypięta polityka usługi nie wpuszcza dzwoniącego do tej metody.
+    PolicyDenied,
     /// Łańcuch Mirrorboards nie odpowiada.
     ChainUnavailable,
     /// Usługa za strażnikiem nie odpowiada.
@@ -87,6 +92,8 @@ impl Reason {
             Self::BodyTooLarge => "body_too_large",
             Self::BodyUnreadable => "body_unreadable",
             Self::BodyTooSlow => "body_too_slow",
+            Self::PolicyUnavailable => "policy_unavailable",
+            Self::PolicyDenied => "policy_denied",
             Self::ChainUnavailable => "chain_unavailable",
             Self::ServiceUnavailable => "service_unavailable",
         }
@@ -106,7 +113,10 @@ impl Reason {
             | Self::SignatureInvalid
             | Self::TimeOutsideWindow
             | Self::NonceUsed => ErrorCode::Unauthenticated,
-            Self::TargetUnknown | Self::TargetNotHere => ErrorCode::PermissionDenied,
+            Self::TargetUnknown | Self::TargetNotHere | Self::PolicyDenied => {
+                ErrorCode::PermissionDenied
+            }
+            Self::PolicyUnavailable => ErrorCode::FailedPrecondition,
             Self::ServiceNotHere | Self::RequestNotSupported => ErrorCode::Unimplemented,
             Self::NonceMemoryFull
             | Self::CallsExhausted
@@ -145,9 +155,40 @@ impl Refusal {
         format!("{}: {}", self.reason.as_str(), self.detail)
     }
 
+    /// Koniec strumienia Connect z tą odmową: koperta końca strumienia z błędem w JSON.
+    pub(crate) fn connect_end(&self) -> Bytes {
+        connect_end(&self.error())
+    }
+
+    /// Trailery gRPC z tą odmową.
+    pub(crate) fn grpc_trailers(&self) -> HeaderMap {
+        let mut trailers = HeaderMap::new();
+        grpc_status(&mut trailers, &self.error());
+        trailers
+    }
+
+    /// Koniec strumienia gRPC-Web z tą odmową: koperta trailerów bez kompresji.
+    pub(crate) fn grpc_web_trailers(&self) -> Bytes {
+        let error = self.error();
+        let lines = format!(
+            "grpc-status: {}\r\ngrpc-message: {}\r\n",
+            error.code.grpc_code(),
+            percent_encode(error.message.as_deref().unwrap_or_default())
+        );
+        let mut body = BytesMut::with_capacity(lines.len() + 5);
+        body.put_u8(0x80);
+        body.put_u32(u32::try_from(lines.len()).expect("a refusal is short"));
+        body.put_slice(lines.as_bytes());
+        body.freeze()
+    }
+
+    fn error(&self) -> ConnectError {
+        ConnectError::new(self.reason.code(), self.message())
+    }
+
     /// Odpowiedź w protokole żądania o nagłówkach `request`.
     pub fn response(&self, request: &HeaderMap) -> Response<Full<Bytes>> {
-        let error = ConnectError::new(self.reason.code(), self.message());
+        let error = self.error();
         let content_type = request
             .get(header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
@@ -176,17 +217,31 @@ fn trailers_only(error: ConnectError, content_type: &'static str) -> Response<Fu
     let mut response = Response::new(Full::new(Bytes::new()));
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    grpc_status(headers, &error);
+    response
+}
+
+/// `grpc-status` i `grpc-message` błędu `error` w `headers`.
+fn grpc_status(headers: &mut HeaderMap, error: &ConnectError) {
     headers.insert("grpc-status", HeaderValue::from(error.code.grpc_code()));
     let message = percent_encode(error.message.as_deref().unwrap_or_default());
     headers.insert(
         "grpc-message",
         HeaderValue::from_str(&message).expect("a percent-encoded message is a header value"),
     );
-    response
 }
 
 /// Connect, strumień: status 200 i jedna wiadomość końca strumienia z błędem w JSON.
 fn connect_end_stream(error: &ConnectError, content_type: &'static str) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(connect_end(error)));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    response
+}
+
+/// Koperta końca strumienia Connect z błędem `error` w JSON.
+fn connect_end(error: &ConnectError) -> Bytes {
     let error = error.to_json();
     let mut end = BytesMut::with_capacity(error.len() + 16);
     end.put_slice(b"{\"error\":");
@@ -197,12 +252,7 @@ fn connect_end_stream(error: &ConnectError, content_type: &'static str) -> Respo
     body.put_u8(0x02);
     body.put_u32(u32::try_from(end.len()).expect("a refusal is short"));
     body.put_slice(&end);
-
-    let mut response = Response::new(Full::new(body.freeze()));
-    response
-        .headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    response
+    body.freeze()
 }
 
 /// Connect, wywołanie: status HTTP z kodu i błąd w JSON.

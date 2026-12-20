@@ -47,6 +47,8 @@ fn every_reason_has_its_code() {
         (BodyUnreadable, InvalidArgument),
         (BodyTooSlow, DeadlineExceeded),
         (RequestNotSupported, Unimplemented),
+        (PolicyUnavailable, FailedPrecondition),
+        (PolicyDenied, PermissionDenied),
         (ChainUnavailable, Unavailable),
         (ServiceUnavailable, Unavailable),
     ] {
