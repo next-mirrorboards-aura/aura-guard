@@ -6,6 +6,7 @@
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use aura_guard::ledger::{AuraNode, MirrorboardsNode, ProvenLedger};
 use aura_guard::{
@@ -18,8 +19,11 @@ use korea::envelope::{Envelope, NonZeroDuration};
 #[derive(Debug, Clone, PartialEq, Eq, korea::Envelope)]
 #[envelope(kind = "aura_guard")]
 struct GuardEnvelope {
-    /// Adres gRPC węzła aury instalacji: kopia nagłówków Mirrorboards. Strażnik mu ufa.
+    /// Adres gRPC węzła aury instalacji: bieżący korzeń Mirrorboards z dowodem.
     aura: SocketAddr,
+    /// Adres CometBFT RPC tego samego węzła aury: nagłówek, któremu strażnik ufa i względem
+    /// którego dowodzi stanu aury. Podany wprost, bez wyprowadzania z adresu gRPC.
+    aura_rpc: SocketAddr,
     /// Adres gRPC węzła łańcucha Mirrorboards: wpisy z dowodem. Strażnik mu nie ufa.
     chain: SocketAddr,
     /// Chain-id łańcucha Mirrorboards.
@@ -35,7 +39,7 @@ struct GuardEnvelope {
     /// Najdłuższy czas na jedno pytanie łańcucha.
     #[field(default = "5s")]
     chain_timeout: NonZeroDuration,
-    /// Odstęp pobrań korzenia z aury; odczyty sprawdzone na korzeniu żyją razem z nim.
+    /// Odstęp pobrań korzenia z aury w tle; odczyty sprawdzone na korzeniu żyją razem z nim.
     #[field(default = "3s")]
     root_refresh: NonZeroDuration,
     /// Najdłuższy czas na całe ciało żądania.
@@ -93,12 +97,14 @@ async fn main() -> ExitCode {
         body_bytes_in_flight: BODY_BYTES_IN_FLIGHT,
         body_bytes_per_identity: BODY_BYTES_PER_IDENTITY,
     };
-    let ledger = ProvenLedger::new(
-        AuraNode::new(uri(envelope.aura)),
+    let ledger = Arc::new(ProvenLedger::new(
+        AuraNode::new(uri(envelope.aura), envelope.aura_rpc),
         MirrorboardsNode::new(uri(envelope.chain)),
         &settings.chain_id,
+        &settings.installation,
         envelope.root_refresh.get(),
-    );
+    ));
+    tokio::spawn(Arc::clone(&ledger).keep_fresh(settings.chain_timeout));
     let guard = Guard::new(settings, ledger, uri(envelope.service));
 
     match korea::server::run_http(|_| guard, &[]).await {
@@ -131,6 +137,7 @@ mod tests {
     fn envelope(max_calls: &str, calls_per_identity: &str) -> GuardEnvelope {
         GuardEnvelope::read(&Variables::from_pairs([
             ("AURA_GUARD_AURA", "127.0.0.1:9190"),
+            ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
             ("AURA_GUARD_INSTALLATION", "aura-test"),
@@ -141,6 +148,26 @@ mod tests {
             ("AURA_GUARD_CALLS_PER_IDENTITY", calls_per_identity),
         ]))
         .unwrap()
+    }
+
+    /// Adres RPC aury jest wymagany i nie wynika z adresu gRPC (KP3).
+    #[test]
+    fn the_aura_rpc_is_given_explicitly() {
+        let error = GuardEnvelope::read(&Variables::from_pairs([
+            ("AURA_GUARD_AURA", "127.0.0.1:9190"),
+            ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
+            ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
+            ("AURA_GUARD_INSTALLATION", "aura-test"),
+            ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+            ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+            ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+        ]))
+        .unwrap_err();
+        assert!(error.to_string().contains("AURA_GUARD_AURA_RPC"), "{error}");
+        assert_eq!(
+            envelope("32", "32").aura_rpc,
+            "127.0.0.1:26757".parse().unwrap()
+        );
     }
 
     #[test]

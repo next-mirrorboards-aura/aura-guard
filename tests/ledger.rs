@@ -1,14 +1,16 @@
-//! Stan łańcucha z kopii nagłówków w aurze (FW-11) na prawdziwych dowodach magazynu Cosmos SDK
-//! z wektorów `mirrorboards-chain-sdk` (`testdata/proof/vectors.json`): atrapa aury daje korzeń
-//! z wektorów, a atrapa węzła Mirrorboards wpisy z ich dowodami.
+//! Stan łańcucha z bieżącego korzenia w aurze (FW-11, KP3) na prawdziwych dowodach magazynów
+//! Cosmos SDK: atrapa aury daje nagłówki i rekordy bieżącego korzenia ze stanów
+//! `aura-chain-sdk` (`testdata/mirrorlink/readers.json`), których korzeniem jest korzeń wektorów
+//! tożsamości `mirrorboards-chain-sdk` (`testdata/proof/vectors.json`), a atrapa węzła
+//! Mirrorboards wpisy z dowodami tych wektorów.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aura_chain_sdk::chain::PinnedRoot;
-use aura_chain_sdk::proto::aura::mirrorlink::v1::{Params, Root};
+use aura_chain_sdk::header::Header;
+use aura_chain_sdk::mirrorlink;
 use aura_guard::ledger::{
     Aura, Clock, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards, ProvenLedger, View,
 };
@@ -19,9 +21,13 @@ use mirrorboards_chain_sdk::proof::Op;
 use serde::Deserialize;
 
 const CHAIN_ID: &str = "mirrorboards-test";
-/// Wysokość nagłówka z korzeniem wektorów; dowody są z wysokości o jeden niższej.
+/// Chain-id aury instalacji.
+const INSTALLATION: &str = "aura-test";
+/// Wysokość nagłówka Mirrorboards w rekordzie „current”; dowody są z wysokości o jeden niższej.
 const HEIGHT: u64 = 10;
 const MAX_AGE: u64 = 60;
+/// Czas nagłówków Mirrorboards w rekordach (`ReaderTime` w `aura-chain-sdk`).
+const ROOT_TIME: i64 = 1_800_000_000 * SECOND;
 const REFRESH: Duration = Duration::from_secs(3);
 const SECOND: i64 = 1_000_000_000;
 
@@ -33,13 +39,12 @@ struct Vectors {
 #[derive(Deserialize)]
 struct Case {
     name: String,
-    root: String,
     ops: Vec<VectorOp>,
     key: String,
     value: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct VectorOp {
     #[serde(rename = "type")]
     kind: String,
@@ -66,6 +71,46 @@ fn case(name: &str) -> Case {
         .unwrap_or_else(|| panic!("no vector {name:?}"))
 }
 
+/// Stan aury: rekord bieżącego korzenia (albo jego brak) zatwierdzony na wysokości `height`,
+/// z dowodem; `app_hash` to AppHash nagłówka `height + 1`.
+#[derive(Deserialize, Clone)]
+struct State {
+    name: String,
+    height: i64,
+    app_hash: String,
+    value: Option<String>,
+    ops: Vec<VectorOp>,
+}
+
+#[derive(Deserialize)]
+struct Readers {
+    states: Vec<State>,
+}
+
+fn state(name: &str) -> State {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../aura-chain-sdk/testdata/mirrorlink/readers.json"
+    );
+    let data = std::fs::read(path).expect("stany aury");
+    serde_json::from_slice::<Readers>(&data)
+        .expect("stany aury")
+        .states
+        .into_iter()
+        .find(|state| state.name == name)
+        .unwrap_or_else(|| panic!("no aura state {name:?}"))
+}
+
+fn ops(ops: &[VectorOp]) -> Vec<Op> {
+    ops.iter()
+        .map(|op| Op {
+            kind: op.kind.clone(),
+            key: unhex(&op.key),
+            data: unhex(&op.data),
+        })
+        .collect()
+}
+
 fn unhex(text: &str) -> Vec<u8> {
     hex::decode(text).unwrap()
 }
@@ -73,15 +118,7 @@ fn unhex(text: &str) -> Vec<u8> {
 fn proven(case: &Case) -> Proven {
     Proven {
         value: case.value.as_deref().map(unhex).unwrap_or_default(),
-        ops: case
-            .ops
-            .iter()
-            .map(|op| Op {
-                kind: op.kind.clone(),
-                key: unhex(&op.key),
-                data: unhex(&op.data),
-            })
-            .collect(),
+        ops: ops(&case.ops),
     }
 }
 
@@ -97,8 +134,8 @@ fn delegation_key(case: &Case) -> Vec<u8> {
 struct TestClock(Arc<AtomicI64>);
 
 impl TestClock {
-    fn new() -> Self {
-        Self(Arc::new(AtomicI64::new(1_800_000_000 * SECOND)))
+    fn at(now: i64) -> Self {
+        Self(Arc::new(AtomicI64::new(now)))
     }
 
     fn now(&self) -> i64 {
@@ -118,65 +155,115 @@ impl TestClock {
     }
 }
 
-/// Atrapa węzła aury: przypięcie i korzeń, które test zmienia; liczy pytania o korzeń i może
+/// Atrapa węzła aury: nagłówek `height + 1` stanu, który test wybiera, i wpis stanu z dowodem,
+/// tylko na wysokości stanu; liczy pytania o nagłówek, zapisuje pytania o wpisy i może
 /// odpowiadać z opóźnieniem.
 #[derive(Clone)]
 struct FakeAura(Arc<AuraState>);
 
 struct AuraState {
-    params: Mutex<Params>,
-    root: Mutex<Root>,
-    roots: AtomicUsize,
+    state: Mutex<State>,
+    /// AppHash nagłówka, gdy test go podmienia.
+    app_hash: Mutex<Option<Vec<u8>>>,
+    /// Wysokość nagłówka, gdy test ją podmienia.
+    height: Mutex<Option<u64>>,
+    chain_id: Mutex<String>,
+    time: AtomicI64,
+    headers: AtomicUsize,
+    asked: Mutex<Vec<(String, Vec<u8>, i64)>>,
     delay: Mutex<Duration>,
 }
 
 impl FakeAura {
-    /// Kopia z korzeniem wektorów na wysokości `HEIGHT` z czasem `time`.
+    /// Aura w stanie „current” z nagłówkiem z czasu `time`.
     fn new(time: i64) -> Self {
         Self(Arc::new(AuraState {
-            params: Mutex::new(Params {
-                client_id: "07-tendermint-0".to_owned(),
-                chain_id: CHAIN_ID.to_owned(),
-                max_age_seconds: MAX_AGE,
-                ..Default::default()
-            }),
-            root: Mutex::new(Root {
-                revision_number: 0,
-                revision_height: HEIGHT,
-                timestamp: u64::try_from(time).unwrap(),
-                root: unhex(&case("identity by number").root),
-                ..Default::default()
-            }),
-            roots: AtomicUsize::new(0),
+            state: Mutex::new(state("current")),
+            app_hash: Mutex::new(None),
+            height: Mutex::new(None),
+            chain_id: Mutex::new(INSTALLATION.to_owned()),
+            time: AtomicI64::new(time),
+            headers: AtomicUsize::new(0),
+            asked: Mutex::new(Vec::new()),
             delay: Mutex::new(Duration::ZERO),
         }))
     }
 
-    fn set_root(&self, change: impl FnOnce(&mut Root)) {
-        change(&mut self.0.root.lock().unwrap());
+    /// Aura przechodzi do stanu `name`.
+    fn to(&self, name: &str) {
+        *self.0.state.lock().unwrap() = state(name);
     }
 
-    fn set_params(&self, change: impl FnOnce(&mut Params)) {
-        change(&mut self.0.params.lock().unwrap());
+    fn time(&self, time: i64) {
+        self.0.time.store(time, Ordering::SeqCst);
+    }
+
+    fn app_hash(&self, app_hash: Vec<u8>) {
+        *self.0.app_hash.lock().unwrap() = Some(app_hash);
+    }
+
+    fn height(&self, height: u64) {
+        *self.0.height.lock().unwrap() = Some(height);
+    }
+
+    fn chain_id(&self, chain_id: &str) {
+        *self.0.chain_id.lock().unwrap() = chain_id.to_owned();
     }
 
     fn delay(&self, by: Duration) {
         *self.0.delay.lock().unwrap() = by;
     }
 
-    fn roots(&self) -> usize {
-        self.0.roots.load(Ordering::SeqCst)
+    fn headers(&self) -> usize {
+        self.0.headers.load(Ordering::SeqCst)
+    }
+
+    fn asked(&self) -> Vec<(String, Vec<u8>, i64)> {
+        self.0.asked.lock().unwrap().clone()
     }
 }
 
 impl Aura for FakeAura {
-    async fn latest(&self) -> Result<PinnedRoot, LedgerError> {
-        self.0.roots.fetch_add(1, Ordering::SeqCst);
+    async fn header(&self) -> Result<Header, LedgerError> {
+        self.0.headers.fetch_add(1, Ordering::SeqCst);
         let delay = *self.0.delay.lock().unwrap();
         tokio::time::sleep(delay).await;
-        Ok(PinnedRoot {
-            root: self.0.root.lock().unwrap().clone(),
-            params: self.0.params.lock().unwrap().clone(),
+        let state = self.0.state.lock().unwrap().clone();
+        Ok(Header {
+            chain_id: self.0.chain_id.lock().unwrap().clone(),
+            height: self
+                .0
+                .height
+                .lock()
+                .unwrap()
+                .unwrap_or(u64::try_from(state.height).unwrap() + 1),
+            time: i128::from(self.0.time.load(Ordering::SeqCst)),
+            app_hash: self
+                .0
+                .app_hash
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| unhex(&state.app_hash)),
+        })
+    }
+
+    async fn proven(&self, store: &str, key: &[u8], height: i64) -> Result<Proven, LedgerError> {
+        self.0
+            .asked
+            .lock()
+            .unwrap()
+            .push((store.to_owned(), key.to_vec(), height));
+        let state = self.0.state.lock().unwrap().clone();
+        // Węzeł zna tylko stan na wysokości stanu: zapytanie na innej nie ma odpowiedzi.
+        if height != state.height {
+            return Err(LedgerError(format!(
+                "the test aura has no state at height {height}"
+            )));
+        }
+        Ok(Proven {
+            value: state.value.as_deref().map(unhex).unwrap_or_default(),
+            ops: ops(&state.ops),
         })
     }
 }
@@ -252,19 +339,43 @@ struct Setup {
     ledger: ProvenLedger<FakeAura, FakeMirrorboards>,
 }
 
-/// Kopia z nagłówkiem sprzed `age` według zegara strażnika.
+impl Setup {
+    /// Strażnik pobiera korzeń teraz, jak co odstęp w tle.
+    async fn refresh(&self) -> Result<(), LedgerError> {
+        self.ledger.refresh_now().await
+    }
+}
+
+/// Korzeń Mirrorboards sprzed `age` według zegara strażnika, z nagłówkiem aury sprzed sekundy.
 fn setup(age: Duration) -> Setup {
-    let clock = TestClock::new();
-    let aura = FakeAura::new(clock.now() - i64::try_from(age.as_nanos()).unwrap());
+    let clock = TestClock::at(ROOT_TIME + nanos(age));
+    let aura = FakeAura::new(clock.now() - SECOND);
     let node = FakeMirrorboards::new();
-    let ledger =
-        ProvenLedger::with_clock(aura.clone(), node.clone(), CHAIN_ID, REFRESH, clock.clock());
+    let ledger = ProvenLedger::with_clock(
+        aura.clone(),
+        node.clone(),
+        CHAIN_ID,
+        INSTALLATION,
+        REFRESH,
+        clock.clock(),
+    );
     Setup {
         clock,
         aura,
         node,
         ledger,
     }
+}
+
+/// To samo po pierwszym pobraniu korzenia.
+async fn fetched(age: Duration) -> Setup {
+    let s = setup(age);
+    s.refresh().await.unwrap();
+    s
+}
+
+fn nanos(by: Duration) -> i64 {
+    i64::try_from(by.as_nanos()).unwrap()
 }
 
 #[track_caller]
@@ -277,7 +388,7 @@ fn refused<T>(result: Result<T, LedgerError>, part: &str) {
 
 #[tokio::test]
 async fn proven_entries_give_the_identity_its_name_and_its_revocations() {
-    let s = setup(Duration::from_secs(5));
+    let s = fetched(Duration::from_secs(5)).await;
     let view = s.ledger.view().await.unwrap();
     assert_eq!(view.height(), HEIGHT);
 
@@ -301,15 +412,26 @@ async fn proven_entries_give_the_identity_its_name_and_its_revocations() {
         Revocation::NotRevoked
     );
 
-    // Każdy wpis z dowodem z wysokości o jeden niższej niż nagłówek z korzeniem.
+    // Każdy wpis z dowodem z wysokości o jeden niższej niż nagłówek Mirrorboards z korzeniem.
     let asked = s.node.asked();
     assert!(!asked.is_empty());
     assert!(asked.iter().all(|(_, height)| *height == 9), "{asked:?}");
+
+    // Rekord korzenia z magazynu mirrorlink, z wysokości o jeden niższej niż nagłówek aury.
+    let current = state("current");
+    assert_eq!(
+        s.aura.asked(),
+        vec![(
+            mirrorlink::STORE_KEY.to_owned(),
+            mirrorlink::current_root_key().to_vec(),
+            current.height
+        )]
+    );
 }
 
 #[tokio::test]
 async fn an_entry_its_proof_does_not_prove_is_refused() {
-    let s = setup(Duration::from_secs(5));
+    let s = fetched(Duration::from_secs(5)).await;
 
     // Zmieniona wartość tożsamości z prawdziwym dowodem.
     let changed = case("value changed");
@@ -344,11 +466,10 @@ async fn an_entry_its_proof_does_not_prove_is_refused() {
         "more than 64 operations",
     );
 
-    // Prawdziwy dowód, ale aura ma korzeń nagłówka innej wysokości.
+    // Prawdziwy dowód, ale bieżący korzeń w aurze jest korzeniem nagłówka innej wysokości.
     let other = setup(Duration::from_secs(5));
-    other
-        .aura
-        .set_root(|root| root.root = unhex(&case("root of an older height").root));
+    other.aura.to("older root");
+    other.refresh().await.unwrap();
     refused(
         other
             .ledger
@@ -361,37 +482,114 @@ async fn an_entry_its_proof_does_not_prove_is_refused() {
     );
 }
 
+/// Rekord bieżącego korzenia przechodzi tylko z dowodem z wysokości L−1 względem AppHash
+/// nagłówka aury L.
 #[tokio::test]
-async fn the_age_of_the_header_counts_by_the_guards_clock() {
+async fn a_current_root_its_aura_header_does_not_prove_is_refused() {
+    // AppHash nagłówka innego stanu: dowód rekordu go nie dowodzi.
+    let s = setup(Duration::from_secs(5));
+    s.aura.app_hash(unhex(&state("higher").app_hash));
+    refused(s.refresh().await, "invalid proof of the current root");
+    refused(s.ledger.view().await, "no root from aura yet");
+
+    // Nagłówek o jeden wyższy: zapytanie na L−1 nie trafia w wysokość, na której jest rekord.
+    let s = setup(Duration::from_secs(5));
+    s.aura
+        .height(u64::try_from(state("current").height).unwrap() + 2);
+    refused(s.refresh().await, "no state at height");
+
+    // Dowód braku rekordu: aura nie ma aktywnego klienta.
+    let s = setup(Duration::from_secs(5));
+    s.aura.to("absent");
+    refused(s.refresh().await, "no active Mirrorboards client");
+}
+
+/// Nagłówek aury z węzła innej sieci albo bez wysokości pod sobą nie daje korzenia.
+#[tokio::test]
+async fn the_aura_header_must_be_of_the_installation() {
+    let s = setup(Duration::from_secs(5));
+    s.aura.chain_id("aura-other");
+    refused(s.refresh().await, "the aura node is of chain");
+
+    let s = setup(Duration::from_secs(5));
+    s.aura.height(1);
+    refused(s.refresh().await, "without a proven height below it");
+    assert!(s.aura.asked().is_empty());
+}
+
+#[tokio::test]
+async fn the_age_of_the_headers_counts_by_the_guards_clock() {
     let limit = Duration::from_secs(MAX_AGE);
 
     // Na granicy limitu korzeń jeszcze przechodzi, a nanosekundę dalej już nie, choć aura go daje.
-    assert!(setup(limit).ledger.view().await.is_ok());
+    assert!(setup(limit).refresh().await.is_ok());
     refused(
-        setup(limit + Duration::from_nanos(1)).ledger.view().await,
-        "older than the age limit",
+        setup(limit + Duration::from_nanos(1)).refresh().await,
+        "the Mirrorboards header 10 is older than the age limit",
     );
 
-    // Nagłówek z przyszłości: do max_clock_drift przechodzi, dalej nie.
-    let future = setup(Duration::ZERO);
-    let ahead = |by: Duration| future.clock.now() + i64::try_from(by.as_nanos()).unwrap();
-    future.aura.set_root(|root| {
-        root.timestamp = u64::try_from(ahead(MAX_CLOCK_DRIFT)).unwrap();
-    });
-    assert!(future.ledger.view().await.is_ok());
+    // Nagłówek Mirrorboards z przyszłości: do max_clock_drift przechodzi, dalej nie.
+    let ahead = |by: Duration| {
+        let s = setup(Duration::ZERO);
+        s.clock.0.store(ROOT_TIME - nanos(by), Ordering::SeqCst);
+        s.aura.time(s.clock.now());
+        s
+    };
+    assert!(ahead(MAX_CLOCK_DRIFT).refresh().await.is_ok());
+    refused(
+        ahead(MAX_CLOCK_DRIFT + Duration::from_nanos(1))
+            .refresh()
+            .await,
+        "the Mirrorboards header 10 is from the future",
+    );
 
-    let further = setup(Duration::ZERO);
-    let time = further.clock.now()
-        + i64::try_from((MAX_CLOCK_DRIFT + Duration::from_nanos(1)).as_nanos()).unwrap();
-    further
-        .aura
-        .set_root(|root| root.timestamp = u64::try_from(time).unwrap());
-    refused(further.ledger.view().await, "from the future");
+    // Nagłówek aury tak samo: limit wieku z przypięcia i max_clock_drift.
+    let aura = |age: i64| {
+        let s = setup(Duration::from_secs(5));
+        s.aura.time(s.clock.now() - age);
+        s
+    };
+    assert!(aura(nanos(limit)).refresh().await.is_ok());
+    refused(
+        aura(nanos(limit) + 1).refresh().await,
+        "the aura header 2 is older than the age limit",
+    );
+    assert!(aura(-nanos(MAX_CLOCK_DRIFT)).refresh().await.is_ok());
+    refused(
+        aura(-nanos(MAX_CLOCK_DRIFT) - 1).refresh().await,
+        "the aura header 2 is from the future",
+    );
+}
+
+/// Aura stoi, a rekord bieżącego korzenia nadal jest w jej stanie: rekord mówi tylko, że klient był
+/// aktywny w bloku L−1, więc strażnik liczy wiek także od nagłówka aury (KP3).
+#[tokio::test]
+async fn a_stalled_aura_stops_the_guard_while_its_record_is_still_there() {
+    // Korzeń Mirrorboards sprzed 5 s, ostatni nagłówek aury sprzed 50 s.
+    let s = setup(Duration::from_secs(5));
+    s.aura.time(s.clock.now() - 50 * SECOND);
+    s.refresh().await.unwrap();
+    let view = s.ledger.view().await.unwrap();
+    assert_eq!(
+        view.expires(),
+        i128::from(s.clock.now()) + i128::from(10 * SECOND)
+    );
+
+    // Po limicie wieku nagłówka aury: widok i nowe widoki odmawiają, choć korzeń Mirrorboards
+    // ma jeszcze 55 s, a pobranie z tej samej aury daje ten sam rekord i ten sam nagłówek.
+    s.clock
+        .advance(Duration::from_secs(10) + Duration::from_nanos(1));
+    refused(view.identity_by_number(7).await, "passed the age limit");
+    refused(s.ledger.view().await, "passed the age limit");
+    refused(
+        s.refresh().await,
+        "the aura header 2 is older than the age limit",
+    );
 }
 
 #[tokio::test]
 async fn a_view_stops_reading_once_its_header_passes_the_age_limit() {
-    let s = setup(Duration::from_secs(50));
+    let s = fetched(Duration::from_secs(50)).await;
     let view = s.ledger.view().await.unwrap();
     view.identity_by_number(7).await.unwrap();
 
@@ -401,25 +599,40 @@ async fn a_view_stops_reading_once_its_header_passes_the_age_limit() {
     refused(view.identity_by_number(7).await, "passed the age limit");
 }
 
+/// Wywołania nie pobierają korzenia: biorą ostatni, który pobrało odświeżanie.
 #[tokio::test]
-async fn the_root_and_its_reads_live_for_the_refresh_and_a_view_keeps_its_height() {
+async fn views_take_the_last_root_and_never_ask_aura() {
     let s = setup(Duration::from_secs(5));
+    refused(s.ledger.view().await, "no root from aura yet");
+    assert_eq!(s.aura.headers(), 0);
+
+    s.refresh().await.unwrap();
+    for _ in 0..10 {
+        s.ledger.view().await.unwrap();
+    }
+    s.clock.advance(Duration::from_secs(30));
+    s.ledger.view().await.unwrap();
+    assert_eq!(s.aura.headers(), 1);
+}
+
+#[tokio::test]
+async fn the_root_and_its_reads_live_until_the_next_refresh_and_a_view_keeps_its_height() {
+    let s = fetched(Duration::from_secs(5)).await;
     let first = s.ledger.view().await.unwrap();
     first.identity_by_number(7).await.unwrap();
     // Następny wolny numer i tożsamość.
-    assert_eq!((s.aura.roots(), s.node.asked().len()), (1, 2));
+    assert_eq!(s.node.asked().len(), 2);
 
-    // W odstępie odświeżania: ten sam korzeń i odczyt z pamięci.
-    s.clock.advance(REFRESH - Duration::from_nanos(1));
+    // Ten sam korzeń: odczyt z pamięci.
     let second = s.ledger.view().await.unwrap();
     second.identity_by_number(7).await.unwrap();
-    assert_eq!((s.aura.roots(), s.node.asked().len()), (1, 2));
+    assert_eq!(s.node.asked().len(), 2);
 
-    // Po odstępie: nowy korzeń z aury, a odczyty od nowa, z jego wysokości.
-    s.aura.set_root(|root| root.revision_height = HEIGHT + 3);
-    s.clock.advance(Duration::from_nanos(1));
+    // Po odświeżeniu: nowy korzeń z aury, a odczyty od nowa, z jego wysokości.
+    s.aura.to("higher");
+    s.refresh().await.unwrap();
     let third = s.ledger.view().await.unwrap();
-    assert_eq!((third.height(), s.aura.roots()), (HEIGHT + 3, 2));
+    assert_eq!(third.height(), HEIGHT + 3);
     let _ = third.identity_by_number(7).await;
     assert_eq!(s.node.asked().last().unwrap().1, 12);
 
@@ -428,65 +641,64 @@ async fn the_root_and_its_reads_live_for_the_refresh_and_a_view_keeps_its_height
     assert_eq!(s.node.asked().last().unwrap(), &(name_key("mania/nope"), 9));
 }
 
+/// Odświeżanie, które nie przechodzi, zostawia ostatni korzeń, a ten żyje do swojego końca.
 #[tokio::test]
-async fn a_root_past_its_age_is_not_kept_for_the_refresh() {
-    let s = setup(Duration::from_secs(MAX_AGE) - Duration::from_secs(1));
-    s.ledger.view().await.unwrap();
+async fn a_failed_refresh_keeps_the_last_root_until_its_end() {
+    let s = fetched(Duration::from_secs(50)).await;
+    s.aura.chain_id("aura-other");
+    refused(s.refresh().await, "the aura node is of chain");
+    assert_eq!(s.ledger.view().await.unwrap().height(), HEIGHT);
 
-    // Wewnątrz odstępu odświeżania, ale po limicie wieku: korzeń z aury od nowa (i odmowa).
     s.clock
-        .advance(Duration::from_secs(1) + Duration::from_nanos(1));
-    refused(s.ledger.view().await, "older than the age limit");
-    assert_eq!(s.aura.roots(), 2);
+        .advance(Duration::from_secs(10) + Duration::from_nanos(1));
+    refused(s.ledger.view().await, "passed the age limit");
 }
 
 #[tokio::test]
 async fn the_pin_must_be_of_this_chain_with_an_age_limit() {
-    let s = setup(Duration::from_secs(5));
-    s.aura.set_params(|params| params.client_id.clear());
-    refused(s.ledger.view().await, "pins no Mirrorboards client");
-
-    let s = setup(Duration::from_secs(5));
-    s.aura
-        .set_params(|params| params.chain_id = "mirrorboards-other".to_owned());
-    refused(s.ledger.view().await, "a client of chain");
-
-    let s = setup(Duration::from_secs(5));
-    s.aura.set_params(|params| params.max_age_seconds = 0);
-    refused(s.ledger.view().await, "no age limit");
-
-    let s = setup(Duration::from_secs(5));
-    s.aura.set_root(|root| root.revision_height = 1);
-    refused(s.ledger.view().await, "without a proven height");
-
-    let s = setup(Duration::from_secs(5));
-    s.aura.set_root(|root| root.root.truncate(31));
-    refused(s.ledger.view().await, "not 32 bytes");
+    for (name, part) in [
+        ("no client", "pins no Mirrorboards client"),
+        ("other chain", "a client of chain"),
+        ("no age limit", "no age limit"),
+        ("height 1", "without a proven height"),
+        ("short root", "not 32 bytes"),
+    ] {
+        let s = setup(Duration::from_secs(5));
+        s.aura.to(name);
+        refused(s.refresh().await, part);
+    }
 }
 
 #[tokio::test]
 async fn the_system_clock_is_the_default_clock() {
-    // Zegar systemowy też działa: domyślny konstruktor bierze SystemTime::now.
+    // Domyślny konstruktor bierze SystemTime::now: nagłówek z epoki jest za stary, a z roku
+    // 2200 z przyszłości, choć zegar testu na którymś z tych czasów przepuściłby go.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let aura = FakeAura::new(i64::try_from(now).unwrap() - 5 * SECOND);
-    let ledger = ProvenLedger::new(aura.clone(), FakeMirrorboards::new(), CHAIN_ID, REFRESH);
-    let view = ledger.view().await.unwrap();
-    assert_eq!(
-        view.identity_by_number(7).await.unwrap().unwrap().name,
-        "mania/echo"
-    );
-    ledger.view().await.unwrap();
-    assert_eq!(aura.roots(), 1);
+    assert!(now > 1_700_000_000 * 1_000_000_000);
+    for (time, part) in [
+        (0, "older than the age limit"),
+        (7_258_118_400 * SECOND, "from the future"),
+    ] {
+        let aura = FakeAura::new(time);
+        let ledger = ProvenLedger::new(
+            aura,
+            FakeMirrorboards::new(),
+            CHAIN_ID,
+            INSTALLATION,
+            REFRESH,
+        );
+        refused(ledger.refresh_now().await, part);
+    }
 }
 
 /// Numer spoza łańcucha (przegląd K12, Ś2): niepodpisany dzwoniący podaje w delegacji dowolny
 /// numer, a strażnik pyta węzeł tylko o następny wolny numer, raz na korzeń.
 #[tokio::test]
 async fn a_number_not_on_the_chain_costs_one_read_per_root() {
-    let s = setup(Duration::from_secs(5));
+    let s = fetched(Duration::from_secs(5)).await;
     let view = s.ledger.view().await.unwrap();
     for number in [21, 22, 1_000_000, u64::MAX] {
         assert_eq!(view.identity_by_number(number).await.unwrap(), None);
@@ -498,7 +710,7 @@ async fn a_number_not_on_the_chain_costs_one_read_per_root() {
 /// a widok mówi, kiedy jego korzeń kończy życie.
 #[tokio::test]
 async fn a_read_that_outlives_its_header_is_refused() {
-    let s = setup(Duration::from_secs(50));
+    let s = fetched(Duration::from_secs(50)).await;
     let view = s.ledger.view().await.unwrap();
     assert_eq!(
         view.expires(),
@@ -511,31 +723,56 @@ async fn a_read_that_outlives_its_header_is_refused() {
 }
 
 /// Korzeń tego samego klienta nie cofa się (przegląd K12, N4); nowy klient zaczyna od swojej
-/// wysokości.
+/// wysokości. Nagłówek aury też się nie cofa.
 #[tokio::test]
-async fn the_root_of_the_same_client_does_not_go_back() {
-    let s = setup(Duration::from_secs(5));
-    s.ledger.view().await.unwrap();
+async fn neither_the_root_of_the_same_client_nor_the_aura_header_goes_back() {
+    let s = fetched(Duration::from_secs(5)).await;
 
-    s.aura.set_root(|root| root.revision_height = HEIGHT - 1);
-    s.clock.advance(REFRESH);
-    refused(s.ledger.view().await, "after the root of height");
+    s.aura.to("lower");
+    refused(s.refresh().await, "after the root of height");
+    assert_eq!(s.ledger.view().await.unwrap().height(), HEIGHT);
 
-    s.aura
-        .set_params(|params| params.client_id = "07-tendermint-1".to_owned());
+    s.aura.to("new client lower");
+    s.refresh().await.unwrap();
+    assert_eq!(s.ledger.view().await.unwrap().height(), HEIGHT - 1);
+
+    // Nagłówek aury niższy niż ostatni przyjęty, choć z prawdziwym dowodem.
+    s.aura.to("higher");
+    refused(s.refresh().await, "aura gave the header of height 3 after");
     assert_eq!(s.ledger.view().await.unwrap().height(), HEIGHT - 1);
 }
 
-/// Jedno pobranie korzenia naraz: współbieżne wywołania czekają na to samo pobranie.
+/// Odświeżanie w tle pobiera korzeń co odstęp, a pobranie, które wisi, kończy limit czasu.
 #[tokio::test(flavor = "multi_thread")]
-async fn concurrent_views_fetch_the_root_once() {
-    let s = setup(Duration::from_secs(5));
-    s.aura.delay(Duration::from_millis(100));
+async fn the_root_is_kept_fresh_in_the_background() {
+    let clock = TestClock::at(ROOT_TIME + 5 * SECOND);
+    let aura = FakeAura::new(clock.now() - SECOND);
+    let ledger = Arc::new(ProvenLedger::with_clock(
+        aura.clone(),
+        FakeMirrorboards::new(),
+        CHAIN_ID,
+        INSTALLATION,
+        Duration::from_millis(20),
+        clock.clock(),
+    ));
+    let task = tokio::spawn(Arc::clone(&ledger).keep_fresh(Duration::from_millis(50)));
 
-    let ledger = &s.ledger;
-    let (a, b, c, d) = tokio::join!(ledger.view(), ledger.view(), ledger.view(), ledger.view());
-    for view in [a, b, c, d] {
-        assert_eq!(view.unwrap().height(), HEIGHT);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while aura.headers() < 3 {
+        assert!(tokio::time::Instant::now() < deadline, "no refreshes");
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(s.aura.roots(), 1);
+    assert_eq!(ledger.view().await.unwrap().height(), HEIGHT);
+
+    // Węzeł wisi: każde pobranie kończy limit czasu, a następne idą dalej.
+    aura.delay(Duration::from_secs(3600));
+    let hung = aura.headers();
+    while aura.headers() < hung + 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a hung fetch stopped the refresh"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    task.abort();
 }

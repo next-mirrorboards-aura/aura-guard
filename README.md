@@ -9,10 +9,13 @@ jedną usługę. Decyzje przekroju 1: AF-Q185.
 Stan łańcucha Mirrorboards (tożsamości, nazwy, odwołania delegacji) strażnik czyta z kopii
 nagłówków Mirrorboards w aurze (FW-11, moduł `mirrorlink`):
 
-- **Węzeł aury instalacji** (`AURA_GUARD_AURA`): strażnik mu **ufa**. Bierze z niego korzeń
-  najnowszego nagłówka Mirrorboards przypiętego klienta 07-tendermint razem z parametrami
-  przypięcia, jedną odpowiedzią (z tego samego stanu aury), bez dowodu. To świadome w przekroju 2: to węzeł własnej instalacji. Przed TEE to otwarta
-  sprawa: lekki klient aury albo nagłówki Mirrorboards sprawdzane w strażniku.
+- **Węzeł aury instalacji**: strażnik **ufa** tylko jego nagłówkowi L z CometBFT RPC
+  (`AURA_GUARD_AURA_RPC`, `GET /commit`, odpowiedź najwyżej 1 MiB): chain-id instalacji, wysokość,
+  czas i AppHash. To świadome do czasu lekkiego klienta aury, który sprawdzi podpisy tego samego
+  nagłówka. Bieżący korzeń Mirrorboards z przypięciem (rekord `CurrentRoot` modułu `mirrorlink`,
+  zapisywany przez EndBlocker aury tylko przy zmianie) strażnik bierze przez gRPC
+  (`AURA_GUARD_AURA`, odpowiedź najwyżej 64 KiB) z dowodem ICS23 z wysokości L−1 i sprawdza go
+  AppHashem nagłówka L. Dowód braku rekordu znaczy, że aura nie ma aktywnego klienta.
 - **Węzeł Mirrorboards** (`AURA_GUARD_CHAIN`): strażnik mu **nie ufa**. Bierze z niego tylko
   wpisy magazynu tożsamości z dowodem ICS23 (zapytanie ABCI z `prove` na wysokości H−1)
   i sprawdza każdy dowód obecności albo nieobecności korzeniem nagłówka H z aury
@@ -26,23 +29,27 @@ nagłówków Mirrorboards w aurze (FW-11, moduł `mirrorlink`):
 
 Sam strażnik sprawdza też:
 
-- przypięcie: jest, jest klientem łańcucha `AURA_GUARD_CHAIN_ID` i ma limit wieku;
-- wiek nagłówka **swoim zegarem**, nie tylko czasem bloku aury: korzeń starszy niż
-  `max_age_seconds` z przypięcia albo z czasem dalej niż 20 s w przyszłości (`max_clock_drift`
-  klienta) nie służy;
+- nagłówek aury: jest z instalacji `AURA_GUARD_INSTALLATION` i ma wysokość pod sobą;
+- przypięcie z rekordu: jest, jest klientem łańcucha `AURA_GUARD_CHAIN_ID` i ma limit wieku;
+- wiek obu nagłówków, aury i Mirrorboards, **swoim zegarem**: korzeń, którego któryś nagłówek
+  jest starszy niż `max_age_seconds` z przypięcia albo z czasem dalej niż 20 s w przyszłości
+  (`max_clock_drift` klienta), nie służy. Rekord mówi tylko, że klient był aktywny w bloku L−1,
+  więc gdy aura stoi, korzeń kończy życie z wiekiem jej ostatniego nagłówka;
 - jedną wysokość na wywołanie: tożsamość dzwoniącego, odwołanie jego klucza i wpis usługi
   strażnika pochodzą z jednego korzenia, który żyje także po sprawdzeniu dowodu i po przyjściu
   ciała (korzeń, który przekroczył limit wieku w czasie wywołania, to `chain_unavailable`);
-- korzeń tego samego klienta nie cofa się do niższej wysokości; nowy klient (po odpięciu
-  i przypięciu) zaczyna od swojej. Jedno pobranie korzenia naraz: współbieżne wywołania czekają
-  na to samo.
+- wysokość nagłówka aury nie cofa się, a korzeń tego samego klienta też nie; nowy klient
+  (po odpięciu i przypięciu) zaczyna od swojej.
 
-Korzeń żyje w pamięci najwyżej `AURA_GUARD_ROOT_REFRESH` od pobrania (domyślnie 3 s, odstęp
-updatera kopii) i nigdy po `czas nagłówka + max_age_seconds` według zegara strażnika; odczyty
-sprawdzone na nim żyją razem z nim (najwyżej 4096 na korzeń). Odwołanie delegacji działa więc
-po bloku z odwołaniem, jego nagłówku w kopii i odświeżeniu korzenia: na localnecie po kilku
-sekundach. Gdy kopia stoi (updater nie działa), strażnik odpowiada z ostatniego korzenia do
-limitu wieku, a potem odmawia `chain_unavailable`.
+Korzeń pobiera tylko zadanie w tle, co `AURA_GUARD_ROOT_REFRESH` (domyślnie 3 s, odstęp updatera
+kopii; odstęp na zegarze monotonicznym, każde pobranie najwyżej `AURA_GUARD_CHAIN_TIMEOUT`).
+Wywołania nigdy go nie pobierają, więc koszt aury nie zależy od dzwoniących: biorą ostatni
+korzeń, dopóki nie minie `czas nagłówka + max_age_seconds` (wcześniejszego z nagłówków aury
+i Mirrorboards) według zegara strażnika. Odczyty sprawdzone na korzeniu żyją razem z nim
+(najwyżej 4096 na korzeń). Odwołanie delegacji działa więc po bloku z odwołaniem, jego nagłówku
+w kopii, bloku aury z nowym rekordem i odświeżeniu korzenia: na localnecie po kilku sekundach.
+Gdy kopia albo aura stoi, strażnik odpowiada z ostatniego korzenia do limitu wieku, a potem
+odmawia `chain_unavailable`; przed pierwszym pobraniem też odmawia.
 
 ## Przebieg wywołania
 
@@ -126,7 +133,8 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 
 | Zmienna | Znaczenie |
 |---|---|
-| `AURA_GUARD_AURA` | adres gRPC węzła aury instalacji z kopią nagłówków Mirrorboards, np. `127.0.0.1:9190`; strażnik mu ufa |
+| `AURA_GUARD_AURA` | adres gRPC węzła aury instalacji z bieżącym korzeniem Mirrorboards z dowodem, np. `127.0.0.1:9190` |
+| `AURA_GUARD_AURA_RPC` | adres CometBFT RPC tego samego węzła aury, np. `127.0.0.1:26757`: nagłówek, któremu strażnik ufa; podany wprost |
 | `AURA_GUARD_CHAIN` | adres gRPC węzła łańcucha Mirrorboards z wpisami z dowodem, np. `127.0.0.1:9090`; strażnik mu nie ufa |
 | `AURA_GUARD_CHAIN_ID` | chain-id łańcucha Mirrorboards |
 | `AURA_GUARD_INSTALLATION` | instalacja Aury: chain-id jej aura chaina, np. `aura-localnet` |
@@ -134,7 +142,7 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | `AURA_GUARD_SERVICE_TYPE` | typ usługi, np. `xboards.echo.v1.Echo` |
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
-| `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury; domyślnie `3s` |
+| `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury w tle; domyślnie `3s` |
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
 | `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia Connect (nagłówki odpowiedzi usługi); domyślnie `10s` |
 | `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na każde inne wywołanie, czyli całą akcję; domyślnie `5m` |

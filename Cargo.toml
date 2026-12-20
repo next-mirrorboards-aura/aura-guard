@@ -19,10 +19,12 @@ connectrpc = { workspace = true, features = ["client"] }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
 korea = { workspace = true }
 mirrorboards-chain-sdk = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tower-service = { workspace = true }
 tracing = { workspace = true }
 
