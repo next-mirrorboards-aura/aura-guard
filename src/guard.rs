@@ -1,4 +1,5 @@
-//! Serwis strażnika: sprawdza dzwoniącego i przekazuje wywołanie usłudze za sobą.
+//! Serwis strażnika: sprawdza dzwoniącego i przekazuje wywołanie usłudze za sobą. Pod tym samym
+//! adresem odpowiada sam, bez uwierzytelnienia, na pytanie o swój widok (`aura.guard.v1.Guard`).
 
 use std::convert::Infallible;
 use std::future::Future;
@@ -6,8 +7,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use aura_chain_sdk::proto::aura::guard::v1::{
+    GUARD_SERVICE_NAME, Guard as GuardService, ViewRequest, ViewResponse,
+};
 use bytes::Bytes;
 use connectrpc::client::{ClientBody, ClientTransport, Http2Connection, SharedHttp2Connection};
+use connectrpc::{
+    ConnectError, ConnectRpcService, Limits, RequestContext, Router, ServiceRequest, ServiceResult,
+};
 use http::header::{self, HeaderMap, HeaderName};
 use http::{Method, Request, Response, Uri, Version};
 use http_body_util::combinators::UnsyncBoxBody;
@@ -25,6 +32,9 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Ciało odpowiedzi strażnika: odmowa albo strumień od usługi.
 pub type GuardBody = UnsyncBoxBody<Bytes, BoxError>;
+
+/// Największe ciało pytania o widok: pusta wiadomość w kopercie z zapasem.
+const VIEW_BODY_BYTES: usize = 64;
 
 /// Przedrostek nagłówków Aury: od dzwoniącego żaden nie przechodzi (FW-184).
 const AURA_PREFIX: &str = "aura-";
@@ -67,7 +77,8 @@ impl<L> Clone for Guard<L> {
 
 struct Inner<L> {
     settings: Settings,
-    ledger: L,
+    ledger: Arc<L>,
+    view: ConnectRpcService,
     nonces: Mutex<Nonces>,
     calls: Quota,
     bodies: Quota,
@@ -88,6 +99,14 @@ impl<L: Ledger> Guard<L> {
             "a body must fit in the body bytes of one identity"
         );
         let connection = Http2Connection::lazy_plaintext(service.clone()).shared(64);
+        let ledger = Arc::new(ledger);
+        let view =
+            ConnectRpcService::new(Router::new().add_service(Arc::new(View(Arc::clone(&ledger)))))
+                .with_limits(
+                    Limits::default()
+                        .with_max_request_body_size(VIEW_BODY_BYTES)
+                        .with_max_message_size(VIEW_BODY_BYTES),
+                );
         Self {
             inner: Arc::new(Inner {
                 nonces: Mutex::new(Nonces::new(settings.nonces_per_identity)),
@@ -98,6 +117,7 @@ impl<L: Ledger> Guard<L> {
                 ),
                 settings,
                 ledger,
+                view,
                 service: connection,
                 service_uri: service,
             }),
@@ -120,6 +140,20 @@ where
     }
 
     fn call(&mut self, request: Request<B>) -> Self::Future {
+        if request
+            .uri()
+            .path()
+            .strip_prefix('/')
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(service, _)| service == GUARD_SERVICE_NAME)
+        {
+            let mut view = self.inner.view.clone();
+            let request = request.map(|body| body.map_err(|error| ViewBodyError(error.into())));
+            return Box::pin(async move {
+                let Ok(response) = tower_service::Service::call(&mut view, request).await;
+                Ok(response.map(|body| body.map_err(|never| match never {}).boxed_unsync()))
+            });
+        }
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             let headers = request.headers().clone();
@@ -135,6 +169,44 @@ where
         })
     }
 }
+
+/// Widok strażnika dla `aura.guard.v1.Guard`.
+struct View<L>(Arc<L>);
+
+impl<L: Ledger> GuardService for View<L> {
+    #[allow(refining_impl_trait)]
+    async fn view(
+        &self,
+        _: RequestContext,
+        _: ServiceRequest<'_, ViewRequest>,
+    ) -> ServiceResult<ViewResponse> {
+        let standing = self
+            .0
+            .standing()
+            .map_err(|error| ConnectError::unavailable(error.to_string()))?;
+        Ok(ViewResponse {
+            installation: standing.installation,
+            aura_height: standing.aura_height,
+            mirrorboards_chain_id: standing.chain_id,
+            mirrorboards_height: standing.mirrorboards_height,
+            mirrorboards_time: standing.mirrorboards_time,
+            ..Default::default()
+        }
+        .into())
+    }
+}
+
+/// Błąd ciała pytania o widok, w kształcie, którego chce `connectrpc`.
+#[derive(Debug)]
+struct ViewBodyError(BoxError);
+
+impl std::fmt::Display for ViewBodyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ViewBodyError {}
 
 impl<L: Ledger> Inner<L> {
     async fn handle<B>(&self, request: Request<B>) -> Result<Response<GuardBody>, Refusal>

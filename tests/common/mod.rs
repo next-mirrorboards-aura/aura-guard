@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aura_guard::ledger::{Expiry, Ledger, LedgerError, View};
+use aura_guard::ledger::{Expiry, Ledger, LedgerError, Standing, View};
 use aura_guard::{Guard, Settings};
 use buffa_types::google::protobuf::Timestamp;
 use bytes::Bytes;
@@ -78,6 +78,7 @@ pub struct FakeChain {
     wrong_names: AtomicBool,
     queries: AtomicUsize,
     root_expires: Mutex<Option<i128>>,
+    standing: Mutex<Option<Standing>>,
 }
 
 fn identity(number: u64, name: &str, key: &[u8], service: Option<(&str, &str)>) -> Identity {
@@ -144,6 +145,11 @@ impl FakeChain {
         *self.root_expires.lock().unwrap() = Some(i128::try_from(now.as_nanos()).unwrap());
     }
 
+    /// Strażnik stoi na stanie `standing`; bez tego nie ma korzenia.
+    pub fn stand(&self, standing: Standing) {
+        *self.standing.lock().unwrap() = Some(standing);
+    }
+
     pub fn revoke(&self, identity: u64, key: &[u8]) {
         self.revoked
             .lock()
@@ -199,6 +205,15 @@ impl Ledger for SharedChain {
 
     async fn view(&self) -> Result<Self, LedgerError> {
         Ok(self.clone())
+    }
+
+    fn standing(&self) -> Result<Standing, LedgerError> {
+        self.0
+            .standing
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| LedgerError("the test chain has no root".to_owned()))
     }
 }
 

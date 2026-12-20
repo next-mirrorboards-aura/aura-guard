@@ -58,6 +58,16 @@ aura **udowodni** stan bez korzenia (klient zamrożony, wygasły albo odpięty, 
 łańcucha albo bez limitu wieku), ostatni korzeń kończy życie od razu, także dla wywołań w locie.
 Koniec zadania odświeżania (panika) kończy proces strażnika.
 
+## Widok strażnika
+
+Pod swoim adresem strażnik odpowiada sam na `aura.guard.v1.Guard/View` (`aura-chain-sdk`), w każdym
+protokole, bez podpisu i bez przydziałów: chain-id aury i Mirrorboards, wysokość stanu aury, z którego
+ma bieżący korzeń, wysokość stanu Mirrorboards, który tym korzeniem czyta, i czas nagłówka tego
+korzenia. To jawne wysokości bez treści stanu, z pamięci strażnika: pytanie nie idzie do węzłów.
+Bez żywego korzenia odpowiedź to Unavailable z powodem. Ciało pytania ma najwyżej 64 bajty.
+`x` czeka na ten widok po zapisie wpisu, zamiast zgadywać opóźnienie strażnika. Usługa za
+strażnikiem nie może mieć typu `aura.guard.v1.Guard`: koperta z takim typem nie wstaje.
+
 ## Przebieg wywołania
 
 Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza nim przeszło.
@@ -163,7 +173,8 @@ uruchamia `axmx` i losuje token przy każdym `up`.
 
 - `src/quota.rs`: przydziały w locie (wywołania i bajty ciał) na tożsamość i dla strażnika.
 - `src/check.rs`: sprawdzenie dzwoniącego.
-- `src/guard.rs`: serwis `tower_service::Service` dla `korea::server::run_http`, przekazanie.
+- `src/guard.rs`: serwis `tower_service::Service` dla `korea::server::run_http`, przekazanie
+  i widok strażnika (`aura.guard.v1.Guard`).
 - `src/ledger.rs`: stan łańcucha Mirrorboards z kopii w aurze (cechy `Ledger` i `View`,
   `ProvenLedger` nad węzłem aury `AuraNode` i węzłem Mirrorboards `MirrorboardsNode`).
 - `src/nonces.rs`: pamięć nonce.

@@ -88,6 +88,10 @@ pub trait Ledger: Send + Sync + 'static {
 
     /// Widok na świeżym stanie łańcucha.
     fn view(&self) -> impl Future<Output = Result<Self::View, LedgerError>> + Send;
+
+    /// Na jakim stanie strażnik sprawdza teraz wywołania; błąd, gdy nie ma żywego korzenia.
+    /// Bez pytania węzłów: to, co strażnik już ma.
+    fn standing(&self) -> Result<Standing, LedgerError>;
 }
 
 impl<L: Ledger> Ledger for Arc<L> {
@@ -96,6 +100,26 @@ impl<L: Ledger> Ledger for Arc<L> {
     fn view(&self) -> impl Future<Output = Result<Self::View, LedgerError>> + Send {
         L::view(self)
     }
+
+    fn standing(&self) -> Result<Standing, LedgerError> {
+        L::standing(self)
+    }
+}
+
+/// Stan, na którym strażnik sprawdza wywołania: jawne wysokości i czas, bez treści stanu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    /// Chain-id aury instalacji.
+    pub installation: String,
+    /// Wysokość stanu aury (nagłówek − 1), z którego jest bieżący korzeń.
+    pub aura_height: u64,
+    /// Chain-id łańcucha Mirrorboards.
+    pub chain_id: String,
+    /// Wysokość stanu Mirrorboards, który strażnik czyta (nagłówek korzenia − 1): wpis z wysokości
+    /// h strażnik widzi, gdy ta wysokość jest nie mniejsza niż h.
+    pub mirrorboards_height: u64,
+    /// Czas nagłówka Mirrorboards korzenia, w nanosekundach od epoki Unix.
+    pub mirrorboards_time: u64,
 }
 
 /// Odczyty stanu łańcucha na jednej wysokości.
@@ -261,6 +285,8 @@ struct Snapshot {
     client_id: String,
     /// Wysokość nagłówka Mirrorboards; dowody są z wysokości o jeden niższej.
     height: u64,
+    /// Czas nagłówka Mirrorboards, w nanosekundach od epoki Unix.
+    time: u64,
     root: Vec<u8>,
     /// Koniec życia: wcześniejszy z czasów nagłówków aury i Mirrorboards + limit wieku.
     expires: Expiry,
@@ -523,6 +549,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             aura_height: header.height,
             client_id,
             height: root.revision_height,
+            time: root.timestamp,
             root: root.root,
             expires: Expiry::new(expires, now),
             reads: Mutex::new(HashMap::new()),
@@ -538,6 +565,18 @@ impl<A: Aura, M: Mirrorboards> Ledger for ProvenLedger<A, M> {
             snapshot: self.snapshot()?,
             mirrorboards: Arc::clone(&self.mirrorboards),
             clock: Arc::clone(&self.clock),
+        })
+    }
+
+    fn standing(&self) -> Result<Standing, LedgerError> {
+        let snapshot = self.snapshot()?;
+        // Obie wysokości nagłówków są co najmniej 2 (`fetch`, `pinned`).
+        Ok(Standing {
+            installation: self.installation.clone(),
+            aura_height: snapshot.aura_height - 1,
+            chain_id: self.chain_id.clone(),
+            mirrorboards_height: snapshot.height - 1,
+            mirrorboards_time: snapshot.time,
         })
     }
 }

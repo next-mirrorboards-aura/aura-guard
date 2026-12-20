@@ -8,6 +8,7 @@ use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use aura_chain_sdk::proto::aura::guard::v1::GUARD_SERVICE_NAME;
 use aura_guard::ledger::{AuraNode, MirrorboardsNode, ProvenLedger};
 use aura_guard::{
     BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, MAX_BODY_BYTES, Settings, nonces,
@@ -125,8 +126,14 @@ async fn main() -> ExitCode {
 }
 
 /// Limity koperty, których nie sprawdza sam typ pola: przydział tożsamości mieści się w limicie
-/// strażnika (przegląd K8), inaczej strażnik nie wstaje z jasnym błędem zamiast paniki.
+/// strażnika (przegląd K8), inaczej strażnik nie wstaje z jasnym błędem zamiast paniki. Usługa za
+/// strażnikiem nie jest usługą samego strażnika, której metody strażnik obsługuje sam.
 fn limits(envelope: &GuardEnvelope) -> Result<(), String> {
+    if envelope.service_type == GUARD_SERVICE_NAME {
+        return Err(format!(
+            "AURA_GUARD_SERVICE_TYPE is {GUARD_SERVICE_NAME}, the service of the guard itself"
+        ));
+    }
     if envelope.calls_per_identity > envelope.max_calls {
         return Err(format!(
             "AURA_GUARD_CALLS_PER_IDENTITY ({}) is greater than AURA_GUARD_MAX_CALLS ({})",
@@ -143,6 +150,10 @@ mod tests {
     use super::{GuardEnvelope, limits};
 
     fn envelope(max_calls: &str, calls_per_identity: &str) -> GuardEnvelope {
+        envelope_of("xboards.echo.v1.Echo", max_calls, calls_per_identity)
+    }
+
+    fn envelope_of(service_type: &str, max_calls: &str, calls_per_identity: &str) -> GuardEnvelope {
         GuardEnvelope::read(&Variables::from_pairs([
             ("AURA_GUARD_AURA", "127.0.0.1:9190"),
             ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
@@ -150,7 +161,7 @@ mod tests {
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
             ("AURA_GUARD_INSTALLATION", "aura-test"),
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
-            ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+            ("AURA_GUARD_SERVICE_TYPE", service_type),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
             ("AURA_GUARD_MAX_CALLS", max_calls),
             ("AURA_GUARD_CALLS_PER_IDENTITY", calls_per_identity),
@@ -188,6 +199,21 @@ mod tests {
                 "AURA_GUARD_CALLS_PER_IDENTITY (33) is greater than AURA_GUARD_MAX_CALLS (32)"
                     .to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn the_service_behind_the_guard_is_not_the_guard_itself() {
+        assert_eq!(
+            limits(&envelope_of("aura.guard.v1.Guard", "32", "32")),
+            Err(
+                "AURA_GUARD_SERVICE_TYPE is aura.guard.v1.Guard, the service of the guard itself"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            limits(&envelope_of("aura.guard.v1.Other", "32", "32")),
+            Ok(())
         );
     }
 }

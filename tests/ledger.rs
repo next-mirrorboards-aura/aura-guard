@@ -13,7 +13,7 @@ use aura_chain_sdk::header::Header;
 use aura_chain_sdk::mirrorlink;
 use aura_guard::ledger::{
     Aura, AuraNode, Clock, Expiry, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards,
-    ProvenLedger, View,
+    ProvenLedger, Standing, View,
 };
 use mirrorboards_chain_sdk::chain::Proven;
 use mirrorboards_chain_sdk::delegation::Revocation;
@@ -598,6 +598,36 @@ async fn a_view_stops_reading_once_its_header_passes_the_age_limit() {
     s.clock
         .advance(Duration::from_secs(10) + Duration::from_nanos(1));
     refused(view.identity_by_number(7).await, "passed the age limit");
+}
+
+/// Widok strażnika dla `x`: wysokości stanów (nagłówki − 1) i czas nagłówka Mirrorboards z ostatniego
+/// korzenia, bez pytania węzłów; bez żywego korzenia odmowa z tym samym powodem co widok wywołania.
+#[tokio::test]
+async fn the_standing_tells_the_heights_of_the_last_root() {
+    let s = setup(Duration::from_secs(5));
+    refused(s.ledger.standing(), "no root from aura yet");
+
+    s.refresh().await.unwrap();
+    let asked = s.aura.asked();
+    let aura_state = asked.last().unwrap().2;
+    assert_eq!(
+        s.ledger.standing().unwrap(),
+        Standing {
+            installation: INSTALLATION.to_owned(),
+            aura_height: u64::try_from(aura_state).unwrap(),
+            chain_id: CHAIN_ID.to_owned(),
+            mirrorboards_height: HEIGHT - 1,
+            mirrorboards_time: u64::try_from(ROOT_TIME).unwrap(),
+        }
+    );
+    assert_eq!((s.aura.headers(), s.node.asked().len()), (1, 0));
+
+    s.aura.to("higher");
+    s.refresh().await.unwrap();
+    assert_eq!(s.ledger.standing().unwrap().mirrorboards_height, HEIGHT + 2);
+
+    s.clock.advance(Duration::from_secs(MAX_AGE));
+    refused(s.ledger.standing(), "passed the age limit");
 }
 
 /// Wywołania nie pobierają korzenia: biorą ostatni, który pobrało odświeżanie.

@@ -3,6 +3,8 @@
 
 mod common;
 
+use aura_chain_sdk::proto::aura::guard::v1::{GuardClient, ViewRequest};
+use aura_guard::ledger::Standing;
 use common::*;
 use connectrpc::client::{ClientConfig, Http2Connection, HttpClient};
 use connectrpc::{ErrorCode, Protocol};
@@ -1336,4 +1338,96 @@ async fn a_root_that_passes_its_age_while_the_body_arrives_refuses_the_call() {
 
     guard.stop().await;
     echo.stop().await;
+}
+
+/// Widok strażnika czyta każdy, bez podpisu, w każdym protokole; strażnik bez korzenia odpowiada
+/// Unavailable, a o widok nie pyta węzłów.
+#[tokio::test(flavor = "multi_thread")]
+async fn anyone_reads_the_view_of_the_guard() {
+    let (chain, _echo, guard) = pair().await;
+    let client = |protocol| {
+        GuardClient::new(
+            HttpClient::plaintext(),
+            ClientConfig::new(guard.uri()).with_protocol(protocol),
+        )
+    };
+
+    let error = client(Protocol::Connect)
+        .view(ViewRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unavailable, "{error:?}");
+    assert!(
+        error
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains("the test chain has no root")),
+        "{error:?}"
+    );
+
+    chain.stand(Standing {
+        installation: INSTALLATION.to_owned(),
+        aura_height: 41,
+        chain_id: "mirrorboards-test".to_owned(),
+        mirrorboards_height: 17,
+        mirrorboards_time: 1_700_000_000_123_456_789,
+    });
+    let connection = Http2Connection::connect_plaintext(guard.uri())
+        .await
+        .unwrap()
+        .shared(2);
+    for protocol in [Protocol::Grpc, Protocol::GrpcWeb, Protocol::Connect] {
+        let view = if protocol == Protocol::Grpc {
+            GuardClient::new(
+                connection.clone(),
+                ClientConfig::new(guard.uri()).with_protocol(protocol),
+            )
+            .view(ViewRequest::default())
+            .await
+        } else {
+            client(protocol).view(ViewRequest::default()).await
+        }
+        .unwrap()
+        .into_owned();
+        assert_eq!(
+            (
+                view.installation.as_str(),
+                view.aura_height,
+                view.mirrorboards_chain_id.as_str(),
+                view.mirrorboards_height,
+                view.mirrorboards_time,
+            ),
+            (
+                INSTALLATION,
+                41,
+                "mirrorboards-test",
+                17,
+                1_700_000_000_123_456_789
+            ),
+            "{protocol:?}"
+        );
+    }
+    assert_eq!(chain.queries(), 0);
+}
+
+/// Pytanie o widok jest puste: dłuższe ciało strażnik odrzuca, zanim je przeczyta.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_takes_no_long_body() {
+    let (_chain, _echo, guard) = pair().await;
+    let answer = send_raw(
+        &guard,
+        "/aura.guard.v1.Guard/View",
+        "application/proto",
+        &[0; 1024],
+        &[],
+    )
+    .await;
+    let (code, message) = (answer.status, String::from_utf8_lossy(&answer.body));
+    assert_ne!(code, http::StatusCode::OK, "{message}");
+    assert_eq!(
+        answer.headers.get("content-type").unwrap(),
+        "application/json",
+        "{message}"
+    );
+    assert_eq!(answer.connect_error().0, "resource_exhausted", "{message}");
 }
