@@ -295,11 +295,17 @@ koniec okna i delegacji w trakcie ciała, limity wywołań w locie (129. obserwa
 --follow` dostaje szybką odmowę, a po zamknięciu jednego strumienia wywołanie przechodzi),
 limit ciał w locie, przydział nonce na tożsamość i kształt odmowy na drucie.
 
-Test na localnecie: usługa strażnika `mania/echo` na łańcuchu Mirrorboards (test ją zakłada,
-gdy jej nie ma, a `mania` jest wolna albo jego), losowy dzwoniący, delegacja klucza urządzenia,
+Test na localnecie: usługa strażnika `mania/echo` na łańcuchu Mirrorboards (test ją zakłada
+stałymi kluczami testowymi, gdy jej nie ma, a `mania` jest wolna albo jego), przypięta polityka
+ze zgodą dla każdego (bez niej strażnik odmawia każdego wywołania), losowy dzwoniący, delegacja klucza urządzenia,
 `Say` i `Watch` przez strażnika z dzwoniącym w echo, odmowy bez podpisu, z cudzym celem i po
 odwołaniu klucza. Nową tożsamość i odwołanie strażnik widzi, gdy ich blok dojdzie do kopii,
-więc test czeka na nie najwyżej 30 s. Odmowę przy nieświeżej kopii, gdy węzeł Mirrorboards
+więc test czeka na nie najwyżej 30 s. Politykę przypina tymi samymi funkcjami aura-chain-sdk co
+`x service pin` (`catalog::pin_content`, `catalog::sign_pin` kluczem tożsamości usługi,
+`Chain::service_proof`, `catalog::pin_message`) z losowego konta aury, które jest adminem polityki, a zasila je
+operator localnetu przez `akash`; potem czeka, aż widok strażnika czyta aurę ze stanu na
+wysokości bloku przypięcia albo wyższej. Zachowanie echo przy zmianach polityki sprawdza test `x`
+`echo_obeys_its_pinned_policy`. Odmowę przy nieświeżej kopii, gdy węzeł Mirrorboards
 działa, sprawdza e2e axmx (`mirrorlink_test.go`).
 
 ```
@@ -309,8 +315,11 @@ axmx localnet down
 ```
 
 Test idzie na własnym świeżym localnecie, jak każdy test localnetu: nie zależy od kolejności
-względem innych, a `mania`, którą zakłada stałym kluczem testowym, zostaje na jego localnecie.
+względem innych, a `mania` i `mania/echo`, które zakłada stałymi kluczami testowymi, zostają na
+jego localnecie.
 
 Na innych portach niż domyślne: `AXMX_E2E_PORTS=<pierwszy>-<ostatni>` (jeden zakres szesnastu
 portów, pierwsze dziesięć w kolejności flag `axmx localnet up`, jak w testach e2e axmx); test bierze
-z niego gRPC Mirrorboards (trzeci) i strażnika (siódmy).
+z niego gRPC Mirrorboards (trzeci), RPC (piąty) i gRPC (szósty) aury i strażnika (siódmy).
+Katalog localnetu (`akash` i keyring operatora): `AXMX_E2E_HOME` albo domyślny katalog
+`axmx localnet up`.

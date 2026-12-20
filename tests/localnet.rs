@@ -15,22 +15,31 @@
 //! Porty: domyślne porty `axmx localnet up`, albo `AXMX_E2E_PORTS` jak w testach e2e axmx
 //! (jeden zakres `pierwszy-ostatni` szesnastu portów, pierwsze dziesięć w kolejności flag `up`:
 //! mirrorboards P2P, RPC, gRPC, aura P2P, RPC, gRPC, strażnik, echo, API klastra, rejestr); test
-//! bierze z niego gRPC Mirrorboards i strażnika.
+//! bierze z niego gRPC Mirrorboards, RPC i gRPC aury i strażnika. Katalog localnetu (`akash`
+//! i keyring operatora aury, który zasila konto testu) to `AXMX_E2E_HOME` albo domyślny katalog
+//! `up`.
 //!
 //! Strażnik localnetu przyjmuje tylko cel `mania/echo` (`AURA_GUARD_SERVICE_IDENTITY` z `axmx`).
 //! Test używa jej, jeśli jest na łańcuchu jako echo tej instalacji; jeśli nie, zakłada `mania`
-//! stałym kluczem testowym i `mania/echo`. `mania` założona innym kluczem bez `mania/echo` to
-//! błąd testu. Dzwoniący i klucze są losowe, więc test można powtarzać na tym samym łańcuchu.
+//! i `mania/echo` stałymi kluczami testowymi. `mania` albo `mania/echo` z innym kluczem to błąd
+//! testu. Strażnik bez przypiętej polityki odmawia każdego wywołania (KP3), więc test przypina
+//! `mania/echo` politykę ze zgodą dla każdego tymi samymi funkcjami aura-chain-sdk co
+//! `x service pin`; admin polityki i nadawca to losowe konto aury zasilone przez operatora.
+//! Dzwoniący i klucze są losowe, a przypięcie bierze następny licznik, więc test można powtarzać
+//! na tym samym łańcuchu.
 
 mod common;
 
 use std::time::Duration;
 
+use aura_chain_sdk::catalog;
+use aura_chain_sdk::chain::{Chain as AuraChain, ChainError as AuraError};
 use buffa_types::google::protobuf::Timestamp;
 use common::{ECHO, Signing, public};
 use connectrpc::client::{ClientConfig, Http2Connection, HttpClient, SharedHttp2Connection};
 use connectrpc::{ErrorCode, Protocol};
 use mirrorboards_chain_sdk::chain::Chain;
+use mirrorboards_chain_sdk::chain::ChainError;
 use mirrorboards_chain_sdk::delegation;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
@@ -47,6 +56,9 @@ const NAMESPACE: &str = "mania";
 const SERVICE: &str = "mania/echo";
 /// Klucz `mania`, gdy zakłada ją ten test; tylko do testów na localnecie.
 const NAMESPACE_KEY: [u8; 32] = [0x6d; 32];
+/// Klucz tożsamości `mania/echo`, gdy zakłada ją ten test: podpisuje przypięcie polityki; tylko
+/// do testów na localnecie.
+const SERVICE_KEY: [u8; 32] = [0x65; 32];
 /// Najdłużej od bloku z transakcją do chwili, gdy strażnik widzi jej skutek: updater kopii co
 /// 3 s, następny blok Mirrorboards i odświeżanie korzenia strażnika co 3 s, z dużym zapasem.
 const COPY_PATIENCE: Duration = Duration::from_secs(30);
@@ -60,9 +72,15 @@ fn transient(error: &connectrpc::ConnectError) {
     );
 }
 
-/// Adresy gRPC łańcucha Mirrorboards i strażnika: z `AXMX_E2E_PORTS` albo domyślne.
+/// Adresy gRPC łańcucha Mirrorboards i strażnika.
 fn addresses() -> (http::Uri, http::Uri) {
-    let (chain, guard) = match std::env::var("AXMX_E2E_PORTS") {
+    let uri = |port: u16| format!("http://127.0.0.1:{port}").parse().unwrap();
+    (uri(port(2, 9090)), uri(port(6, 8090)))
+}
+
+/// Port numer `index` w kolejności flag `axmx localnet up`: z `AXMX_E2E_PORTS` albo `default`.
+fn port(index: u16, default: u16) -> u16 {
+    match std::env::var("AXMX_E2E_PORTS") {
         Ok(range) => {
             let (first, last) = range
                 .split_once('-')
@@ -70,12 +88,10 @@ fn addresses() -> (http::Uri, http::Uri) {
             let first: u16 = first.parse().expect("AXMX_E2E_PORTS starts with a port");
             let last: u16 = last.parse().expect("AXMX_E2E_PORTS ends with a port");
             assert_eq!(last - first + 1, 16, "AXMX_E2E_PORTS has exactly 16 ports");
-            (first + 2, first + 6)
+            first + index
         }
-        Err(_) => (9090, 8090),
-    };
-    let uri = |port: u16| format!("http://127.0.0.1:{port}").parse().unwrap();
-    (uri(chain), uri(guard))
+        Err(_) => default,
+    }
 }
 
 fn random_key() -> [u8; 32] {
@@ -164,6 +180,7 @@ fn say(text: &str) -> SayRequest {
 async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
     let chain = chain().await;
     ensure_service(&chain).await;
+    pin_allow_anyone(&chain).await;
 
     let identity_key = random_key();
     let device = random_key();
@@ -331,6 +348,12 @@ async fn ensure_service(chain: &Chain<SharedHttp2Connection>) {
             is_echo_here(&service),
             "{SERVICE} is on the chain, but not as echo of {INSTALLATION}"
         );
+        assert_eq!(
+            service.key,
+            public(&SERVICE_KEY),
+            "{SERVICE} belongs to another key, so this test cannot pin its policy: start a fresh \
+             localnet"
+        );
         return;
     }
 
@@ -362,7 +385,7 @@ async fn ensure_service(chain: &Chain<SharedHttp2Connection>) {
             signer: signer.clone(),
             owner: NAMESPACE.to_owned(),
             label: "echo".to_owned(),
-            key: public(&random_key()),
+            key: public(&SERVICE_KEY),
             ..Default::default()
         }),
     )
@@ -395,4 +418,278 @@ async fn ensure_service(chain: &Chain<SharedHttp2Connection>) {
         .unwrap()
         .expect("the service is on the chain");
     assert!(is_echo_here(&service));
+}
+
+/// Katalog localnetu: `AXMX_E2E_HOME` albo domyślny katalog `axmx localnet up`.
+fn localnet_home() -> std::path::PathBuf {
+    if let Some(home) = std::env::var_os("AXMX_E2E_HOME") {
+        return home.into();
+    }
+    std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".local/state")
+        })
+        .join("axmx/localnet")
+}
+
+async fn aura() -> AuraChain<SharedHttp2Connection> {
+    let uri: http::Uri = format!("http://127.0.0.1:{}", port(5, 9190))
+        .parse()
+        .unwrap();
+    let connection = Http2Connection::connect_plaintext(uri.clone())
+        .await
+        .expect("localnet aura gRPC answers")
+        .shared(4);
+    AuraChain::new(
+        connection,
+        ClientConfig::new(uri).with_protocol(Protocol::Grpc),
+    )
+}
+
+/// Czeka, aż transakcja `hash` aury wejdzie do bloku, i zwraca jego wysokość albo odmowę.
+async fn aura_block(aura: &AuraChain<SharedHttp2Connection>, hash: &str) -> Result<i64, AuraError> {
+    for _ in 0..120 {
+        if let Some(included) = aura.included(hash).await? {
+            return Ok(included.height);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    panic!("the aura transaction {hash} is not in a block after 30 s");
+}
+
+/// Reguła gazu transakcji aury: limit symulacji i limit z gazu symulacji.
+struct Gas {
+    simulation: u64,
+    limit: fn(u64) -> Option<u64>,
+}
+
+/// Gaz przypięcia: ta sama reguła co w `x service pin`.
+const PIN_GAS: Gas = Gas {
+    simulation: catalog::PIN_MAX_GAS,
+    limit: catalog::pin_gas_limit,
+};
+
+/// Gaz transakcji polityk testu (mała polityka): symulacja razy 1,5.
+const POLICY_GAS: Gas = Gas {
+    simulation: 1_000_000,
+    limit: |simulated| simulated.checked_mul(3).map(|gas| gas / 2),
+};
+
+/// Wysyła na aurę transakcję z wiadomością `message` z konta klucza `private`: symulacja, gaz
+/// według `gas`, podpis i blok; zwraca wysokość bloku albo odmowę łańcucha.
+async fn aura_send(
+    aura: &AuraChain<SharedHttp2Connection>,
+    private: &[u8; 32],
+    message: buffa_types::google::protobuf::Any,
+    gas: &Gas,
+) -> Result<i64, AuraError> {
+    let key = public(private);
+    let account = aura
+        .account(&aura_chain_sdk::account::of_key(&key).unwrap())
+        .await?
+        .expect("the operator funded the aura account");
+    let prepare = |gas_limit| {
+        tx::prepare(
+            INSTALLATION,
+            vec![message.clone()],
+            tx::Signer {
+                public_key: &key,
+                account_number: account.number,
+                sequence: account.sequence,
+            },
+            gas_limit,
+        )
+    };
+    let simulated = aura
+        .simulate(prepare(gas.simulation).with_signature(&[0; 64]))
+        .await?;
+    let gas_limit = (gas.limit)(simulated).expect("the gas of the transaction");
+    let hash = aura
+        .broadcast(prepare(gas_limit).sign(private).unwrap())
+        .await?;
+    aura_block(aura, &hash).await
+}
+
+/// Przypina `mania/echo` nową politykę przestrzeni `mania` ze zgodą dla każdego na każdą akcję,
+/// tymi samymi funkcjami aura-chain-sdk co `x service pin` (treść, podpis kluczem tożsamości
+/// usługi, dowód z najnowszego korzenia, wiadomość), i czeka, aż strażnik czyta aurę ze stanu na
+/// wysokości bloku przypięcia albo wyższej. Konto aury jest losowe: zasila je operator localnetu przez `akash`.
+async fn pin_allow_anyone(chain: &Chain<SharedHttp2Connection>) {
+    use aura_chain_sdk::proto::aura::guard::v1::{GuardClient, ViewRequest};
+    use aura_chain_sdk::proto::aura::policy::v1::{MsgCreatePolicyRequest, MsgWritePolicyRequest};
+    use aura_policy::proto::aura::policy::v1::__buffa::oneof::rule::Who;
+    use aura_policy::proto::aura::policy::v1::__buffa::oneof::what::Call;
+    use aura_policy::proto::aura::policy::v1::{ActionPolicy, All, Effect, Rule, What};
+    use buffa::Message as _;
+
+    let aura = aura().await;
+    let service = chain.identity(SERVICE).await.unwrap().unwrap();
+    let admin_key = random_key();
+    let admin = aura_chain_sdk::account::of_key(&public(&admin_key)).unwrap();
+
+    // Operator zasila konto; wyjście `akash` nie trafia do logu testu poza odmową.
+    let home = localnet_home();
+    let sent = std::process::Command::new(home.join("bin/akash"))
+        .args(["tx", "bank", "send", "operator", &admin, "10000000uakt"])
+        .args(["--from", "operator", "--chain-id", INSTALLATION])
+        .args(["--node", &format!("tcp://127.0.0.1:{}", port(4, 26757))])
+        .args([
+            "--gas",
+            "auto",
+            "--gas-adjustment",
+            "1.5",
+            "--gas-prices",
+            "0uakt",
+        ])
+        .args([
+            "--keyring-backend",
+            "test",
+            "--yes",
+            "--output",
+            "json",
+            "--home",
+        ])
+        .arg(home.join("aura/home"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("akash runs");
+    assert!(
+        sent.status.success(),
+        "akash tx bank send: {}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let answer: serde_json::Value = serde_json::from_slice(&sent.stdout).unwrap();
+    assert_eq!(answer["code"], 0, "akash tx bank send refused");
+    aura_block(&aura, answer["txhash"].as_str().unwrap())
+        .await
+        .unwrap();
+
+    aura_send(
+        &aura,
+        &admin_key,
+        tx::message(&MsgCreatePolicyRequest {
+            signer: admin.clone(),
+            owner: service.owner,
+            ..Default::default()
+        }),
+        &POLICY_GAS,
+    )
+    .await
+    .unwrap();
+    let mut id = 1;
+    loop {
+        let head = aura
+            .policy_head(id)
+            .await
+            .unwrap()
+            .expect("the policy of the test account");
+        if head.admin == admin {
+            break;
+        }
+        id += 1;
+    }
+    let policy = ActionPolicy {
+        id,
+        owner: service.owner,
+        version: 1,
+        rules: vec![Rule {
+            effect: Effect::EFFECT_ALLOW.into(),
+            who: Some(Who::Anyone(Box::default())),
+            what: What {
+                call: Some(Call::CallAll(Box::<All>::default())),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+    .encode_to_vec();
+    aura_policy::Policy::decode(&policy).expect("the test writes a readable policy");
+    aura_send(
+        &aura,
+        &admin_key,
+        tx::message(&MsgWritePolicyRequest {
+            signer: admin.clone(),
+            id,
+            expected_version: 0,
+            policy,
+            ..Default::default()
+        }),
+        &POLICY_GAS,
+    )
+    .await
+    .unwrap();
+
+    let accepted = aura
+        .pin(service.number)
+        .await
+        .unwrap()
+        .map_or(0, |pin| pin.sequence);
+    let content = catalog::pin_content(
+        INSTALLATION,
+        CHAIN_ID,
+        service.number,
+        id,
+        accepted,
+        u64::try_from(common::now().seconds).unwrap() + 600,
+        &admin,
+    );
+    let signature = catalog::sign_pin(&content, &SERVICE_KEY).unwrap();
+    // Nowy nagłówek co kilka sekund może unieważnić dowód przed blokiem: jak `x`, najwyżej trzy
+    // próby z nowym dowodem.
+    let mut attempt = 1;
+    let block = loop {
+        let mut waited = Duration::ZERO;
+        let proof = loop {
+            if let Some(proof) = aura
+                .service_proof(chain, service.number, &service.key)
+                .await
+                .unwrap()
+            {
+                break proof;
+            }
+            assert!(
+                waited < COPY_PATIENCE,
+                "the latest root of mirrorlink does not show {SERVICE} with its key after \
+                 {COPY_PATIENCE:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            waited += Duration::from_millis(500);
+        };
+        let message = catalog::pin_message(&admin, service.number, &content, &signature, proof);
+        match aura_send(&aura, &admin_key, message, &PIN_GAS).await {
+            Ok(block) => break block,
+            Err(AuraError::Node(ChainError::Refused {
+                codespace, code, ..
+            })) if codespace == catalog::CODESPACE
+                && code == catalog::STALE_IDENTITY_PROOF
+                && attempt < 3 =>
+            {
+                attempt += 1;
+            }
+            Err(error) => panic!("the pin: {error}"),
+        }
+    };
+    let block = u64::try_from(block).unwrap();
+
+    let guard = GuardClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(addresses().1).with_protocol(Protocol::Connect),
+    );
+    let mut waited = Duration::ZERO;
+    loop {
+        if let Ok(view) = guard.view(ViewRequest::default()).await
+            && view.into_owned().aura_height >= block
+        {
+            return;
+        }
+        assert!(
+            waited < COPY_PATIENCE,
+            "the guard does not read the aura state after the block {block} of the pin"
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        waited += Duration::from_secs(1);
+    }
 }
