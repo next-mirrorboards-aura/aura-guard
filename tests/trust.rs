@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
+use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::light::Checkpoint;
 use aura_chain_testing::blocks::{Chain, checkpoint, corrupt, validators};
 use aura_chain_testing::node::Node;
@@ -18,8 +19,8 @@ use aura_chain_testing::vectors::staking;
 use aura_guard::clock::Clock;
 use aura_guard::state::{StateDir, StateKey};
 use aura_guard::trust::{
-    Follower, Following, Header, Latest, MAX_TRUST_FILE_BYTES, Params, SAVE_STEP, TRUST_FILE,
-    TRUST_LABEL, TrustError,
+    Follower, Following, Header, Latest, MAX_TRUST_FILE_BYTES, Owner, Params, SAVE_STEP,
+    TRUST_FILE, TRUST_LABEL, TrustError,
 };
 use hmac::{Hmac, Mac as _};
 use mirrorboards_chain_sdk::proof::Proven;
@@ -31,6 +32,7 @@ use tendermint_testgen::Validator;
 
 const CHAIN: &str = "aura-guard-test";
 const SERVICE: &str = "mania/echo";
+const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
 /// Czas bloku 1 w sekundach od epoki; kolejne bloki co 5 s.
 const START: i64 = 1_800_000_000;
 const DAY: i64 = 24 * 60 * 60;
@@ -208,8 +210,11 @@ impl Test {
         let follower = Follower::new(
             &self.node,
             self.staked.clone(),
-            CHAIN.to_owned(),
-            SERVICE.to_owned(),
+            Owner {
+                installation: CHAIN.to_owned(),
+                service_identity: SERVICE.to_owned(),
+                lease: Lease::parse(LEASE).unwrap(),
+            },
             Following {
                 checkpoint,
                 refresh: REFRESH,
@@ -270,6 +275,7 @@ impl Test {
         json!({
             "installation": CHAIN,
             "service_identity": SERVICE,
+            "lease": LEASE,
             "checkpoint": point(checkpoint),
             "block": block,
             "params": {
@@ -721,8 +727,8 @@ async fn a_trust_state_without_a_valid_tag_is_skipped() {
     retagged[TRUST_LABEL.len()] ^= 1;
     let mut unknown = state.clone();
     unknown["note"] = json!("x");
-    let mut v1 = sealed(&t.key, &state);
-    v1[TRUST_LABEL.len() - 2] = b'1';
+    let mut v2 = sealed(&t.key, &state);
+    v2[TRUST_LABEL.len() - 2] = b'2';
     let old = serde_json::to_vec(&json!({
         "installation": CHAIN,
         "height": 3,
@@ -738,7 +744,7 @@ async fn a_trust_state_without_a_valid_tag_is_skipped() {
         ("another key", sealed(&[0xa5; 32], &state)),
         ("a changed state", flipped),
         ("a changed tag", retagged),
-        ("another version", v1),
+        ("another version", v2),
         ("the format before the tag", old),
         ("a label only", TRUST_LABEL.to_vec()),
         ("a short tag", [TRUST_LABEL, &[0; 31]].concat()),
@@ -830,6 +836,25 @@ async fn the_trust_state_of_the_guard_of_another_service_is_not_used() {
     })
     .await;
     assert_eq!(t.file()["service_identity"], SERVICE);
+}
+#[tokio::test(start_paused = true)]
+async fn the_trust_state_of_the_guard_of_another_lease_is_not_used() {
+    let root = staking(DAYS_21).root;
+    let t = Test::new(chain(1..=5, &root), 5, DAYS_21);
+    let others = validators(&["x", "y", "z"]);
+    let mut state = t.state(
+        &block(5, &others, &others, &others, &root),
+        &t.checkpoint(4),
+    );
+    state["lease"] = json!(LEASE.replace("/1/1/1/", "/2/1/1/"));
+    t.write_file(&state);
+    let (follower, mut latest) = t.follower(t.checkpoint(4));
+    with(follower, async {
+        assert_eq!(until(&mut latest, trusted).await, Ok(t.header(4)));
+        reach(&mut latest, 5).await;
+    })
+    .await;
+    assert_eq!(t.file()["lease"], LEASE);
 }
 #[tokio::test(start_paused = true)]
 async fn a_new_validator_set_is_saved_at_once() {

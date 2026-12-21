@@ -34,6 +34,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::comet::{CometError, Fetch, Source};
 use aura_chain_sdk::light::{
     self, Checkpoint, LightError, MAX_VALIDATORS, STAKING_PARAMS_KEY, STAKING_STORE, TrustPeriod,
@@ -55,7 +56,20 @@ pub const TRUST_FILE: &str = "trust.state";
 
 /// Początek pliku stanu zaufania i zarazem początek treści pod tagiem: wersja formatu. Plik
 /// innej wersji nie ma ważnego tagu, więc strażnik go pomija.
-pub const TRUST_LABEL: &[u8] = b"aura-guard trust state v2\0";
+pub const TRUST_LABEL: &[u8] = b"aura-guard trust state v3\0";
+
+/// Strażnik, do którego należy stan zaufania: instalacja (chain-id aury), usługa i najem komórki.
+/// Wszystkie trzy leżą pod tagiem pliku, więc stan strażnika jednej usługi albo jednego najmu nie
+/// przejdzie za stan innego z tym samym kluczem stanu (L3 przeglądu planu K17 S3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    /// Chain-id aury instalacji.
+    pub installation: String,
+    /// Pełna nazwa tożsamości usługi za strażnikiem.
+    pub service_identity: String,
+    /// Najem komórki strażnika.
+    pub lease: Lease,
+}
 
 /// Najwięcej bajtów jednego walidatora w JSON zbioru zapisanego bloku: adres, klucz z typem, moc
 /// do 19 cyfr i priorytet do 20 znaków (193 bajty przy mocy z 15 cyframi w teście największego
@@ -201,15 +215,15 @@ struct Accepted {
     params: Proven,
 }
 
-/// Stan zaufania pod tagiem pliku [`TRUST_FILE`]: instalacja i usługa strażnika, punkt z koperty,
-/// od którego strażnik zszedł, i ostatni zapisany zaufany blok z dowodem parametrów staking na
-/// wysokości o jeden niższej. Usługa pod tagiem sprawia, że stan strażnika jednej usługi nie
-/// przejdzie za stan strażnika innej z tym samym kluczem stanu (najem dojdzie w K17).
+/// Stan zaufania pod tagiem pliku [`TRUST_FILE`]: strażnik, do którego należy ([`Owner`];
+/// najem tekstem `owner/dseq/gseq/oseq/provider`), punkt z koperty, od którego strażnik zszedł,
+/// i ostatni zapisany zaufany blok z dowodem parametrów staking na wysokości o jeden niższej.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     installation: String,
     service_identity: String,
+    lease: String,
     checkpoint: Point,
     block: LightBlock,
     params: SavedProof,
@@ -360,8 +374,7 @@ type Mark = (u64, tendermint::Hash);
 pub struct Follower<F, P> {
     source: Source<F>,
     params: P,
-    installation: String,
-    service_identity: String,
+    owner: Owner,
     following: Following,
     state: Arc<StateDir>,
     clock: Clock,
@@ -380,23 +393,21 @@ impl<F, P> std::fmt::Debug for Follower<F, P> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("Follower")
-            .field("installation", &self.installation)
+            .field("owner", &self.owner)
             .field("following", &self.following)
             .finish_non_exhaustive()
     }
 }
 
 impl<F: Fetch, P: Params> Follower<F, P> {
-    /// Lekki klient instalacji `installation` (chain-id aury) strażnika usługi `service_identity`
-    /// z nagłówkami od `fetch` (CometBFT RPC węzła aury, w produkcji `comet::HttpFetch`),
-    /// parametrami od `params`, stanem w `state` pod kluczem `key` i zegarem `clock`, który oddaje
-    /// nagłówki do `latest`.
+    /// Lekki klient strażnika `owner` z nagłówkami od `fetch` (CometBFT RPC węzła aury,
+    /// w produkcji `comet::HttpFetch`), parametrami od `params`, stanem w `state` pod kluczem `key`
+    /// i zegarem `clock`, który oddaje nagłówki do `latest`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         fetch: F,
         params: P,
-        installation: String,
-        service_identity: String,
+        owner: Owner,
         following: Following,
         state: Arc<StateDir>,
         key: StateKey,
@@ -406,8 +417,7 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         Self {
             source: Source::new(fetch),
             params,
-            installation,
-            service_identity,
+            owner,
             following,
             state,
             clock,
@@ -619,7 +629,12 @@ impl<F: Fetch, P: Params> Follower<F, P> {
             reason: format!("its staking params: {error}"),
             expired: false,
         })?;
-        match light::restore(&self.installation, saved.block.clone(), period, self.now()) {
+        match light::restore(
+            &self.owner.installation,
+            saved.block.clone(),
+            period,
+            self.now(),
+        ) {
             Ok(trusted) => Ok(Accepted {
                 trusted,
                 period,
@@ -689,17 +704,24 @@ impl<F: Fetch, P: Params> Follower<F, P> {
                 return Ok(None);
             }
         };
-        if saved.installation != self.installation {
+        if saved.installation != self.owner.installation {
             tracing::warn!(
                 saved = saved.installation,
                 "the trust state is of another installation; the guard does not use it"
             );
             return Ok(None);
         }
-        if saved.service_identity != self.service_identity {
+        if saved.service_identity != self.owner.service_identity {
             tracing::error!(
                 saved = saved.service_identity,
                 "the trust state is of the guard of another service; the guard enters at its checkpoint"
+            );
+            return Ok(None);
+        }
+        if saved.lease != self.owner.lease.to_string() {
+            tracing::error!(
+                saved = saved.lease,
+                "the trust state is of the guard of another lease; the guard enters at its checkpoint"
             );
             return Ok(None);
         }
@@ -730,8 +752,9 @@ impl<F: Fetch, P: Params> Follower<F, P> {
             return saved;
         }
         let state = Saved {
-            installation: self.installation.clone(),
-            service_identity: self.service_identity.clone(),
+            installation: self.owner.installation.clone(),
+            service_identity: self.owner.service_identity.clone(),
+            lease: self.owner.lease.to_string(),
             checkpoint: Point::of(&self.following.checkpoint),
             block: accepted.trusted.block().clone(),
             params: SavedProof::from(&accepted.params),
@@ -900,6 +923,15 @@ mod tests {
             installation: "a".repeat(50),
             // Najdłuższa nazwa usługi (FW-101): dwie etykiety po 32 znaki.
             service_identity: format!("{}/{}", "a".repeat(32), "a".repeat(32)),
+            // Najdłuższy najem: adresy po 255 znaków i największe numery.
+            lease: format!(
+                "{}/{}/{}/{}/{}",
+                "a".repeat(255),
+                u64::MAX,
+                u32::MAX,
+                u32::MAX,
+                "a".repeat(255)
+            ),
             checkpoint: Point {
                 height: i64::MAX as u64,
                 hash: [0xff; 32],

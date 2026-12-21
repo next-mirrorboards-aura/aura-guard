@@ -1,12 +1,14 @@
 //! Życie strażnika (plan K17 S3): od dostawy sekretów przez start do obsługi wywołań.
 //!
-//! 1. [`Stage::AwaitingSecrets`]: strażnik czeka na pakiet sekretów, który otworzyła komórka
-//!    (`aura_chain_sdk::secrets::open_in_cell`), z jednym sekretem [`STATE_KEY_SECRET`]. Pakiet
-//!    podpisany później niż teraz na zegarze strażnika plus [`CLOCK_LAG`] to odmowa dostawy
-//!    (FW-309); pakiet bez
-//!    klucza stanu albo z czymś więcej też. Odmowa wraca do komórki, a strażnik czeka dalej.
+//! 1. [`Stage::AwaitingSecrets`]: strażnik czeka na klucz stanu z pakietu sekretów, który
+//!    otworzyła komórka (`serve`: `open_in_cell` i `Delivered::into_state_key` z SDK; strażnik
+//!    nie trzyma klucza HPKE ani nie widzi pakietu, FW-183). Pakiet podpisany później niż teraz
+//!    na zegarze strażnika plus [`CLOCK_LAG`] to odmowa dostawy (FW-309). Odmowa wraca do
+//!    komórki, a strażnik czeka dalej.
 //! 2. Przyjęcie: zegar strażnika dostaje dolną granicę z czasu podpisu pakietu ([`crate::clock`]),
 //!    a każda następna dostawa dostaje odpowiedź „już mam klucz” (jeden klucz na życie procesu).
+//!    Przyjęcie i „już mam klucz” niosą dowód trzymania klucza stanu dla klucza HPKE tej dostawy
+//!    (`aura_chain_sdk::secrets::held_proof`), który nadawca sprawdza swoim kluczem stanu.
 //! 3. [`Stage::Starting`]: lekki klient aury biegnie z kluczem stanu, a ledger odświeża korzeń.
 //!    Strażnik przechodzi dalej, gdy zaufany nagłówek aury ma co najmniej wysokość z pakietu
 //!    (FW-309): stary pakiet nie cofa strażnika do aury sprzed swojego podpisu.
@@ -25,8 +27,9 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use aura_chain_sdk::cell::report_data::HPKE_KEY_BYTES;
 use aura_chain_sdk::comet::HttpFetch;
-use aura_chain_sdk::secrets::Delivered;
+use aura_chain_sdk::secrets::DeliveredKey;
 use korea::caller::GuardToken;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -36,7 +39,7 @@ use crate::ledger::{AuraNode, MirrorboardsNode, ProvenLedger, Serving};
 use crate::ratchet::Ratchet;
 use crate::stage::Stage;
 use crate::state::{StateDir, StateKey};
-use crate::trust::{Follower, Following, Header, ParamsNode, TrustError};
+use crate::trust::{Follower, Following, Header, Owner, ParamsNode, TrustError};
 use crate::{BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Settings, nonces};
 
 /// Najwięcej, o ile zegar strażnika może być wcześniejszy niż podpisany czas pakietu (FW-309):
@@ -46,26 +49,34 @@ use crate::{BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Settings, nonc
 /// kodu S3).
 pub const CLOCK_LAG: Duration = Duration::from_secs(120);
 
-/// Nazwa jedynego sekretu strażnika: klucz stanu (FW-302), dokładnie 32 bajty.
-pub const STATE_KEY_SECRET: &str = "state-key";
-
-/// Dostawa sekretów: otwarty pakiet i miejsce na odpowiedź dla komórki.
+/// Dostawa sekretów: klucz stanu z pakietu, który otworzyła komórka, klucz HPKE, którym go
+/// otworzyła, i miejsce na odpowiedź dla komórki.
 #[derive(Debug)]
 pub struct Delivery {
-    /// Pakiet otwarty przez komórkę.
-    pub delivered: Delivered,
+    /// Klucz stanu z pakietu i warunki pakietu.
+    pub key: DeliveredKey,
+    /// Klucz HPKE komórki, dla którego nadawca zapieczętował pakiet: wiąże dowód trzymania
+    /// klucza z tą dostawą.
+    pub hpke: [u8; HPKE_KEY_BYTES],
     /// Odpowiedź strażnika.
     pub answer: oneshot::Sender<Result<Accepted, DeliveryRefused>>,
 }
 
-/// Dostawa przyjęta.
+/// Dostawa przyjęta, z dowodem trzymania klucza stanu dla klucza HPKE dostawy
+/// (`aura_chain_sdk::secrets::held_proof`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accepted {
     /// Ten pakiet dał strażnikowi klucz stanu.
-    Now,
+    Now {
+        /// Dowód trzymania klucza stanu.
+        held: [u8; 32],
+    },
     /// Strażnik już ma klucz stanu z wcześniejszego pakietu, obsługuje i tego nie bierze; nadawca
-    /// nie musi wysyłać dalej (L1).
-    AlreadyHeld,
+    /// nie musi wysyłać dalej (L1), gdy dowód zgadza się z jego kluczem stanu.
+    AlreadyHeld {
+        /// Dowód trzymania klucza stanu.
+        held: [u8; 32],
+    },
 }
 
 /// Odmowa dostawy: strażnik czeka na następną.
@@ -80,15 +91,6 @@ pub enum DeliveryRefused {
         issued_at: u64,
         /// Zegar strażnika, sekundy Unix.
         now: u64,
-    },
-    /// Pakiet nie niesie dokładnie jednego sekretu [`STATE_KEY_SECRET`] o 32 bajtach. Odmowa
-    /// podaje nazwy, nigdy wartości.
-    #[error(
-        "the package must hold exactly one secret {STATE_KEY_SECRET} of 32 bytes; it holds {names:?}"
-    )]
-    NotAStateKey {
-        /// Nazwy sekretów pakietu.
-        names: Vec<String>,
     },
     /// Strażnik ma już klucz stanu z wcześniejszego pakietu, ale nie obsługuje (L1 przeglądu
     /// S3): pakiet z wysokością, której aura nie osiąga, nie wisi jako sukces. Nowy klucz to nowy
@@ -146,6 +148,12 @@ pub struct Started {
     pub guard: NodeGuard,
     /// Życie strażnika ([`live`]): kończy się tylko awarią.
     pub life: Pin<Box<dyn Future<Output = Ended> + Send>>,
+    /// Stan strażnika, który komórka wypycha do `serve` (gotowość i `/info`).
+    pub stage: watch::Receiver<Stage>,
+    /// Czy strażnik obsługuje ([`Stage::Serving`]): gotowość sondy zdrowia
+    /// (`korea::server::Server::ready_when`, N5 przeglądu kodu S3). Idzie za stanem, dopóki
+    /// biegnie `life`.
+    pub serving: watch::Receiver<bool>,
 }
 
 impl std::fmt::Debug for Started {
@@ -165,6 +173,9 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         guard: envelope,
         checkpoint,
         token_file,
+        lease,
+        sender: _,
+        config_hash: _,
     } = config;
     let uri = |address: SocketAddr| -> http::Uri {
         format!("http://{address}")
@@ -209,8 +220,11 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
     let nodes = Nodes {
         rpc: envelope.aura_rpc,
         aura: uri(envelope.aura),
-        installation: settings.installation.clone(),
-        service_identity: settings.service_identity.clone(),
+        owner: Owner {
+            installation: settings.installation.clone(),
+            service_identity: settings.service_identity.clone(),
+            lease,
+        },
         following: Following {
             checkpoint,
             refresh: envelope.root_refresh.get(),
@@ -224,21 +238,44 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         settings,
         ledger,
         uri(envelope.service),
-        stage_seen,
+        stage_seen.clone(),
         clock.as_clock(),
     );
+    let (serving, serving_seen) = watch::channel(false);
+    let following = follow_serving(stage_seen.clone(), serving);
+    let life = live(deliveries, stage, clock, latest, token_file, nodes);
     Ok(Started {
         guard,
-        life: Box::pin(live(deliveries, stage, clock, latest, token_file, nodes)),
+        life: Box::pin(async move {
+            tokio::select! {
+                ended = life => ended,
+                never = following => match never {},
+            }
+        }),
+        stage: stage_seen,
+        serving: serving_seen,
     })
+}
+
+/// Pisze do `serving`, czy `stage` to [`Stage::Serving`]; po końcu stanu czeka bez końca.
+pub async fn follow_serving(
+    mut stage: watch::Receiver<Stage>,
+    serving: watch::Sender<bool>,
+) -> Infallible {
+    loop {
+        let now = matches!(*stage.borrow_and_update(), Stage::Serving { .. });
+        serving.send_if_modified(|was| std::mem::replace(was, now) != now);
+        if stage.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
 }
 
 /// Lekki klient i ledger na węzłach z konfiguracji.
 struct Nodes {
     rpc: SocketAddr,
     aura: http::Uri,
-    installation: String,
-    service_identity: String,
+    owner: Owner,
     following: Following,
     chain_timeout: Duration,
     state: Arc<StateDir>,
@@ -255,8 +292,7 @@ impl Start for Nodes {
         let Self {
             rpc,
             aura,
-            installation,
-            service_identity,
+            owner,
             following,
             chain_timeout,
             state,
@@ -277,8 +313,7 @@ impl Start for Nodes {
                         Follower::new(
                             HttpFetch::new(rpc, chain_timeout),
                             ParamsNode::new(aura),
-                            installation,
-                            service_identity,
+                            owner,
                             following,
                             state,
                             key,
@@ -327,17 +362,19 @@ pub async fn live<S: Start>(
     start: S,
 ) -> Ended {
     stage.send_replace(Stage::AwaitingSecrets);
-    let (key, min_height) = loop {
-        let Some(Delivery { delivered, answer }) = deliveries.recv().await else {
+    let (key, held, min_height) = loop {
+        let Some(Delivery { key, hpke, answer }) = deliveries.recv().await else {
             stage.send_replace(Stage::Refusing {
                 reason: "the cell closed the delivery of secrets before any came".to_owned(),
             });
             return std::future::pending().await;
         };
-        match accept(&delivered, &clock) {
-            Ok(key) => {
-                let _answered = answer.send(Ok(Accepted::Now));
-                break (key, delivered.min_height);
+        match accept(&key, &clock) {
+            Ok((state_key, held)) => {
+                let _answered = answer.send(Ok(Accepted::Now {
+                    held: held.held(&hpke),
+                }));
+                break (state_key, held, key.min_height);
             }
             Err(refused) => {
                 tracing::warn!(%refused, "the guard refused a delivery of secrets");
@@ -353,7 +390,7 @@ pub async fn live<S: Start>(
     let Running { light, refresh } = start.start(key, clock.as_clock(), latest);
     let mut light = light;
     let mut refresh = refresh;
-    let mut held = pin!(answer_held(deliveries, stage.subscribe()));
+    let mut held = pin!(answer_held(deliveries, stage.subscribe(), held));
 
     let progress = pin!(async {
         // FW-309: zaufana aura co najmniej na wysokości z pakietu. Bramka czyta ten sam kanał
@@ -378,8 +415,11 @@ pub async fn live<S: Start>(
                 return std::future::pending::<Infallible>().await;
             }
         }
-        // AF-Q270: tu, w S4, strażnik sprawdzi, że raport komórki wiąże jego najem i skrót jego
-        // konfiguracji, zanim przyjmie pierwsze wywołanie.
+        // Najem i skrót konfiguracji wiąże pakiet: `serve` otwiera go odbiorcą z najmu, usługi
+        // i skrótu tego strażnika, więc klucz stanu przyszedł z pakietu dla tej komórki i tej
+        // konfiguracji. AF-Q270 (tożsamość usługi związana z najmem na łańcuchu) czeka: tu
+        // strażnik sprawdzi ją, zanim przyjmie pierwsze wywołanie, a `seal_for_cell` przed
+        // szyfrowaniem. Do tego `seal_for_cell` odmawia SNP i TDX (H4).
         let token = token();
         let path = token_file.clone();
         let written = {
@@ -472,15 +512,18 @@ fn refuse(stage: &watch::Sender<Stage>, reason: String) {
     stage.send_replace(Stage::Refusing { reason });
 }
 
-/// Odpowiada na każdą dostawę po przyjęciu: „już mam klucz” w obsłudze, a poza nią odmowa ze
-/// stanem z `stage`; po zamknięciu kanału czeka bez końca.
+/// Odpowiada na każdą dostawę po przyjęciu: „już mam klucz” z dowodem z klucza `held`
+/// w obsłudze, a poza nią odmowa ze stanem z `stage`; po zamknięciu kanału czeka bez końca.
 async fn answer_held(
     mut deliveries: mpsc::Receiver<Delivery>,
     stage: watch::Receiver<Stage>,
+    held: StateKey,
 ) -> Infallible {
-    while let Some(Delivery { answer, .. }) = deliveries.recv().await {
+    while let Some(Delivery { hpke, answer, .. }) = deliveries.recv().await {
         let answered = match stage.borrow().reason() {
-            None => Ok(Accepted::AlreadyHeld),
+            None => Ok(Accepted::AlreadyHeld {
+                held: held.held(&hpke),
+            }),
             Some(stage) => Err(DeliveryRefused::KeyHeld { stage }),
         };
         let _answered = answer.send(answered);
@@ -488,9 +531,12 @@ async fn answer_held(
     std::future::pending().await
 }
 
-/// Klucz stanu z pakietu `delivered`, gdy go strażnik przyjmuje; przyjęcie ustala dolną granicę
-/// zegara `clock`.
-fn accept(delivered: &Delivered, clock: &GuardClock) -> Result<StateKey, DeliveryRefused> {
+/// Klucz stanu z dostawy `delivered`, gdy go strażnik przyjmuje, dwa razy: dla lekkiego klienta
+/// i dla dowodów trzymania. Przyjęcie ustala dolną granicę zegara `clock`.
+fn accept(
+    delivered: &DeliveredKey,
+    clock: &GuardClock,
+) -> Result<(StateKey, StateKey), DeliveryRefused> {
     let now = clock
         .now()
         .duration_since(UNIX_EPOCH)
@@ -502,20 +548,15 @@ fn accept(delivered: &Delivered, clock: &GuardClock) -> Result<StateKey, Deliver
             now,
         });
     }
-    let secrets = &delivered.secrets;
-    let key = (secrets.len() == 1)
-        .then(|| secrets.get(STATE_KEY_SECRET))
-        .flatten()
-        .and_then(StateKey::from_secret)
-        .ok_or_else(|| DeliveryRefused::NotAStateKey {
-            names: secrets.names().map(str::to_owned).collect(),
-        })?;
     let issued = UNIX_EPOCH + Duration::from_secs(delivered.issued_at);
     assert!(
         clock.floor_at(issued),
         "the guard takes one package in its life"
     );
-    Ok(key)
+    Ok((
+        StateKey::from_array(&delivered.key),
+        StateKey::from_array(&delivered.key),
+    ))
 }
 
 /// Nowy token strażnika: 32 losowe bajty.

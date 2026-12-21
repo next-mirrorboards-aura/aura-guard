@@ -1,28 +1,37 @@
-//! Życie strażnika przez [`aura_guard::life::live`] (plan K17 S3, L5): dostawa sekretów
-//! z FW-309, start do wysokości z pakietu, token w pliku przy wejściu w obsługę, wywołania
-//! podpisane przed nią, odmowa na zawsze bez końca procesu i koniec tylko po awarii. Lekkiego
-//! klienta i odświeżanie korzenia udaje [`FakeStart`], a łańcuch [`FakeChain`].
+//! Życie strażnika przez [`aura_guard::life::live`] (plan K17 S3, L5; S4): dostawa klucza stanu
+//! z FW-309 i dowodem trzymania klucza, start do wysokości z pakietu, token w pliku przy wejściu
+//! w obsługę, wywołania podpisane przed nią, odmowa na zawsze bez końca procesu i koniec tylko po
+//! awarii. Lekkiego klienta i odświeżanie korzenia udaje [`FakeStart`], a łańcuch [`FakeChain`].
 
 mod common;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aura_chain_sdk::secrets::{Delivered, Secrets};
-use aura_guard::clock::{Clock, GuardClock};
-use aura_guard::life::{
-    self, Accepted, Delivery, DeliveryRefused, Ended, Running as Life, STATE_KEY_SECRET, Start,
+use aura_chain_sdk::cell::lease::Lease;
+use aura_chain_sdk::cell::quote::{DEV_MAGIC, Isolation, LOCALNET_CHAIN_ID, Quote};
+use aura_chain_sdk::cell::report_data::{self, Service};
+use aura_chain_sdk::secrets::{
+    self, Cell, DeliveredKey, HpkeSecret, Offer, Recipient, STATE_KEY_SECRET, Secrets, SenderKey,
+    ServiceBinding, SystemRandom, Terms, held_proof, verify_held,
 };
+use aura_guard::clock::{Clock, GuardClock};
+use aura_guard::life::{self, Accepted, Delivery, DeliveryRefused, Ended, Running as Life, Start};
 use aura_guard::stage::Stage;
 use aura_guard::state::StateKey;
 use aura_guard::trust::{Header, TrustError};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use common::*;
 use mirrorboards_chain_sdk::call;
+use mirrorboards_chain_sdk::envelope::Suite;
 use tokio::sync::{mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
 const BODY: &[u8] = "{\"text\":\"dzień dobry\"}".as_bytes();
 const KEY: [u8; 32] = [0x5e; 32];
+/// Klucz HPKE komórki z dostaw w testach, w których pakietu nie ma.
+const HPKE: [u8; 32] = [0x4b; 32];
 
 /// To, co strażnik dał lekkiemu klientowi.
 struct Handed {
@@ -127,19 +136,38 @@ impl World {
         }
     }
 
-    /// Dostarcza pakiet i czeka na odpowiedź strażnika.
-    async fn deliver(&self, delivered: Delivered) -> Result<Accepted, DeliveryRefused> {
-        let (answer, answered) = oneshot::channel();
-        self.deliver
-            .as_ref()
-            .unwrap()
-            .send(Delivery { delivered, answer })
-            .await
-            .unwrap();
+    /// Dostarcza klucz stanu z klucza HPKE [`HPKE`] i czeka na odpowiedź strażnika.
+    async fn deliver(&self, key: DeliveredKey) -> Result<Accepted, DeliveryRefused> {
+        self.deliver_for(key, HPKE).await
+    }
+
+    /// Dostarcza klucz stanu z pakietu dla klucza HPKE `hpke` i czeka na odpowiedź strażnika.
+    async fn deliver_for(
+        &self,
+        key: DeliveredKey,
+        hpke: [u8; 32],
+    ) -> Result<Accepted, DeliveryRefused> {
+        let answered = self.send(key, hpke).await;
         tokio::time::timeout(PATIENCE, answered)
             .await
             .expect("the guard answers in time")
             .unwrap()
+    }
+
+    /// Wysyła dostawę i zwraca jej odpowiedź do odebrania później.
+    async fn send(
+        &self,
+        key: DeliveredKey,
+        hpke: [u8; 32],
+    ) -> oneshot::Receiver<Result<Accepted, DeliveryRefused>> {
+        let (answer, answered) = oneshot::channel();
+        self.deliver
+            .as_ref()
+            .unwrap()
+            .send(Delivery { key, hpke, answer })
+            .await
+            .unwrap();
+        answered
     }
 
     /// Pierwszy stan, który spełnia `what`.
@@ -162,9 +190,8 @@ impl World {
     /// Przyjęty klucz i aura zaufana na wysokości `height`: strażnik w obsłudze.
     async fn serving(&mut self, height: u64) -> (Handed, SystemTime) {
         assert_eq!(
-            self.deliver(package(&[(STATE_KEY_SECRET, &KEY)], ago(10), height))
-                .await,
-            Ok(Accepted::Now)
+            self.deliver(delivered(KEY, ago(10), height)).await,
+            Ok(now())
         );
         let handed = self.handed().await;
         let _previous = handed.latest.send_replace(Ok(header(height)));
@@ -178,15 +205,18 @@ impl World {
     }
 }
 
-fn package(secrets: &[(&str, &[u8])], issued_at: u64, min_height: u64) -> Delivered {
-    let mut all = Secrets::new();
-    for (name, value) in secrets {
-        all.insert(name, Zeroizing::new(value.to_vec())).unwrap();
-    }
-    Delivered {
-        secrets: all,
+fn delivered(key: [u8; 32], issued_at: u64, min_height: u64) -> DeliveredKey {
+    DeliveredKey {
+        key: Box::new(Zeroizing::new(key)),
         issued_at,
         min_height,
+    }
+}
+
+/// Przyjęcie klucza [`KEY`] z dostawy dla [`HPKE`].
+fn now() -> Accepted {
+    Accepted::Now {
+        held: held_proof(&KEY, &HPKE),
     }
 }
 
@@ -254,38 +284,17 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
     // FW-309: podpis pakietu później niż teraz na zegarze strażnika.
     let later = seconds_now() + 125;
     assert!(matches!(
-        world.deliver(package(&[(STATE_KEY_SECRET, &KEY)], later, 5)).await,
+        world.deliver(delivered(KEY, later, 5)).await,
         Err(DeliveryRefused::IssuedLater { issued_at, .. }) if issued_at == later
     ));
-    // Tylko jeden sekret: klucz stanu o 32 bajtach; odmowa podaje nazwy, nie wartości.
-    for secrets in [
-        vec![(STATE_KEY_SECRET, &KEY[..31])],
-        vec![("other", &KEY[..])],
-        vec![(STATE_KEY_SECRET, &KEY[..]), ("other", &[0xab; 32][..])],
-    ] {
-        let refusal = world
-            .deliver(package(&secrets, ago(10), 5))
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(refusal, DeliveryRefused::NotAStateKey { .. }),
-            "{refusal}"
-        );
-        assert!(!refusal.to_string().contains("5e5e"), "{refusal}");
-    }
     assert!(matches!(*world.stage.borrow(), Stage::AwaitingSecrets));
 
-    assert_eq!(
-        world
-            .deliver(package(&[(STATE_KEY_SECRET, &KEY)], ago(10), 5))
-            .await,
-        Ok(Accepted::Now)
-    );
+    assert_eq!(world.deliver(delivered(KEY, ago(10), 5)).await, Ok(now()));
     let handed = world.handed().await;
     assert!(format!("{:?}", handed.key).contains(".."));
     // Każda następna dostawa przed obsługą: strażnik ma klucz, ale mówi, na co czeka (L1).
     let held = world
-        .deliver(package(&[(STATE_KEY_SECRET, &[1; 32])], ago(5), 9))
+        .deliver(delivered([1; 32], ago(5), 9))
         .await
         .unwrap_err();
     assert!(
@@ -345,13 +354,18 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
         "{:?}",
         answer.connect_error()
     );
-    // W obsłudze następna dostawa to „już mam klucz”.
-    assert_eq!(
-        world
-            .deliver(package(&[(STATE_KEY_SECRET, &[1; 32])], ago(5), 9))
-            .await,
-        Ok(Accepted::AlreadyHeld)
-    );
+    // W obsłudze następna dostawa to „już mam klucz” z dowodem trzymania klucza z pierwszej
+    // dostawy, nie z tej, dla klucza HPKE tej dostawy (M5 przeglądu planu S4).
+    let other_hpke = [0x4c; 32];
+    let Ok(Accepted::AlreadyHeld { held }) = world
+        .deliver_for(delivered([1; 32], ago(5), 9), other_hpke)
+        .await
+    else {
+        panic!("the guard already holds a key")
+    };
+    assert!(verify_held(&KEY, &other_hpke, &held));
+    assert!(!verify_held(&[1; 32], &other_hpke, &held));
+    assert!(!verify_held(&KEY, &HPKE, &held));
 }
 
 /// Pakiet podpisany do 120 s po zegarze strażnika przechodzi (FW-309: nadawca nie zaokrągla
@@ -360,12 +374,7 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
 async fn a_package_signed_a_little_after_the_guard_clock_lifts_it() {
     let mut world = World::new().await;
     let issued_at = seconds_now() + 60;
-    assert_eq!(
-        world
-            .deliver(package(&[(STATE_KEY_SECRET, &KEY)], issued_at, 1))
-            .await,
-        Ok(Accepted::Now)
-    );
+    assert_eq!(world.deliver(delivered(KEY, issued_at, 1)).await, Ok(now()));
     let handed = world.handed().await;
     let now = (handed.clock)()
         .duration_since(UNIX_EPOCH)
@@ -425,10 +434,7 @@ async fn a_lasting_error_of_the_light_client_refuses_everything_without_ending()
     // Plik tokenu zostaje (L6): usługa nie traci tokenu, który zna.
     assert!(world.token_file.exists());
     assert!(!world.life.is_finished());
-    let held = world
-        .deliver(package(&[(STATE_KEY_SECRET, &KEY)], ago(1), 1))
-        .await
-        .unwrap_err();
+    let held = world.deliver(delivered(KEY, ago(1), 1)).await.unwrap_err();
     assert!(
         matches!(&held, DeliveryRefused::KeyHeld { stage } if stage.contains("header 7 expired")),
         "{held}"
@@ -446,12 +452,7 @@ async fn a_lasting_error_of_the_light_client_refuses_everything_without_ending()
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_light_client_ends_the_guard() {
     let mut world = World::new().await;
-    assert_eq!(
-        world
-            .deliver(package(&[(STATE_KEY_SECRET, &KEY)], ago(10), 1))
-            .await,
-        Ok(Accepted::Now)
-    );
+    assert_eq!(world.deliver(delivered(KEY, ago(10), 1)).await, Ok(now()));
     let _handed = world.handed().await;
     drop(world.light.take());
     let ended = tokio::time::timeout(PATIENCE, &mut world.life)
@@ -467,12 +468,7 @@ async fn a_token_the_guard_cannot_write_refuses_everything() {
     let files = tempfile::tempdir().unwrap();
     let token_file = files.path().join("missing").join("guard-token");
     let mut world = World::with_token_file(files, token_file).await;
-    assert_eq!(
-        world
-            .deliver(package(&[(STATE_KEY_SECRET, &KEY)], ago(10), 1))
-            .await,
-        Ok(Accepted::Now)
-    );
+    assert_eq!(world.deliver(delivered(KEY, ago(10), 1)).await, Ok(now()));
     let handed = world.handed().await;
     let _previous = handed.latest.send_replace(Ok(header(1)));
     world
@@ -518,6 +514,9 @@ async fn start_opens_the_state_directory_before_serving() {
             ("AURA_GUARD_SERVICE_TYPE", ECHO),
             ("AURA_GUARD_SERVICE_IDENTITY", TARGET),
             ("AURA_GUARD_STATE", state.path().to_str().unwrap()),
+            ("AURA_GUARD_SENDER", SENDER),
+            ("AURA_GUARD_EPOCH", "1"),
+            ("AURA_CELL_LEASE", LEASE),
             (
                 "KOREA_CALLER_GUARD_TOKEN_FILE",
                 token_file.to_str().unwrap(),
@@ -534,5 +533,129 @@ async fn start_opens_the_state_directory_before_serving() {
     let error = life::start(config(&state.path().join("token")), deliveries).unwrap_err();
     assert!(error.contains("state directory"), "{error}");
     let (_deliver, deliveries) = mpsc::channel(1);
-    life::start(config(&tokens.path().join("token")), deliveries).unwrap();
+    let started = life::start(config(&tokens.path().join("token")), deliveries).unwrap();
+    assert!(matches!(*started.stage.borrow(), Stage::AwaitingSecrets));
+}
+
+const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
+
+/// Klucz nadawcy: publiczny klucz Ed25519 z ziarna `[9; 32]`.
+const SENDER: &str = "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618";
+
+/// Dwie dostawy naraz przed przyjęciem: strażnik bierze pierwszą, a druga dostaje odmowę „mam
+/// klucz” ze stanem (M9 przeglądu planu S4).
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_deliveries_at_once_the_guard_takes_one() {
+    let world = World::new().await;
+    let first = world.send(delivered(KEY, ago(10), 1), HPKE).await;
+    let second = world.send(delivered([1; 32], ago(10), 1), [0x4c; 32]).await;
+    let answer = |answered: oneshot::Receiver<Result<Accepted, DeliveryRefused>>| async move {
+        tokio::time::timeout(PATIENCE, answered)
+            .await
+            .expect("the guard answers in time")
+            .unwrap()
+    };
+    assert_eq!(answer(first).await, Ok(now()));
+    assert!(matches!(
+        answer(second).await,
+        Err(DeliveryRefused::KeyHeld { stage }) if stage.contains("is starting")
+    ));
+}
+
+/// Cała droga klucza stanu z prawdziwym pakietem (M9): nadawca pieczętuje dla raportu komórki,
+/// komórka otwiera pakiet swoim kluczem HPKE i wyjmuje klucz stanu, strażnik go przyjmuje,
+/// a nadawca sprawdza dowód trzymania swoim kluczem stanu.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_key_of_a_real_package_comes_back_as_a_proof_the_sender_checks() {
+    let lease = Lease::parse(LEASE).unwrap();
+    let service = Service::parse(TARGET).unwrap();
+    let sender = ed25519_consensus::SigningKey::from([9; 32]);
+    assert_eq!(hex::encode(sender.verification_key().to_bytes()), SENDER);
+    let hpke = HpkeSecret::generate(&mut SystemRandom);
+    let public = *hpke.public();
+    let nonce = [3; 64];
+    let terms = Terms {
+        epoch: 1,
+        issued_at: ago(10),
+        min_height: 1,
+        config: [4; 32],
+    };
+    let data = report_data::secrets_data(&lease, &service, Suite::One, &public, &nonce);
+    let offer = Offer {
+        quote: Quote {
+            report: STANDARD.encode([&DEV_MAGIC[..], &data[..]].concat()),
+            cert_chain: String::new(),
+            tee_platform: "dev".to_owned(),
+            auxblob: String::new(),
+            tls_bound: false,
+        },
+        hpke_key: public,
+    };
+    let mut state_key = Secrets::new();
+    state_key
+        .insert(STATE_KEY_SECRET, Zeroizing::new(KEY.to_vec()))
+        .unwrap();
+    let package = secrets::seal_for_cell(
+        &Cell {
+            lease: &lease,
+            service: &service,
+            isolation: Isolation::Tee,
+            chain_id: LOCALNET_CHAIN_ID,
+        },
+        &nonce,
+        &offer,
+        ServiceBinding::NotCheckedDevOrNone,
+        &terms,
+        &state_key,
+        &sender,
+        &mut SystemRandom,
+    )
+    .unwrap();
+
+    let recipient = Recipient {
+        lease: &lease,
+        service: &service,
+        epoch: terms.epoch,
+        config: terms.config,
+        sender: SenderKey::from_bytes(sender.verification_key().to_bytes()).unwrap(),
+    };
+    let key = secrets::open_in_cell(&package, &recipient, hpke)
+        .unwrap()
+        .into_state_key()
+        .unwrap();
+    let world = World::new().await;
+    let Ok(Accepted::Now { held }) = world.deliver_for(key, public).await else {
+        panic!("the guard takes the state key")
+    };
+    assert!(verify_held(&KEY, &public, &held));
+    assert!(!verify_held(&[1; 32], &public, &held));
+}
+
+/// Gotowość sondy zdrowia idzie za stanem: tylko [`Stage::Serving`] to gotowość (N5 przeglądu
+/// kodu S3), a odmowa ją zabiera.
+#[tokio::test]
+async fn the_guard_is_ready_only_while_it_serves() {
+    let (stage, stage_seen) = watch::channel(Stage::AwaitingSecrets);
+    let (serving, mut ready) = watch::channel(true);
+    let following = tokio::spawn(life::follow_serving(stage_seen, serving));
+    let mut until = async |want: bool| {
+        tokio::time::timeout(PATIENCE, ready.wait_for(|ready| *ready == want))
+            .await
+            .expect("the readiness follows the stage in time")
+            .unwrap();
+    };
+    until(false).await;
+    stage.send_replace(Stage::Starting {
+        reason: "no trusted aura header yet".to_owned(),
+    });
+    stage.send_replace(Stage::Serving {
+        since: SystemTime::now(),
+        token: korea::caller::GuardToken::from_bytes(&[7; 32]),
+    });
+    until(true).await;
+    stage.send_replace(Stage::Refusing {
+        reason: "lapsed".to_owned(),
+    });
+    until(false).await;
+    following.abort();
 }

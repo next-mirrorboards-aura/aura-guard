@@ -127,7 +127,7 @@ impl<L: Ledger> Guard<L> {
             .adaptive_window(false)
             .lazy_plaintext(service.clone())
             .shared(64);
-        let registry = Registry::new(ledger.published());
+        let registry = Registry::new(ledger.published(), stage.clone());
         tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let ledger = Arc::new(ledger);
         let view = ConnectRpcService::new(Router::new().add_service(Arc::new(View {

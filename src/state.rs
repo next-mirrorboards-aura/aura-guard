@@ -10,6 +10,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use aura_chain_sdk::cell::report_data::HPKE_KEY_BYTES;
+use aura_chain_sdk::secrets::held_proof;
 use hmac::{Hmac, Mac as _};
 use sha2::Sha256;
 use zeroize::Zeroizing;
@@ -128,8 +130,7 @@ impl StateDir {
     }
 }
 
-/// Bajty klucza stanu.
-pub const STATE_KEY_BYTES: usize = 32;
+pub use aura_chain_sdk::secrets::STATE_KEY_BYTES;
 
 /// Bajty tagu HMAC-SHA256.
 pub const TAG_BYTES: usize = 32;
@@ -153,15 +154,17 @@ impl StateKey {
         Self(Box::new(Zeroizing::new(bytes)))
     }
 
-    /// Klucz z bajtów sekretu; `None`, gdy nie ma ich dokładnie [`STATE_KEY_BYTES`]. Bajty idą
-    /// wprost na stertę, bez kopii na stosie.
-    pub fn from_secret(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != STATE_KEY_BYTES {
-            return None;
-        }
-        let mut key = Box::new(Zeroizing::new([0; STATE_KEY_BYTES]));
-        key.copy_from_slice(bytes);
-        Some(Self(key))
+    /// Kopia klucza `key` na stercie, bez kopii na stosie.
+    pub fn from_array(key: &[u8; STATE_KEY_BYTES]) -> Self {
+        let mut copy = Box::new(Zeroizing::new([0; STATE_KEY_BYTES]));
+        copy.copy_from_slice(key);
+        Self(copy)
+    }
+
+    /// Dowód trzymania tego klucza dla klucza HPKE `hpke` dostawy
+    /// (`aura_chain_sdk::secrets::held_proof`).
+    pub fn held(&self, hpke: &[u8; HPKE_KEY_BYTES]) -> [u8; 32] {
+        held_proof(&self.0, hpke)
     }
 
     fn mac(&self) -> Hmac<Sha256> {

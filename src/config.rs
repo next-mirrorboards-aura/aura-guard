@@ -2,14 +2,19 @@
 //! obok koperty `korea_server`, którą czyta serwer. Kopert nie wolno uzupełniać zmiennymi, których
 //! strażnik nie zna: skrót podanych zmiennych wiąże pakiet sekretów
 //! (`aura_chain_sdk::cell::guard_config`), więc nieznana zmienna z przedrostkiem strażnika to
-//! odmowa startu (M3 przeglądu planu K17 S3).
+//! odmowa startu (M3 przeglądu planu K17 S3). Najem komórki strażnik czyta z tej samej zmiennej
+//! co komórka (`AURA_CELL_LEASE`, koperta [`CellEnvelope`]), której nie obejmuje skrót: najem
+//! wiąże raport komórki i pakiet.
 
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+use aura_chain_sdk::cell::guard_config::GuardConfig;
+use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::light::Checkpoint;
 use aura_chain_sdk::proto::aura::guard::v1::GUARD_SERVICE_NAME;
+use aura_chain_sdk::secrets::SenderKey;
 use korea::caller::CallerEnvelope;
 use korea::envelope::{Envelope, NonZeroDuration, Variables};
 use korea::server::ServerEnvelope;
@@ -25,6 +30,12 @@ pub struct Config {
     pub checkpoint: Checkpoint,
     /// Plik tokenu strażnika, który czyta usługa za nim.
     pub token_file: PathBuf,
+    /// Najem komórki strażnika.
+    pub lease: Lease,
+    /// Jedyny nadawca sekretów, którego pakiet komórka przyjmuje.
+    pub sender: SenderKey,
+    /// Skrót jawnej konfiguracji strażnika (FW-306): podane zmienne kopert strażnika.
+    pub config_hash: [u8; 32],
 }
 
 impl Config {
@@ -46,12 +57,20 @@ impl Config {
         }
         let guard = GuardEnvelope::read(variables).map_err(|error| error.to_string())?;
         let caller = CallerEnvelope::read(variables).map_err(|error| error.to_string())?;
+        let cell = CellEnvelope::read(variables).map_err(|error| error.to_string())?;
         limits(&guard)?;
         let checkpoint = checkpoint(&guard)?;
+        let lease =
+            Lease::parse(&cell.lease).map_err(|error| format!("AURA_CELL_LEASE: {error}"))?;
+        let sender = sender(&guard)?;
+        let config_hash = config_hash(variables)?;
         Ok(Self {
             guard,
             checkpoint,
             token_file: caller.guard_token_file,
+            lease,
+            sender,
+            config_hash,
         })
     }
 }
@@ -84,6 +103,13 @@ pub struct GuardEnvelope {
     pub service_type: String,
     /// Pełna nazwa tożsamości usługi za strażnikiem, np. `mania/echo`.
     pub service_identity: String,
+    /// Klucz podpisu jedynego nadawcy sekretów, którego pakiet komórka przyjmuje (Ed25519,
+    /// 64 znaki szesnastkowe). Komórka dev i none bierze go stąd; leży w skrócie konfiguracji, więc
+    /// provider, który go podmieni, zmienia skrót, a pakiet uczciwego nadawcy się nie otworzy.
+    /// Komórka z TEE weźmie go z initdata.
+    pub sender: String,
+    /// Epoka klucza pakietów sekretów (FW-208), którą komórka przyjmuje.
+    pub epoch: u64,
     /// Katalog stanu strażnika, który musi istnieć: zapadka (`ratchet.json`), czyli to, czego
     /// stan aury nie może cofnąć także po restarcie. Bez niego strażnik nie wstaje.
     pub state: PathBuf,
@@ -113,6 +139,35 @@ pub struct GuardEnvelope {
     /// Przydział wywołań w locie jednej tożsamości.
     #[field(default = "32")]
     pub calls_per_identity: NonZeroU32,
+}
+
+/// Koperta komórki, z której strażnik bierze tylko najem.
+#[derive(Debug, Clone, PartialEq, Eq, korea::Envelope)]
+#[envelope(kind = "aura_cell")]
+pub struct CellEnvelope {
+    /// Najem komórki w formie `owner/dseq/gseq/oseq/provider`.
+    pub lease: String,
+}
+
+/// Klucz nadawcy z koperty: 32 bajty szesnastkowo, punkt spoza małego podgrupowania.
+fn sender(envelope: &GuardEnvelope) -> Result<SenderKey, String> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(&envelope.sender, &mut bytes)
+        .map_err(|_| "AURA_GUARD_SENDER is not 64 hexadecimal characters".to_owned())?;
+    SenderKey::from_bytes(bytes).map_err(|error| format!("AURA_GUARD_SENDER: {error}"))
+}
+
+/// Skrót jawnej konfiguracji z podanych zmiennych kopert strażnika, z wartościami bez przycinania,
+/// tak jak liczy go nadawca z koperty w SDL.
+fn config_hash(variables: &Variables) -> Result<[u8; 32], String> {
+    let mut pairs = Vec::new();
+    for (name, value) in variables.pairs() {
+        let value = value
+            .to_str()
+            .ok_or_else(|| format!("{name} is not UTF-8"))?;
+        pairs.push((name, value));
+    }
+    Ok(GuardConfig::from_pairs(pairs).hash())
 }
 
 /// Punkt kontrolny z koperty: chain-id instalacji, wysokość od 3 do `i64::MAX` i skrót 32 bajty.
@@ -168,9 +223,15 @@ fn limits(envelope: &GuardEnvelope) -> Result<(), String> {
 mod tests {
     use korea::envelope::{Envelope as _, Variables};
 
+    use aura_chain_sdk::cell::guard_config::GuardConfig;
+
     use super::{Config, GuardEnvelope, checkpoint, limits};
 
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF";
+    /// Klucz Ed25519 z ziarna `[9; 32]` (złoty wektor pakietu w SDK).
+    const SENDER: &str = "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618";
+    const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
+    const OTHER_LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/2/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
 
     fn envelope(max_calls: &str, calls_per_identity: &str) -> GuardEnvelope {
         envelope_of("xboards.echo.v1.Echo", max_calls, calls_per_identity)
@@ -188,6 +249,8 @@ mod tests {
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", service_type),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+            ("AURA_GUARD_SENDER", SENDER),
+            ("AURA_GUARD_EPOCH", "1"),
             ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
             ("AURA_GUARD_MAX_CALLS", max_calls),
             ("AURA_GUARD_CALLS_PER_IDENTITY", calls_per_identity),
@@ -208,6 +271,8 @@ mod tests {
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+            ("AURA_GUARD_SENDER", SENDER),
+            ("AURA_GUARD_EPOCH", "1"),
             ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
         ]))
         .unwrap_err();
@@ -232,6 +297,8 @@ mod tests {
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+            ("AURA_GUARD_SENDER", SENDER),
+            ("AURA_GUARD_EPOCH", "1"),
         ]))
         .unwrap_err();
         assert!(error.to_string().contains("AURA_GUARD_STATE"), "{error}");
@@ -289,6 +356,8 @@ mod tests {
                 ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
                 ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
                 ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+                ("AURA_GUARD_SENDER", SENDER),
+                ("AURA_GUARD_EPOCH", "1"),
                 ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
             ]))
         };
@@ -332,6 +401,8 @@ mod tests {
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+            ("AURA_GUARD_SENDER", SENDER),
+            ("AURA_GUARD_EPOCH", "1"),
             ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
         ]))
         .unwrap_err();
@@ -359,11 +430,24 @@ mod tests {
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+            ("AURA_GUARD_SENDER", SENDER),
+            ("AURA_GUARD_EPOCH", "1"),
             ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
             ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/aura-guard/token"),
             ("KOREA_SERVER_LISTEN", "127.0.0.1:8791"),
+            ("AURA_CELL_LEASE", LEASE),
             ("PATH", "/bin"),
         ]
+    }
+
+    fn with(name: &str, value: &'static str) -> Variables {
+        Variables::from_pairs(pairs().into_iter().map(|(other, old)| {
+            if other == name {
+                (other, value)
+            } else {
+                (other, old)
+            }
+        }))
     }
 
     /// Konfiguracja ze wszystkich kopert strażnika: punkt i plik tokenu; zmienne spoza
@@ -377,6 +461,60 @@ mod tests {
             std::path::PathBuf::from("/run/aura-guard/token")
         );
         assert_eq!(config.guard.service_identity, "mania/echo");
+        assert_eq!(config.guard.epoch, 1);
+        assert_eq!(config.lease.to_string(), LEASE);
+        assert_eq!(hex::encode(config.sender.to_bytes()), SENDER);
+    }
+
+    /// Skrót konfiguracji to skrót SDK z podanych zmiennych kopert strażnika, wartości bez
+    /// przycinania, tak jak liczy go nadawca z SDL; najem i zmienne spoza przedrostków go nie
+    /// zmieniają, każda zmienna koperty strażnika tak.
+    #[test]
+    fn the_config_hash_is_of_the_given_variables_of_the_guard() {
+        let hash = Config::read(&variables(&[])).unwrap().config_hash;
+        assert_eq!(hash, GuardConfig::from_pairs(pairs()).hash());
+        assert_eq!(
+            Config::read(&with("AURA_CELL_LEASE", OTHER_LEASE))
+                .unwrap()
+                .config_hash,
+            hash
+        );
+        assert_eq!(
+            Config::read(&with("PATH", "/usr/bin")).unwrap().config_hash,
+            hash
+        );
+        for (name, value) in [
+            ("KOREA_SERVER_LISTEN", "127.0.0.1:8792"),
+            ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/aura-guard/other"),
+            ("AURA_GUARD_EPOCH", "2"),
+            ("AURA_GUARD_SERVICE_IDENTITY", " mania/echo"),
+        ] {
+            let config = Config::read(&with(name, value)).unwrap();
+            assert_ne!(config.config_hash, hash, "{name}");
+        }
+    }
+
+    /// Najem jest wymagany i ma kształt najmu; klucz nadawcy to 32 bajty szesnastkowo spoza
+    /// małego podgrupowania (punkt neutralny otworzyłby komórkę dla każdego podpisu).
+    #[test]
+    fn the_lease_and_the_sender_are_checked() {
+        let without = Variables::from_pairs(
+            pairs()
+                .into_iter()
+                .filter(|(name, _)| *name != "AURA_CELL_LEASE"),
+        );
+        let error = Config::read(&without).unwrap_err();
+        assert!(error.contains("AURA_CELL_LEASE"), "{error}");
+        let error = Config::read(&with("AURA_CELL_LEASE", "akash1/1/1/1")).unwrap_err();
+        assert!(error.contains("AURA_CELL_LEASE"), "{error}");
+        for sender in [
+            "fd17",
+            "zz1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618",
+            "0100000000000000000000000000000000000000000000000000000000000000",
+        ] {
+            let error = Config::read(&with("AURA_GUARD_SENDER", sender)).unwrap_err();
+            assert!(error.contains("AURA_GUARD_SENDER"), "{sender}: {error}");
+        }
     }
 
     /// Nieznana zmienna którejkolwiek koperty strażnika (także klucz stanu w środowisku, który

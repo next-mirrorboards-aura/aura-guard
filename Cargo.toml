@@ -50,6 +50,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 aura-chain-testing = { workspace = true }
+base64 = { workspace = true }
 connectrpc = { workspace = true, features = ["client", "server"] }
 ed25519-consensus = { workspace = true }
 futures = { workspace = true }

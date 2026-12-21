@@ -3,6 +3,10 @@
 //! albo kończy życie, rejestr ocenia wpisy jeszcze raz. Odpowiedź, która już nie przechodzi,
 //! dostaje werdykt, a jej ciało ([`crate::response`]) budzi się i ją kończy.
 //!
+//! Odpowiedzi żyją tylko w obsłudze ([`Stage::Serving`]): gdy strażnik przechodzi w odmowę,
+//! rejestr zamyka każdą z odmową [`Reason::NotServing`] od razu, nie przy następnej migawce
+//! (N1 przeglądu kodu K17 S3), a poza obsługą nie wpisuje nowych.
+//!
 //! Wpis powstaje przed przekazaniem, pod tą samą blokadą co ponowna ocena. Wywołanie ocenione na
 //! bramce innej epoki niż bieżąca rejestr ocenia od razu przy wpisie, a zmiana bramki po wpisie
 //! obejmuje i jego. Wpisów jest najwyżej tyle, ile miejsc wywołań w locie: wpis powstaje po
@@ -20,6 +24,7 @@ use tokio::sync::watch;
 use crate::gate::{self, GateState};
 use crate::ledger::Published;
 use crate::refusal::{Reason, Refusal};
+use crate::stage::Stage;
 
 /// Najdłuższa przerwa między ocenami bez zmiany migawki: koniec życia mija też na zegarze
 /// strażnika, a skoku zegara nie zapowiada żadne zdarzenie.
@@ -158,6 +163,7 @@ impl Future for Closed<'_> {
 #[derive(Debug)]
 pub(crate) struct Registry {
     published: watch::Receiver<Option<Published>>,
+    stage: watch::Receiver<Stage>,
     entries: Mutex<Entries>,
 }
 
@@ -201,21 +207,30 @@ impl Drop for Ticket {
 }
 
 impl Registry {
-    /// Rejestr ocen na migawkach z `published`.
-    pub(crate) fn new(published: watch::Receiver<Option<Published>>) -> Arc<Self> {
+    /// Rejestr ocen na migawkach z `published`, odpowiedzi tylko w obsłudze ze `stage`.
+    pub(crate) fn new(
+        published: watch::Receiver<Option<Published>>,
+        stage: watch::Receiver<Stage>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             published,
+            stage,
             entries: Mutex::new(Entries::default()),
         })
     }
 
-    /// Wpis odpowiedzi wywołania ocenionego jako `judged`. Odmowa, gdy nie ma żywej migawki
-    /// albo gdy bieżąca migawka ma inną epokę bramki i wywołanie na niej nie przechodzi.
+    /// Wpis odpowiedzi wywołania ocenionego jako `judged`. Odmowa poza obsługą, gdy nie ma
+    /// żywej migawki albo gdy bieżąca migawka ma inną epokę bramki i wywołanie na niej nie
+    /// przechodzi.
     pub(crate) fn enter(self: &Arc<Self>, judged: Judged) -> Result<Ticket, Refusal> {
         let mut entries = self
             .entries
             .lock()
             .expect("the registry lock is not poisoned");
+        // Pod blokadą wpisów: przejście w odmowę po tym sprawdzeniu zamknie i ten wpis.
+        if let Some(refusal) = not_serving(&self.stage.borrow()) {
+            return Err(refusal);
+        }
         let published = self.published.borrow().clone();
         let current = published.as_ref().map(|published| published.gate.epoch());
         if current == Some(judged.epoch) {
@@ -245,12 +260,20 @@ impl Registry {
         self.review_on(published);
     }
 
-    /// Ocena na migawce `published`.
+    /// Ocena na migawce `published`; poza obsługą zamyka wszystko.
     fn review_on(&self, published: Option<Published>) {
         let mut entries = self
             .entries
             .lock()
             .expect("the registry lock is not poisoned");
+        if let Some(refusal) = not_serving(&self.stage.borrow()) {
+            for open in entries.open.values() {
+                if !open.has_verdict() {
+                    open.close(refusal.clone());
+                }
+            }
+            return;
+        }
         let current = published.as_ref().map(|published| published.gate.epoch());
         if entries.reviewed == Some(current) && alive(published.as_ref()).is_ok() {
             return;
@@ -266,10 +289,12 @@ impl Registry {
         }
     }
 
-    /// Ocenia jeszcze raz przy każdej nowej migawce, w chwili końca jej życia na zegarze
-    /// monotonicznym i co [`REVIEW_TICK`]; kończy się, gdy ledger przestaje publikować.
+    /// Ocenia jeszcze raz przy każdej nowej migawce i każdej zmianie stanu strażnika, w chwili
+    /// końca życia migawki na zegarze monotonicznym i co [`REVIEW_TICK`]; kończy się, gdy ledger
+    /// przestaje publikować.
     pub(crate) async fn keep_reviewing(self: Arc<Self>) {
         let mut published = self.published.clone();
+        let mut stage = self.stage.clone();
         loop {
             // Ocena dokładnie tej migawki, którą odbiornik oznaczył jako widzianą: następna
             // obudzi `changed`, więc żadna nie przepada do najbliższego taktu.
@@ -282,15 +307,25 @@ impl Registry {
                 .map_or(tick, |published| {
                     tick.min(tokio::time::Instant::from_std(published.expires.deadline()))
                 });
+            stage.mark_unchanged();
             self.review_on(current);
             tokio::select! {
                 changed = published.changed() => if changed.is_err() {
                     return;
                 },
+                // Bez nadawcy stanu (koniec życia strażnika) zostaje ostatni stan i takt.
+                Ok(()) = stage.changed() => {}
                 () = tokio::time::sleep_until(wake) => {}
             }
         }
     }
+}
+
+/// Odmowa odpowiedzi poza obsługą: [`Reason::NotServing`] ze szczegółem stanu bez powodu (N2).
+fn not_serving(stage: &Stage) -> Option<Refusal> {
+    stage
+        .refusal()
+        .map(|detail| Refusal::new(Reason::NotServing, detail))
 }
 
 /// Jedyne miejsce decyzji o odpowiedzi w locie: przechodzi na migawce `published` albo odmowa,
@@ -404,6 +439,15 @@ pub(crate) mod tests {
 
     const LONG: Duration = Duration::from_secs(3600);
 
+    /// Stan obsługi strażnika, bez nadawcy.
+    pub(crate) fn serving() -> watch::Receiver<Stage> {
+        watch::channel(Stage::Serving {
+            since: SystemTime::UNIX_EPOCH,
+            token: korea::caller::GuardToken::from_bytes(&[7; 32]),
+        })
+        .1
+    }
+
     fn verdict(ticket: &Ticket) -> Option<Reason> {
         ticket
             .open()
@@ -420,7 +464,7 @@ pub(crate) mod tests {
     #[test]
     fn an_entry_of_another_epoch_is_judged_at_once() {
         let (sender, receiver) = watch::channel(published(3, ready(ALLOW_NAMESPACE_99), LONG));
-        let registry = Registry::new(receiver);
+        let registry = Registry::new(receiver, serving());
 
         // Ta sama epoka: ocena z `before_body` stoi (tu polityka nie wpuściłaby dzwoniącego).
         let ticket = registry.enter(judged(3, 7, 5)).unwrap();
@@ -449,7 +493,7 @@ pub(crate) mod tests {
     #[test]
     fn a_review_closes_what_the_new_gate_does_not_let_in() {
         let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver);
+        let registry = Registry::new(receiver, serving());
         let member = registry.enter(judged(1, 100, 99)).unwrap();
         let other = registry.enter(judged(1, 7, 5)).unwrap();
 
@@ -489,7 +533,7 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver);
+        let registry = Registry::new(receiver, serving());
         let reaped = Arc::new(AtomicUsize::new(0));
         let reap = || {
             let reaped = Arc::clone(&reaped);
@@ -526,7 +570,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_registry_reviews_on_its_own_and_wakes_who_waits() {
         let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver);
+        let registry = Registry::new(receiver, serving());
         let reviewing = tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let patience = Duration::from_secs(5);
 
@@ -568,5 +612,38 @@ pub(crate) mod tests {
             .await
             .expect("the review ends with the ledger")
             .unwrap();
+    }
+
+    /// Przejście w odmowę zamyka od razu każdą odpowiedź w locie z [`Reason::NotServing`]
+    /// i szczegółem bez powodu, a poza obsługą rejestr nie wpisuje nowych (N1 przeglądu S3).
+    #[tokio::test]
+    async fn refusing_closes_every_answer_at_once() {
+        let (_sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
+        let (stage, stage_seen) = watch::channel(Stage::AwaitingSecrets);
+        let registry = Registry::new(receiver, stage_seen);
+        let refused = registry.enter(judged(1, 7, 5)).unwrap_err();
+        assert_eq!(refused.reason(), Reason::NotServing);
+
+        stage.send_replace(Stage::Serving {
+            since: SystemTime::UNIX_EPOCH,
+            token: korea::caller::GuardToken::from_bytes(&[7; 32]),
+        });
+        let reviewing = tokio::spawn(Arc::clone(&registry).keep_reviewing());
+        let first = registry.enter(judged(1, 7, 5)).unwrap();
+        let second = registry.enter(judged(1, 100, 99)).unwrap();
+        stage.send_replace(Stage::Refusing {
+            reason: "the secret path /var/lib/x".to_owned(),
+        });
+        for ticket in [&first, &second] {
+            // Bez czekania na takt: przejście samo budzi ocenę.
+            let refusal = tokio::time::timeout(REVIEW_TICK / 2, ticket.open().closed())
+                .await
+                .expect("refusing closes the answer at once");
+            assert_eq!(refusal.reason(), Reason::NotServing);
+            assert!(!format!("{refusal:?}").contains("/var/lib"), "{refusal:?}");
+        }
+        let refused = registry.enter(judged(1, 7, 5)).unwrap_err();
+        assert_eq!(refused.reason(), Reason::NotServing);
+        reviewing.abort();
     }
 }

@@ -1,13 +1,14 @@
 //! Proces strażnika na hoście localnetu (cecha `localnet-host`): adapter, który znika w S7, gdy
 //! strażnik żyje już tylko w komórce (aura-cell).
 //!
-//! Komórka podaje strażnikowi klucz stanu pakietem sekretów, który sama otworzyła. Na hoście
+//! Komórka podaje strażnikowi klucz stanu z pakietu sekretów, który sama otworzyła. Na hoście
 //! komórki nie ma, więc adapter bierze klucz ze zmiennej [`STATE_KEY_VARIABLE`] (axmx losuje go
-//! przy każdym `up` dla procesu, który sam uruchamia) i podaje go jako jeden pakiet z czasem
+//! przy każdym `up` dla procesu, który sam uruchamia) i podaje go jako jedną dostawę z czasem
 //! podpisu „teraz” i najmniejszą wysokością aury 0. Wysokość 0 jest tu dopuszczalna: na hoście
-//! nie ma nadawcy ani starego pakietu, który ktoś mógłby powtórzyć. Zmienna nie jest częścią
-//! konfiguracji strażnika ([`aura_guard::config`]): adapter wyjmuje ją ze zmiennych, zanim strażnik
-//! je przeczyta.
+//! nie ma nadawcy ani starego pakietu, który ktoś mógłby powtórzyć; nie ma też klucza HPKE, więc
+//! dowód trzymania klucza w odpowiedzi nikogo nie obchodzi. Zmienna nie jest częścią konfiguracji
+//! strażnika ([`aura_guard::config`]): adapter wyjmuje ją ze zmiennych, zanim strażnik je
+//! przeczyta. Najem (`AURA_CELL_LEASE`), nadawcę i epokę axmx podaje jak komórka.
 //!
 //! Serwer (koperta `korea_server`, dziennik, sygnały) to `korea::server::run_http`; życie
 //! strażnika ([`aura_guard::life`]) biegnie obok, a jego koniec to koniec procesu.
@@ -17,15 +18,18 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aura_chain_sdk::secrets::{Delivered, Secrets};
+use aura_chain_sdk::secrets::{DeliveredKey, STATE_KEY_BYTES};
 use aura_guard::config::Config;
-use aura_guard::life::{self, Delivery, STATE_KEY_SECRET, Started};
+use aura_guard::life::{self, Delivery, Started};
 use korea::envelope::Variables;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
 /// Zmienna z kluczem stanu: 64 małe litery szesnastkowe (32 bajty).
 const STATE_KEY_VARIABLE: &str = "AURA_GUARD_STATE_KEY";
+
+/// Klucz stanu na stercie, tak jak niesie go dostawa ([`DeliveredKey`]).
+type Key = Box<Zeroizing<[u8; STATE_KEY_BYTES]>>;
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -41,12 +45,6 @@ async fn main() -> ExitCode {
 async fn serve() -> Result<(), String> {
     let (key, variables) = take_state_key(std::env::vars_os())?;
     let config = Config::read(&variables)?;
-    let mut secrets = Secrets::new();
-    secrets
-        .insert(STATE_KEY_SECRET, Zeroizing::new(key.to_vec()))
-        .map_err(|error| error.to_string())?;
-    // Ta kopia klucza nie żyje dalej w stanie tej funkcji przez całe życie procesu (N3).
-    drop(key);
     let issued_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "the clock is before 1970".to_owned())?
@@ -55,16 +53,22 @@ async fn serve() -> Result<(), String> {
     let (answer, answered) = oneshot::channel();
     deliver
         .try_send(Delivery {
-            delivered: Delivered {
-                secrets,
+            key: DeliveredKey {
+                key,
                 issued_at,
                 min_height: 0,
             },
+            hpke: [0; 32],
             answer,
         })
         .map_err(|_| "the delivery of the state key".to_owned())?;
 
-    let Started { guard, life } = life::start(config, deliveries)?;
+    let Started {
+        guard,
+        life,
+        serving,
+        ..
+    } = life::start(config, deliveries)?;
     let refused = async move {
         match answered.await {
             Ok(Ok(_)) => std::future::pending().await,
@@ -75,7 +79,7 @@ async fn serve() -> Result<(), String> {
     // Serwer pierwszy: jego pierwsze wywołanie ustawia dziennik, zanim życie strażnika coś zapisze.
     tokio::select! {
         biased;
-        served = korea::server::run_http(|_| guard, &[]) => served.map_err(|error| error.to_string()),
+        served = korea::server::run_http(|_| guard, serving, &[]) => served.map_err(|error| error.to_string()),
         ended = life => Err(ended.to_string()),
         refused = refused => Err(format!("the guard refused the state key: {refused}")),
     }
@@ -85,7 +89,7 @@ async fn serve() -> Result<(), String> {
 /// nie powtarza znaków klucza.
 fn take_state_key(
     pairs: impl IntoIterator<Item = (OsString, OsString)>,
-) -> Result<(Zeroizing<[u8; 32]>, Variables), String> {
+) -> Result<(Key, Variables), String> {
     let mut text = None;
     let rest: Vec<_> = pairs
         .into_iter()
@@ -107,7 +111,7 @@ fn take_state_key(
     {
         return Err(refused());
     }
-    let mut key = Zeroizing::new([0; 32]);
+    let mut key = Box::new(Zeroizing::new([0; STATE_KEY_BYTES]));
     hex::decode_to_slice(&*text, key.as_mut_slice()).map_err(|_| refused())?;
     Ok((key, Variables::from_os_pairs(rest)))
 }
@@ -152,7 +156,7 @@ mod tests {
 
         let key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
         let (taken, rest) = take_state_key(pairs(Some(key))).unwrap();
-        assert_eq!(hex::encode(*taken), key);
+        assert_eq!(hex::encode(**taken), key);
         assert_eq!(rest.names().collect::<Vec<_>>(), ["PATH"]);
         assert!(!format!("{rest:?}").contains("0011"), "{rest:?}");
     }
