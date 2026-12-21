@@ -367,7 +367,8 @@ pub async fn live<S: Start>(
                 ),
                 Err(reason) => reason.clone(),
             };
-            let changed = !matches!(&*stage.borrow(), Stage::Starting { reason: shown } if *shown == reason);
+            let changed =
+                !matches!(&*stage.borrow(), Stage::Starting { reason: shown } if *shown == reason);
             if changed {
                 tracing::info!(%reason, "the guard is starting");
             }
@@ -446,7 +447,8 @@ fn token_dir(token_file: &Path, state: &Path) -> Result<(), String> {
             state.display()
         ));
     }
-    let metadata = std::fs::metadata(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let metadata =
+        std::fs::metadata(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     if metadata.uid() != rustix::process::geteuid().as_raw() {
         return Err(format!(
             "the directory {} of the token file belongs to another user than the guard",

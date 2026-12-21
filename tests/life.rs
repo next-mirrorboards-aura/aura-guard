@@ -371,7 +371,10 @@ async fn a_package_signed_a_little_after_the_guard_clock_lifts_it() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    assert!(now >= issued_at, "the clock {now} is below the package {issued_at}");
+    assert!(
+        now >= issued_at,
+        "the clock {now} is below the package {issued_at}"
+    );
 }
 
 /// Zegar strażnika od przyjęcia nie schodzi poniżej czasu podpisu pakietu (M1), a wywołanie
@@ -515,7 +518,10 @@ async fn start_opens_the_state_directory_before_serving() {
             ("AURA_GUARD_SERVICE_TYPE", ECHO),
             ("AURA_GUARD_SERVICE_IDENTITY", TARGET),
             ("AURA_GUARD_STATE", state.path().to_str().unwrap()),
-            ("KOREA_CALLER_GUARD_TOKEN_FILE", token_file.to_str().unwrap()),
+            (
+                "KOREA_CALLER_GUARD_TOKEN_FILE",
+                token_file.to_str().unwrap(),
+            ),
         ]))
         .unwrap()
     };
