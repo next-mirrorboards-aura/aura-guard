@@ -3,7 +3,7 @@
 //! `testdata/light/staking.json`), na atrapie CometBFT RPC; czas tokio jest wstrzymany, więc
 //! odstępy odświeżeń mijają od razu.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use aura_chain_sdk::comet::{Answer, Fetch, FetchError, PER_PAGE};
-use aura_chain_sdk::light::{CONSENSUS_HASH, Checkpoint};
+use aura_chain_sdk::light::Checkpoint;
+use aura_chain_testing::blocks::{Chain, checkpoint, validators};
+use aura_chain_testing::node::Node;
+use aura_chain_testing::vectors::staking;
 use aura_guard::ledger::Clock;
 use aura_guard::state::{StateDir, StateKey};
 use aura_guard::trust::{
@@ -20,15 +22,12 @@ use aura_guard::trust::{
     TRUST_LABEL, TrustError,
 };
 use hmac::{Hmac, Mac as _};
-use mirrorboards_chain_sdk::proof::{Op, Proven};
-use serde::Deserialize;
+use mirrorboards_chain_sdk::proof::Proven;
 use serde_json::json;
 use sha2::Sha256;
-use tendermint::block::{self as tm_block, CommitSig};
-use tendermint::vote::{self, SignedVote, ValidatorIndex};
-use tendermint::{AppHash, Hash, Time};
+use tendermint::Time;
 use tendermint_light_client_verifier::types::LightBlock;
-use tendermint_testgen::{Commit, Generator, Validator, Vote};
+use tendermint_testgen::Validator;
 
 const CHAIN: &str = "aura-guard-test";
 const SERVICE: &str = "mania/echo";
@@ -41,84 +40,21 @@ const DAYS_21: &str = "unbonding of 21 days: the cap of 14 days";
 /// Okres odwiązania 6 dni: okres zaufania 4 dni.
 const DAYS_6: &str = "unbonding of 6 days: 4 days";
 
-#[derive(Deserialize)]
-struct Vectors {
-    cases: Vec<Case>,
-}
-
-#[derive(Deserialize)]
-struct Case {
-    name: String,
-    root: String,
-    ops: Vec<VectorOp>,
-    value: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct VectorOp {
-    #[serde(rename = "type")]
-    kind: String,
-    key: String,
-    data: String,
-}
-
-/// Korzeń stanu aury i dowód parametrów staking względem niego.
-struct Staking {
-    root: Vec<u8>,
-    proven: Proven,
-}
-
-fn unhex(text: &str) -> Vec<u8> {
-    hex::decode(text).unwrap()
-}
-
-fn staking(name: &str) -> Staking {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../aura-chain-sdk/testdata/light/staking.json"
-    );
-    let vectors: Vectors = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let case = vectors
-        .cases
-        .into_iter()
-        .find(|case| case.name == name)
-        .expect("a staking vector");
-    Staking {
-        root: unhex(&case.root),
-        proven: Proven {
-            value: case.value.as_deref().map(unhex).unwrap(),
-            ops: case
-                .ops
-                .iter()
-                .map(|op| Op {
-                    kind: op.kind.clone(),
-                    key: unhex(&op.key),
-                    data: unhex(&op.data),
-                })
-                .collect(),
-        },
-    }
+fn aura() -> Chain {
+    Chain::new(CHAIN, START)
 }
 
 fn time(height: u64) -> Time {
-    Time::from_unix_timestamp(START + 5 * height as i64, 0).unwrap()
+    aura().time(height)
 }
 
 /// Chwila `seconds` po bloku `height`.
 fn after(height: u64, seconds: i64) -> Time {
-    Time::from_unix_timestamp(START + 5 * height as i64 + seconds, 0).unwrap()
+    aura().after(height, seconds)
 }
 
-fn validators(names: &[&str]) -> Vec<Validator> {
-    names
-        .iter()
-        .map(|name| Validator::new(name).voting_power(50))
-        .collect()
-}
-
-/// Blok `height` zbioru `vals` z następnym `next`, z `consensus_hash` protokołu i AppHash
-/// `app_hash`, podpisany przez `signers` (głosy jak w testgen, podpisane od nowa, bo skrót
-/// nagłówka się zmienił).
+/// Blok `height` zbioru `vals` z następnym `next` i AppHash `app_hash`, podpisany przez
+/// `signers`.
 fn block(
     height: u64,
     vals: &[Validator],
@@ -126,208 +62,12 @@ fn block(
     signers: &[Validator],
     app_hash: &[u8],
 ) -> LightBlock {
-    let header = tendermint_testgen::Header::new(vals)
-        .height(height)
-        .chain_id(CHAIN)
-        .next_validators(next)
-        .time(time(height));
-    let votes = signers
-        .iter()
-        .map(|signer| Vote::new(signer.clone(), header.clone()))
-        .collect();
-    let generated = tendermint_testgen::LightBlock::new(
-        header.clone(),
-        Commit::new_with_votes(header, 1, votes),
-    )
-    .validators(vals)
-    .next_validators(next)
-    .generate()
-    .unwrap();
-    let mut header = generated.signed_header.header;
-    header.consensus_hash = Hash::Sha256(CONSENSUS_HASH);
-    header.app_hash = AppHash::try_from(app_hash.to_vec()).unwrap();
-    let id = tm_block::Id {
-        hash: header.hash(),
-        part_set_header: tm_block::parts::Header::new(1, header.hash()).unwrap(),
-    };
-    let mut commit = generated.signed_header.commit;
-    commit.block_id = id;
-    for (index, signature) in commit.signatures.iter_mut().enumerate() {
-        let CommitSig::BlockIdFlagCommit {
-            validator_address,
-            timestamp,
-            signature,
-        } = signature
-        else {
-            continue;
-        };
-        let signer = signers
-            .iter()
-            .find(|signer| signer.generate().unwrap().address == *validator_address)
-            .expect("a signer of the commit");
-        let vote = vote::Vote {
-            vote_type: vote::Type::Precommit,
-            height: header.height,
-            round: commit.round,
-            block_id: Some(id),
-            timestamp: Some(*timestamp),
-            validator_address: *validator_address,
-            validator_index: ValidatorIndex::try_from(index as u32).unwrap(),
-            signature: tendermint::Signature::new(vec![0; 64]).unwrap(),
-            extension: vec![],
-            extension_signature: None,
-        };
-        let bytes = SignedVote::from_vote(vote, header.chain_id.clone())
-            .unwrap()
-            .sign_bytes();
-        let key =
-            ed25519_consensus::SigningKey::try_from(signer.get_private_key().unwrap()).unwrap();
-        *signature = Some(key.sign(&bytes).into());
-    }
-    LightBlock::new(
-        tendermint::block::signed_header::SignedHeader::new(header, commit).unwrap(),
-        generated.validators,
-        generated.next_validators,
-        generated.provider,
-    )
+    aura().block(height, vals, next, signers, Some(app_hash))
 }
 
 /// Bloki `heights` jednego zbioru trzech walidatorów, wszystkie z AppHash `root`.
 fn chain(heights: impl IntoIterator<Item = u64>, root: &[u8]) -> BTreeMap<u64, LightBlock> {
-    let vals = validators(&["a", "b", "c"]);
-    heights
-        .into_iter()
-        .map(|height| (height, block(height, &vals, &vals, &vals, root)))
-        .collect()
-}
-
-fn checkpoint_of(block: &LightBlock) -> Checkpoint {
-    let header = &block.signed_header.header;
-    Checkpoint {
-        chain_id: header.chain_id.to_string(),
-        height: header.height.value(),
-        hash: header.hash().as_bytes().try_into().unwrap(),
-    }
-}
-
-/// Węzeł aury z blokami do wysokości `top`; pamięta, o co go pytano.
-struct Node {
-    blocks: RefCell<BTreeMap<u64, LightBlock>>,
-    top: Cell<u64>,
-    /// Wysokość, którą węzeł podaje w `/header`, gdy inna niż `top` (węzeł, który kłamie).
-    claims: Cell<Option<u64>>,
-    /// Czas jednej odpowiedzi (czas tokio).
-    delay: Cell<Duration>,
-    /// `/header` odpowiada błędem.
-    header_down: Cell<bool>,
-    /// Długość, do której węzeł dopełnia odpowiedzi `/commit` spacjami (0: bez dopełnienia).
-    pad: Cell<usize>,
-    asked: RefCell<Vec<String>>,
-    /// Chwile pytań `/header`: jedno na odświeżenie.
-    refreshes: RefCell<Vec<tokio::time::Instant>>,
-}
-
-fn result(result: serde_json::Value) -> Answer {
-    Answer {
-        status: 200,
-        body: serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": -1, "result": result})).unwrap(),
-    }
-}
-
-impl Node {
-    fn asked(&self) -> Vec<String> {
-        self.asked.borrow().clone()
-    }
-
-    /// Odstępy między kolejnymi odświeżeniami w sekundach.
-    fn gaps(&self) -> Vec<u64> {
-        self.refreshes
-            .borrow()
-            .windows(2)
-            .map(|pair| (pair[1] - pair[0]).as_secs())
-            .collect()
-    }
-
-    fn answer(&self, path: &str) -> Answer {
-        let top = self.top.get();
-        let blocks = self.blocks.borrow();
-        let above = || {
-            Answer {
-            status: 500,
-            body: serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": -1,
-                "error": {
-                    "code": -32603,
-                    "message": "Internal error",
-                    "data": format!("height must be less than or equal to the current blockchain height {top}"),
-                },
-            }))
-            .unwrap(),
-        }
-        };
-        if path == "/header" && self.header_down.get() {
-            return above();
-        }
-        if path == "/header" {
-            let mut header = blocks[&top].signed_header.header.clone();
-            if let Some(claims) = self.claims.get() {
-                header.height = claims.try_into().unwrap();
-                header.time = after(claims, 0);
-            }
-            return result(json!({ "header": header }));
-        }
-        if let Some(height) = path.strip_prefix("/commit?height=") {
-            let height: u64 = height.parse().unwrap();
-            return match blocks.get(&height).filter(|_| height <= top) {
-                Some(block) => {
-                    let mut answer = result(json!({
-                        "signed_header": block.signed_header,
-                        "canonical": true,
-                    }));
-                    let pad = self.pad.get().saturating_sub(answer.body.len());
-                    answer.body.extend(std::iter::repeat_n(b' ', pad));
-                    answer
-                }
-                None => above(),
-            };
-        }
-        let rest = path
-            .strip_prefix("/validators?height=")
-            .unwrap_or_else(|| panic!("an unexpected request {path}"));
-        let (height, page) = rest.split_once("&page=").unwrap();
-        assert_eq!(page, format!("1&per_page={PER_PAGE}"));
-        let height: u64 = height.parse().unwrap();
-        let set = match (blocks.get(&height), blocks.get(&(height - 1))) {
-            (Some(block), _) => block.validators.clone(),
-            (None, Some(below)) => below.next_validators.clone(),
-            (None, None) => return above(),
-        };
-        let count = set.validators().len().to_string();
-        result(json!({
-            "block_height": height.to_string(),
-            "validators": set.validators(),
-            "count": count,
-            "total": count,
-        }))
-    }
-}
-
-impl Fetch for &Node {
-    async fn get(&self, path: &str, limit: usize) -> Result<Answer, FetchError> {
-        self.asked.borrow_mut().push(path.to_owned());
-        if path == "/header" {
-            self.refreshes
-                .borrow_mut()
-                .push(tokio::time::Instant::now());
-        }
-        tokio::time::sleep(self.delay.get()).await;
-        let answer = self.answer(path);
-        if answer.body.len() > limit {
-            return Err(FetchError::TooLarge { limit });
-        }
-        Ok(answer)
-    }
+    aura().blocks(heights, |_| root.to_vec())
 }
 
 /// Parametry staking aury: dowód, który daje węzeł, i wysokości, o które pytano.
@@ -435,16 +175,7 @@ impl Test {
         let now = Now(Arc::new(AtomicI64::new(0)));
         now.set(after(top, 1));
         Self {
-            node: Node {
-                blocks: RefCell::new(blocks),
-                top: Cell::new(top),
-                claims: Cell::new(None),
-                delay: Cell::new(Duration::ZERO),
-                header_down: Cell::new(false),
-                pad: Cell::new(0),
-                asked: RefCell::new(Vec::new()),
-                refreshes: RefCell::new(Vec::new()),
-            },
+            node: Node::new(aura(), blocks, top),
             staked: Staked(Arc::new(Mutex::new(Asked {
                 proof: Ok(staking.proven),
                 heights: Vec::new(),
@@ -459,7 +190,7 @@ impl Test {
     }
 
     fn checkpoint(&self, height: u64) -> Checkpoint {
-        checkpoint_of(&self.node.blocks.borrow()[&height])
+        checkpoint(&self.node.blocks.borrow()[&height])
     }
 
     /// Lekki klient instalacji z punktem `checkpoint` i jego kanał nagłówków.
@@ -528,7 +259,7 @@ impl Test {
     /// Wysokość bloku w pliku stanu; jego skrót to skrót bloku tej wysokości na łańcuchu węzła.
     fn saved(&self) -> u64 {
         let block: LightBlock = serde_json::from_value(self.file()["block"].clone()).unwrap();
-        let point = checkpoint_of(&block);
+        let point = checkpoint(&block);
         assert_eq!(point.hash, self.checkpoint(point.height).hash);
         point.height
     }
@@ -643,7 +374,7 @@ async fn a_restart_with_the_same_checkpoint_comes_back_from_its_saved_state() {
     assert_eq!(t.saved(), top);
     assert_eq!(t.file()["checkpoint"], point(&t.checkpoint(3)));
 
-    t.node.asked.borrow_mut().clear();
+    t.node.forget();
     let params = t.staked.asked().len();
     let (follower, mut latest) = t.follower(t.checkpoint(3));
     with(follower, async {
@@ -671,7 +402,7 @@ async fn a_restart_with_another_checkpoint_enters_at_it_and_finds_the_saved_head
     .await;
     assert_eq!(t.saved(), top);
 
-    t.node.asked.borrow_mut().clear();
+    t.node.forget();
     let (follower, mut latest) = t.follower(t.checkpoint(4));
     with(follower, async {
         assert_eq!(until(&mut latest, trusted).await, Ok(t.header(top)));
@@ -747,7 +478,7 @@ async fn the_trust_period_of_a_saved_state_is_that_of_its_saved_proof() {
     });
     t.write_file(&state);
     t.now.set(after(top, 1));
-    t.node.asked.borrow_mut().clear();
+    t.node.forget();
     let (follower, mut latest) = t.follower(t.checkpoint(3));
     with(follower, async {
         reach(&mut latest, top).await;
@@ -809,7 +540,7 @@ async fn a_saved_header_below_the_checkpoint_changes_nothing() {
 
     t.node.top.set(10);
     t.now.set(after(10, 1));
-    t.node.asked.borrow_mut().clear();
+    t.node.forget();
     let (follower, mut latest) = t.follower(t.checkpoint(8));
     with(follower, async {
         assert_eq!(until(&mut latest, trusted).await, Ok(t.header(8)));
@@ -913,7 +644,7 @@ async fn a_header_without_a_proof_of_its_trust_period_does_not_reach_the_ledger(
         tokio::time::sleep(REFRESH * 10).await;
         assert_eq!(*latest.borrow(), Ok(t.header(3)));
         t.staked.give(Ok(staking(DAYS_6).proven));
-        t.node.refreshes.borrow_mut().clear();
+        t.node.forget();
         tokio::time::sleep(REFRESH * 10).await;
         assert_eq!(*latest.borrow(), Ok(t.header(3)));
         // Dowód, który się nie zgadza, to odmowa: odstęp rośnie (3, 6, 12 w 30 s).
@@ -998,7 +729,7 @@ async fn a_trust_state_without_a_valid_tag_is_skipped() {
         ("no JSON", [TRUST_LABEL, &tag(&t.key, b"{"), b"{"].concat()),
     ] {
         t.write_bytes(&data);
-        t.node.asked.borrow_mut().clear();
+        t.node.forget();
         let (follower, mut latest) = t.follower(t.checkpoint(3));
         with(follower, async {
             reach(&mut latest, 3).await;
@@ -1019,7 +750,7 @@ async fn a_forged_trust_state_without_the_key_changes_nothing() {
     let forged = block(5, &others, &others, &others, &root);
     for checkpoint in [t.checkpoint(3), elsewhere()] {
         t.write_bytes(&sealed(&[0xa5; 32], &t.state(&forged, &checkpoint)));
-        t.node.asked.borrow_mut().clear();
+        t.node.forget();
         let (follower, mut latest) = t.follower(t.checkpoint(3));
         with(follower, async {
             assert_eq!(until(&mut latest, trusted).await, Ok(t.header(3)));
@@ -1119,7 +850,7 @@ async fn a_refused_block_backs_off_the_refresh_up_to_its_cap_and_back() {
         reach(&mut latest, 3).await;
         t.node.top.set(6);
         t.now.set(after(6, 1));
-        t.node.refreshes.borrow_mut().clear();
+        t.node.forget();
         tokio::time::sleep(Duration::from_secs(400)).await;
         // Bisekcja przyjmuje 5 i 4 przed odmową 6.
         assert_eq!(*latest.borrow(), Ok(t.header(5)));
@@ -1134,7 +865,7 @@ async fn a_refused_block_backs_off_the_refresh_up_to_its_cap_and_back() {
         t.node.top.set(8);
         t.now.set(after(8, 1));
         reach(&mut latest, 8).await;
-        let accepted = t.node.refreshes.borrow().len();
+        let accepted = t.node.headers();
         tokio::time::sleep(REFRESH * 3 + Duration::from_secs(1)).await;
         let gaps = t.node.gaps();
         assert_eq!(gaps[accepted - 1..], [3, 3, 3], "{gaps:?}");
@@ -1242,7 +973,7 @@ async fn the_way_to_the_saved_header_keeps_its_progress_between_updates() {
     assert_eq!(t.saved(), 20);
 
     t.node.delay.set(Duration::from_secs(1));
-    t.node.asked.borrow_mut().clear();
+    t.node.forget();
     let (follower, mut latest) = t.follower_within(t.checkpoint(3), Duration::from_secs(20));
     with(follower, async {
         let refusal = until(&mut latest, |latest| {
@@ -1369,7 +1100,7 @@ async fn a_node_behind_the_trusted_header_is_not_a_refusal() {
     with(follower, async {
         reach(&mut latest, 8).await;
         t.node.top.set(5);
-        t.node.refreshes.borrow_mut().clear();
+        t.node.forget();
         tokio::time::sleep(REFRESH * 10).await;
         assert_eq!(*latest.borrow(), Ok(t.header(8)));
         assert!(
@@ -1393,7 +1124,7 @@ async fn an_update_out_of_its_budget_goes_on_from_its_frontier_at_the_refresh() 
         reach(&mut latest, 3).await;
         t.node.top.set(20);
         t.now.set(after(20, 1));
-        t.node.refreshes.borrow_mut().clear();
+        t.node.forget();
         reach(&mut latest, 20).await;
     })
     .await;
@@ -1425,7 +1156,7 @@ async fn the_way_to_the_saved_header_waits_between_its_attempts() {
     // Węzeł przywrócony z kopii do wysokości 10: zapisanej wysokości nie ma.
     t.node.top.set(10);
     t.node.delay.set(Duration::from_secs(1));
-    t.node.asked.borrow_mut().clear();
+    t.node.forget();
     let (follower, _latest) = t.follower(t.checkpoint(3));
     let run = pin!(follower.run());
     let ended = tokio::time::timeout(Duration::from_secs(60), run).await;
@@ -1485,7 +1216,7 @@ async fn a_saved_state_of_its_checkpoint_outlives_the_checkpoint() {
     assert_eq!(t.saved(), far);
 
     t.now.set(after(far, 3 * DAY));
-    t.node.asked.borrow_mut().clear();
+    t.node.forget();
     let (follower, mut latest) = t.follower(t.checkpoint(3));
     with(follower, async {
         assert_eq!(until(&mut latest, trusted).await, Ok(t.header(far)));
@@ -1524,7 +1255,7 @@ async fn a_saved_state_that_does_not_restore_enters_at_the_checkpoint() {
     other["block"]["signed_header"]["header"]["chain_id"] = json!("aura-other");
     for state in [unsigned, other] {
         t.write_file(&state);
-        t.node.asked.borrow_mut().clear();
+        t.node.forget();
         let (follower, mut latest) = t.follower(t.checkpoint(3));
         with(follower, async {
             // Najpierw sam punkt: pominięty plik nie prowadzi do swojej wysokości.
@@ -1550,7 +1281,7 @@ async fn a_clock_behind_the_saved_block_waits_for_the_clock() {
     .await;
 
     t.now.set(after(3, 1));
-    t.node.asked.borrow_mut().clear();
+    t.node.forget();
     let (follower, mut latest) = t.follower(t.checkpoint(3));
     with(follower, async {
         let refusal = until(&mut latest, |latest| {
@@ -1608,7 +1339,7 @@ async fn an_older_saved_state_given_back_restores_the_earlier_block() {
     assert_eq!(t.saved(), top);
 
     t.write_bytes(&older);
-    t.node.asked.borrow_mut().clear();
+    t.node.forget();
     let (follower, mut latest) = t.follower(t.checkpoint(3));
     with(follower, async {
         assert_eq!(until(&mut latest, trusted).await, Ok(t.header(3)));
