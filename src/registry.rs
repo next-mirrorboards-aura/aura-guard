@@ -616,7 +616,9 @@ pub(crate) mod tests {
 
     /// Przejście w odmowę zamyka od razu każdą odpowiedź w locie z [`Reason::NotServing`]
     /// i szczegółem bez powodu, a poza obsługą rejestr nie wpisuje nowych (N1 przeglądu S3).
-    #[tokio::test]
+    /// Czas stoi: werdykt przed [`REVIEW_TICK`] mogło dać tylko przebudzenie zmianą stanu, gdy
+    /// ocena czekała już w `select!` (M2 przeglądu kodu S4).
+    #[tokio::test(start_paused = true)]
     async fn refusing_closes_every_answer_at_once() {
         let (_sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
         let (stage, stage_seen) = watch::channel(Stage::AwaitingSecrets);
@@ -631,6 +633,10 @@ pub(crate) mod tests {
         let reviewing = tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let first = registry.enter(judged(1, 7, 5)).unwrap();
         let second = registry.enter(judged(1, 100, 99)).unwrap();
+        // Jeden wątek: ocena biegnie do pierwszego `select!`, zanim test pójdzie dalej.
+        tokio::task::yield_now().await;
+        assert_eq!((verdict(&first), verdict(&second)), (None, None));
+        let started = tokio::time::Instant::now();
         stage.send_replace(Stage::Refusing {
             reason: "the secret path /var/lib/x".to_owned(),
         });
@@ -642,6 +648,7 @@ pub(crate) mod tests {
             assert_eq!(refusal.reason(), Reason::NotServing);
             assert!(!format!("{refusal:?}").contains("/var/lib"), "{refusal:?}");
         }
+        assert!(started.elapsed() < REVIEW_TICK / 2);
         let refused = registry.enter(judged(1, 7, 5)).unwrap_err();
         assert_eq!(refused.reason(), Reason::NotServing);
         reviewing.abort();

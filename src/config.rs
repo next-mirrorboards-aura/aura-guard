@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
-use aura_chain_sdk::cell::guard_config::GuardConfig;
+use aura_chain_sdk::cell::guard_config::{GUARD_CONFIG_PREFIXES, GuardConfig};
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::light::Checkpoint;
 use aura_chain_sdk::proto::aura::guard::v1::GUARD_SERVICE_NAME;
@@ -158,10 +158,17 @@ fn sender(envelope: &GuardEnvelope) -> Result<SenderKey, String> {
 }
 
 /// Skrót jawnej konfiguracji z podanych zmiennych kopert strażnika, z wartościami bez przycinania,
-/// tak jak liczy go nadawca z koperty w SDL.
+/// tak jak liczy go nadawca z koperty w SDL. Zmiennych spoza przedrostków strażnika nie czyta:
+/// ich wartość spoza UTF-8 nie zatrzymuje strażnika (L1 przeglądu kodu S4).
 fn config_hash(variables: &Variables) -> Result<[u8; 32], String> {
     let mut pairs = Vec::new();
     for (name, value) in variables.pairs() {
+        if !GUARD_CONFIG_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            continue;
+        }
         let value = value
             .to_str()
             .ok_or_else(|| format!("{name} is not UTF-8"))?;
@@ -492,6 +499,27 @@ mod tests {
             let config = Config::read(&with(name, value)).unwrap();
             assert_ne!(config.config_hash, hash, "{name}");
         }
+    }
+
+    /// Zmienna spoza przedrostków strażnika z wartością spoza UTF-8 nie zatrzymuje strażnika,
+    /// a zmienna strażnika spoza UTF-8 tak, z samą nazwą (L1 przeglądu kodu S4).
+    #[test]
+    fn only_the_variables_of_the_guard_must_be_utf8() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let with_raw = |name: &str| {
+            Variables::from_os_pairs(
+                pairs()
+                    .into_iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+                    .chain([(OsString::from(name), OsString::from_vec(vec![0xff, 0xfe]))]),
+            )
+        };
+        let hash = Config::read(&variables(&[])).unwrap().config_hash;
+        assert_eq!(Config::read(&with_raw("FOO")).unwrap().config_hash, hash);
+        let error = Config::read(&with_raw("KOREA_SERVER_LOG")).unwrap_err();
+        assert!(error.contains("KOREA_SERVER_LOG"), "{error}");
     }
 
     /// Najem jest wymagany i ma kształt najmu; klucz nadawcy to 32 bajty szesnastkowo spoza

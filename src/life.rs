@@ -27,9 +27,10 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::HPKE_KEY_BYTES;
 use aura_chain_sdk::comet::HttpFetch;
-use aura_chain_sdk::secrets::DeliveredKey;
+use aura_chain_sdk::secrets::{DeliveredKey, SenderKey};
 use korea::caller::GuardToken;
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -48,6 +49,54 @@ use crate::{BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Settings, nonc
 /// strażnik po restarcie nie wchodzi w obsługę przed końcem poprzedniego procesu (M1 przeglądu
 /// kodu S3).
 pub const CLOCK_LAG: Duration = Duration::from_secs(120);
+
+/// Adresat pakietu sekretów, którym jest ten strażnik: z tego `serve` składa odbiorcę pakietu
+/// (`aura_chain_sdk::secrets::Recipient`) i raport sekretów, a strażnik odmawia klucza z pakietu
+/// otwartego dla kogoś innego (M1 przeglądu kodu S4: jedno źródło, sprawdzone po obu stronach).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Addressee {
+    /// Najem komórki (`AURA_CELL_LEASE`).
+    pub lease: Lease,
+    /// Pełna nazwa usługi za strażnikiem.
+    pub service: String,
+    /// Epoka klucza pakietów (`AURA_GUARD_EPOCH`).
+    pub epoch: u64,
+    /// Skrót jawnej konfiguracji strażnika.
+    pub config: [u8; 32],
+    /// Jedyny nadawca sekretów (`AURA_GUARD_SENDER`).
+    pub sender: SenderKey,
+}
+
+impl Addressee {
+    /// Adresat z konfiguracji strażnika.
+    pub fn of(config: &Config) -> Self {
+        Self {
+            lease: config.lease.clone(),
+            service: config.guard.service_identity.clone(),
+            epoch: config.guard.epoch,
+            config: config.config_hash,
+            sender: config.sender,
+        }
+    }
+
+    /// Pierwsze pole dostawy `delivered`, które nie zgadza się z tym adresatem.
+    fn differs(&self, delivered: &DeliveredKey) -> Option<&'static str> {
+        let opened = &delivered.opened_for;
+        if opened.lease != self.lease {
+            Some("lease")
+        } else if opened.service.as_str() != self.service {
+            Some("service")
+        } else if delivered.terms.epoch != self.epoch {
+            Some("key epoch")
+        } else if delivered.terms.config != self.config {
+            Some("configuration")
+        } else if opened.sender != self.sender {
+            Some("sender")
+        } else {
+            None
+        }
+    }
+}
 
 /// Dostawa sekretów: klucz stanu z pakietu, który otworzyła komórka, klucz HPKE, którym go
 /// otworzyła, i miejsce na odpowiedź dla komórki.
@@ -82,6 +131,13 @@ pub enum Accepted {
 /// Odmowa dostawy: strażnik czeka na następną.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DeliveryRefused {
+    /// Pakiet otwarty dla innego adresata niż ten strażnik ([`Addressee`]): innego najmu, usługi,
+    /// epoki, konfiguracji albo nadawcy.
+    #[error("the package was opened for another {what} than that of this guard")]
+    NotForThisGuard {
+        /// Pole adresata, które się nie zgadza.
+        what: &'static str,
+    },
     /// Pakiet podpisany później niż teraz na zegarze strażnika plus [`CLOCK_LAG`] (FW-309).
     #[error(
         "the package was signed at {issued_at} s, more than 120 s after the clock of the guard ({now} s; FW-309)"
@@ -150,6 +206,8 @@ pub struct Started {
     pub life: Pin<Box<dyn Future<Output = Ended> + Send>>,
     /// Stan strażnika, który komórka wypycha do `serve` (gotowość i `/info`).
     pub stage: watch::Receiver<Stage>,
+    /// Adresat pakietu, którym jest ten strażnik: komórka wypycha go do `serve` razem ze stanem.
+    pub addressee: Addressee,
     /// Czy strażnik obsługuje ([`Stage::Serving`]): gotowość sondy zdrowia
     /// (`korea::server::Server::ready_when`, N5 przeglądu kodu S3). Idzie za stanem, dopóki
     /// biegnie `life`.
@@ -169,6 +227,7 @@ impl std::fmt::Debug for Started {
 /// z zapadką od razu: zajęty albo uszkodzony katalog to błąd przed obsługą. Wymaga środowiska
 /// tokio.
 pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Started, String> {
+    let addressee = Addressee::of(&config);
     let Config {
         guard: envelope,
         checkpoint,
@@ -243,7 +302,15 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
     );
     let (serving, serving_seen) = watch::channel(false);
     let following = follow_serving(stage_seen.clone(), serving);
-    let life = live(deliveries, stage, clock, latest, token_file, nodes);
+    let life = live(
+        deliveries,
+        addressee.clone(),
+        stage,
+        clock,
+        latest,
+        token_file,
+        nodes,
+    );
     Ok(Started {
         guard,
         life: Box::pin(async move {
@@ -253,6 +320,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
             }
         }),
         stage: stage_seen,
+        addressee,
         serving: serving_seen,
     })
 }
@@ -355,6 +423,7 @@ impl Start for Nodes {
 /// tylko awarią.
 pub async fn live<S: Start>(
     mut deliveries: mpsc::Receiver<Delivery>,
+    addressee: Addressee,
     stage: watch::Sender<Stage>,
     clock: GuardClock,
     latest: watch::Sender<Result<Header, String>>,
@@ -369,12 +438,12 @@ pub async fn live<S: Start>(
             });
             return std::future::pending().await;
         };
-        match accept(&key, &clock) {
+        match accept(&key, &addressee, &clock) {
             Ok((state_key, held)) => {
                 let _answered = answer.send(Ok(Accepted::Now {
                     held: held.held(&hpke),
                 }));
-                break (state_key, held, key.min_height);
+                break (state_key, held, key.terms.min_height);
             }
             Err(refused) => {
                 tracing::warn!(%refused, "the guard refused a delivery of secrets");
@@ -519,12 +588,19 @@ async fn answer_held(
     stage: watch::Receiver<Stage>,
     held: StateKey,
 ) -> Infallible {
+    // Kopia klucza do dowodów żyje tylko do odmowy na zawsze: potem nikt nie dostaje dowodu (N4).
+    let mut held = Some(held);
     while let Some(Delivery { hpke, answer, .. }) = deliveries.recv().await {
-        let answered = match stage.borrow().reason() {
-            None => Ok(Accepted::AlreadyHeld {
+        if matches!(*stage.borrow(), Stage::Refusing { .. }) {
+            held = None;
+        }
+        let answered = match (stage.borrow().reason(), &held) {
+            (None, Some(held)) => Ok(Accepted::AlreadyHeld {
                 held: held.held(&hpke),
             }),
-            Some(stage) => Err(DeliveryRefused::KeyHeld { stage }),
+            (reason, _) => Err(DeliveryRefused::KeyHeld {
+                stage: reason.unwrap_or_else(|| "the guard serves".to_owned()),
+            }),
         };
         let _answered = answer.send(answered);
     }
@@ -535,20 +611,22 @@ async fn answer_held(
 /// i dla dowodów trzymania. Przyjęcie ustala dolną granicę zegara `clock`.
 fn accept(
     delivered: &DeliveredKey,
+    addressee: &Addressee,
     clock: &GuardClock,
 ) -> Result<(StateKey, StateKey), DeliveryRefused> {
+    if let Some(what) = addressee.differs(delivered) {
+        return Err(DeliveryRefused::NotForThisGuard { what });
+    }
     let now = clock
         .now()
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970")
         .as_secs();
-    if delivered.issued_at > now.saturating_add(CLOCK_LAG.as_secs()) {
-        return Err(DeliveryRefused::IssuedLater {
-            issued_at: delivered.issued_at,
-            now,
-        });
+    let issued_at = delivered.terms.issued_at;
+    if issued_at > now.saturating_add(CLOCK_LAG.as_secs()) {
+        return Err(DeliveryRefused::IssuedLater { issued_at, now });
     }
-    let issued = UNIX_EPOCH + Duration::from_secs(delivered.issued_at);
+    let issued = UNIX_EPOCH + Duration::from_secs(issued_at);
     assert!(
         clock.floor_at(issued),
         "the guard takes one package in its life"

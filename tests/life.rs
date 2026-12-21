@@ -12,11 +12,13 @@ use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::quote::{DEV_MAGIC, Isolation, LOCALNET_CHAIN_ID, Quote};
 use aura_chain_sdk::cell::report_data::{self, Service};
 use aura_chain_sdk::secrets::{
-    self, Cell, DeliveredKey, HpkeSecret, Offer, Recipient, STATE_KEY_SECRET, Secrets, SenderKey,
-    ServiceBinding, SystemRandom, Terms, held_proof, verify_held,
+    self, Cell, DeliveredKey, HpkeSecret, Offer, OpenedFor, Recipient, STATE_KEY_SECRET, Secrets,
+    SenderKey, ServiceBinding, SystemRandom, Terms, held_proof, verify_held,
 };
 use aura_guard::clock::{Clock, GuardClock};
-use aura_guard::life::{self, Accepted, Delivery, DeliveryRefused, Ended, Running as Life, Start};
+use aura_guard::life::{
+    self, Accepted, Addressee, Delivery, DeliveryRefused, Ended, Running as Life, Start,
+};
 use aura_guard::stage::Stage;
 use aura_guard::state::StateKey;
 use aura_guard::trust::{Header, TrustError};
@@ -112,6 +114,7 @@ impl World {
         let (refresh, refresh_end) = oneshot::channel();
         let life = tokio::spawn(life::live(
             deliveries,
+            addressee(),
             stage,
             clock,
             latest,
@@ -205,11 +208,47 @@ impl World {
     }
 }
 
+/// Adresat strażnika w testach: ten sam najem, usługa, epoka, skrót i nadawca co pakiet
+/// z [`the_state_key_of_a_real_package_comes_back_as_a_proof_the_sender_checks`].
+fn addressee() -> Addressee {
+    Addressee {
+        lease: Lease::parse(LEASE).unwrap(),
+        service: TARGET.to_owned(),
+        epoch: 1,
+        config: [4; 32],
+        sender: sender_key(),
+    }
+}
+
+fn sender_key() -> SenderKey {
+    SenderKey::from_bytes(
+        ed25519_consensus::SigningKey::from([9; 32])
+            .verification_key()
+            .to_bytes(),
+    )
+    .unwrap()
+}
+
+/// Zmiana jednego pola dostawy.
+type Change = fn(&mut DeliveredKey);
+
+/// Klucz `key` z pakietu podpisanego w `issued_at` z wysokością `min_height`, otwartego dla
+/// adresata [`addressee`].
 fn delivered(key: [u8; 32], issued_at: u64, min_height: u64) -> DeliveredKey {
+    let addressee = addressee();
     DeliveredKey {
         key: Box::new(Zeroizing::new(key)),
-        issued_at,
-        min_height,
+        terms: Terms {
+            epoch: addressee.epoch,
+            issued_at,
+            min_height,
+            config: addressee.config,
+        },
+        opened_for: OpenedFor {
+            lease: addressee.lease,
+            service: Service::parse(&addressee.service).unwrap(),
+            sender: addressee.sender,
+        },
     }
 }
 
@@ -287,6 +326,43 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
         world.deliver(delivered(KEY, later, 5)).await,
         Err(DeliveryRefused::IssuedLater { issued_at, .. }) if issued_at == later
     ));
+    // Pakiet otwarty dla innego adresata: każde pole osobno (M1 przeglądu kodu S4).
+    let other = |change: Change| {
+        let mut key = delivered(KEY, ago(10), 5);
+        change(&mut key);
+        key
+    };
+    let mismatched: [(Change, &str); 5] = [
+        (
+            |key| {
+                key.opened_for.lease = Lease::parse(&LEASE.replace("/1/1/1/", "/2/1/1/")).unwrap()
+            },
+            "lease",
+        ),
+        (
+            |key| key.opened_for.service = Service::parse("mania/other").unwrap(),
+            "service",
+        ),
+        (|key| key.terms.epoch = 2, "key epoch"),
+        (|key| key.terms.config = [5; 32], "configuration"),
+        (
+            |key| {
+                key.opened_for.sender = SenderKey::from_bytes(
+                    ed25519_consensus::SigningKey::from([8; 32])
+                        .verification_key()
+                        .to_bytes(),
+                )
+                .unwrap()
+            },
+            "sender",
+        ),
+    ];
+    for (change, field) in mismatched {
+        assert_eq!(
+            world.deliver(other(change)).await,
+            Err(DeliveryRefused::NotForThisGuard { what: field })
+        );
+    }
     assert!(matches!(*world.stage.borrow(), Stage::AwaitingSecrets));
 
     assert_eq!(world.deliver(delivered(KEY, ago(10), 5)).await, Ok(now()));
@@ -535,6 +611,15 @@ async fn start_opens_the_state_directory_before_serving() {
     let (_deliver, deliveries) = mpsc::channel(1);
     let started = life::start(config(&tokens.path().join("token")), deliveries).unwrap();
     assert!(matches!(*started.stage.borrow(), Stage::AwaitingSecrets));
+    assert_eq!(
+        (
+            started.addressee.lease.to_string(),
+            started.addressee.service.as_str(),
+            started.addressee.epoch,
+            hex::encode(started.addressee.sender.to_bytes())
+        ),
+        (LEASE.to_owned(), TARGET, 1, SENDER.to_owned())
+    );
 }
 
 const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";

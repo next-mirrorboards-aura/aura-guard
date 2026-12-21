@@ -251,9 +251,13 @@ i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
 
 1. **Czeka na sekrety** (`AwaitingSecrets`). Pakiet otwiera w komórce `serve` swoim kluczem HPKE
    (`open_in_cell`), wyjmuje z niego klucz stanu (`Delivered::into_state_key`: jeden sekret
-   `state-key` o 32 bajtach, odmowa podaje same nazwy) i podaje strażnikowi tylko klucz, czas
-   podpisu, najmniejszą wysokość i swój klucz HPKE (`life::Delivery`; FW-183: klucze HPKE
-   i pakiet są poza strażnikiem). Pakiet podpisany więcej niż 120 s po zegarze strażnika to
+   `state-key` o 32 bajtach, odmowa podaje same nazwy) i podaje strażnikowi tylko klucz, warunki
+   pakietu, odbiorcę, dla którego go otworzył, i swój klucz HPKE (`life::Delivery`; FW-183: klucze
+   HPKE i pakiet są poza strażnikiem). Odbiorcę `serve` składa z adresata, którego oddaje mu
+   strażnik (`life::Addressee`: najem `AURA_CELL_LEASE`, usługa, epoka, skrót konfiguracji,
+   nadawca), a strażnik i tak porównuje go z własnym: pakiet otwarty dla innego najmu, usługi,
+   epoki, konfiguracji albo nadawcy to odmowa `NotForThisGuard` z nazwą pola (FW-306 po stronie
+   strażnika, nie na słowo `serve`). Pakiet podpisany więcej niż 120 s po zegarze strażnika to
    odmowa dostawy (FW-309, `CLOCK_LAG`: nadawca podpisuje dokładną chwilę, a zegar komórki może
    trochę odstawać). Strażnik czeka wtedy dalej.
 2. **Przyjmuje** jeden klucz na życie procesu: każda następna dostawa dostaje w obsłudze odpowiedź
@@ -261,7 +265,10 @@ i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
    (pomyłka w wysokości nie wisi jako sukces; nowy klucz to nowy proces). Przyjęcie i „już mam
    klucz” niosą dowód trzymania klucza: HMAC-SHA256(klucz stanu, `aura-cell/v1/held` ‖ klucz HPKE
    dostawy), który nadawca sprawdza swoim kluczem stanu (`aura_chain_sdk::secrets::verify_held`);
-   komórka, którą ktoś nakarmił innym kluczem, go nie poda. Od przyjęcia zegar strażnika to max(zegar ścienny, czas podpisu pakietu + czas
+   komórka, którą ktoś nakarmił innym kluczem, go nie poda. Odmowa `KeyHeld` niesie powód stanu
+   (np. ścieżkę pliku albo błąd lekkiego klienta) do `serve`, a dalej do nadawcy, który jest
+   zaufany (FW-309); najemca widzi w `/info` sam stan bez powodu. Kopia klucza do dowodów znika
+   przy przejściu w odmowę na zawsze. Od przyjęcia zegar strażnika to max(zegar ścienny, czas podpisu pakietu + czas
    monotoniczny od przyjęcia), jeden dla sprawdzeń wywołań, lekkiego klienta i ledgera
    (`clock.rs`): zegar komórki cofnięty po przyjęciu nie cofa strażnika poniżej czasu, który
    potwierdził nadawca. Pakiet jest pod klucz HPKE nowej komórki, więc jego czas jest nie
@@ -486,7 +493,8 @@ skrót podanych zmiennych wiąże pakiet sekretów (`aura_chain_sdk::cell::guard
 Najem komórki strażnik czyta z `AURA_CELL_LEASE` (`owner/dseq/gseq/oseq/provider`), tej samej
 zmiennej co komórka; skrót konfiguracji jej nie obejmuje (najem wiąże raport i pakiet). Skrót
 konfiguracji (`Config::config_hash`) liczy strażnik z podanych zmiennych swoich kopert, z wartościami
-bez przycinania, tak jak nadawca z koperty w SDL.
+bez przycinania, tak jak nadawca z koperty w SDL. Wartość spoza UTF-8 zatrzymuje strażnika tylko
+w zmiennej z jego przedrostkiem; pozostałych zmiennych procesu nie czyta.
 
 Sondę zdrowia `grpc.health.v1.Health` strażnik obsługuje bez podpisu od startu; mówi `SERVING`
 tylko w stanie `Serving`, a od zamykania `NOT_SERVING` (`korea::server::Server::ready_when`).

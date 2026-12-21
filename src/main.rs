@@ -18,7 +18,8 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use aura_chain_sdk::secrets::{DeliveredKey, STATE_KEY_BYTES};
+use aura_chain_sdk::cell::report_data::Service;
+use aura_chain_sdk::secrets::{DeliveredKey, OpenedFor, STATE_KEY_BYTES, Terms};
 use aura_guard::config::Config;
 use aura_guard::life::{self, Delivery, Started};
 use korea::envelope::Variables;
@@ -55,8 +56,18 @@ async fn serve() -> Result<(), String> {
         .try_send(Delivery {
             key: DeliveredKey {
                 key,
-                issued_at,
-                min_height: 0,
+                terms: Terms {
+                    epoch: config.guard.epoch,
+                    issued_at,
+                    min_height: 0,
+                    config: config.config_hash,
+                },
+                opened_for: OpenedFor {
+                    lease: config.lease.clone(),
+                    service: Service::parse(&config.guard.service_identity)
+                        .map_err(|error| format!("AURA_GUARD_SERVICE_IDENTITY: {error}"))?,
+                    sender: config.sender,
+                },
             },
             hpke: [0; 32],
             answer,
