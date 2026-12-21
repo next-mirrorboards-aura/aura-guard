@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use aura_chain_sdk::light::Checkpoint;
-use aura_chain_testing::blocks::{Chain, checkpoint, validators};
+use aura_chain_testing::blocks::{Chain, checkpoint, corrupt, validators};
 use aura_chain_testing::node::Node;
 use aura_chain_testing::vectors::staking;
 use aura_guard::ledger::Clock;
@@ -937,6 +937,25 @@ async fn a_clock_behind_the_checkpoint_waits_for_the_clock() {
         assert!(refusal.contains("clock"), "{refusal}");
         t.now.set(after(5, 1));
         assert_eq!(until(&mut latest, trusted).await, Ok(t.header(5)));
+    })
+    .await;
+}
+
+/// Nagłówek z przyszłości z podpisem, który się nie zgadza, to odmowa węzła: odstęp rośnie.
+#[tokio::test(start_paused = true)]
+async fn a_forged_header_from_the_future_is_a_refusal() {
+    let t = Test::new(chain(1..=8, &staking(DAYS_21).root), 3, DAYS_21);
+    corrupt(t.node.blocks.borrow_mut().get_mut(&8).unwrap(), "a");
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, 3).await;
+        t.node.top.set(8);
+        t.now.set(after(8, -15));
+        t.node.forget();
+        tokio::time::sleep(REFRESH * 10).await;
+        assert_eq!(*latest.borrow(), Ok(t.header(3)));
+        // Odmowa bez postępu podwaja odstęp (3, 6, 12 w 30 s).
+        assert!(t.node.gaps().len() <= 3, "{:?}", t.node.gaps());
     })
     .await;
 }
