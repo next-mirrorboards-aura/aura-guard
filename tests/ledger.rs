@@ -5,6 +5,8 @@
 //! Mirrorboards wpisy z dowodami tych wektorów. Stany aury mają obok rekordu wpisy bramki polityki
 //! usługi `mania/echo` (7) z dowodami z tej samej wysokości.
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1087,9 +1089,7 @@ async fn the_aura_node_refuses_an_answer_that_is_not_a_header() {
     }
 
     // Nikt nie słucha.
-    let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = unused.local_addr().unwrap();
-    drop(unused);
+    let address = common::refusing_address();
     refused(aura_node(address).header().await, "connect");
 }
 

@@ -1020,3 +1020,10 @@ pub fn late_body(body: &'static [u8], delay: Duration) -> ClientBody {
     });
     BodyExt::boxed(http_body_util::StreamBody::new(chunks))
 }
+
+/// Adres, z którym połączenie kończy się błędem od razu: port 0 na 127.0.0.1. Nikt na nim nie
+/// słucha ani go nie zwiąże (związanie portu 0 daje inny port), więc nie trzeba go trzymać; jądro
+/// odmawia od razu (Linux: connection refused, macOS: can't assign requested address).
+pub fn refusing_address() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
+}

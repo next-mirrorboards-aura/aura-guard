@@ -669,7 +669,7 @@ async fn a_chain_or_a_service_that_does_not_answer_is_unavailable() {
     guarding.stop().await;
     echo.stop().await;
 
-    let gone = echo_address_without_server().await;
+    let gone = format!("http://{}", refusing_address()).parse().unwrap();
     let guarding = guard(settings(), FakeChain::new(), gone).await;
     refused(
         &say_raw(&guarding, BODY, &signed(BODY)).await,
@@ -677,14 +677,6 @@ async fn a_chain_or_a_service_that_does_not_answer_is_unavailable() {
         "service_unavailable",
     );
     guarding.stop().await;
-}
-
-/// Adres, na którym nikt nie słucha.
-async fn echo_address_without_server() -> http::Uri {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    format!("http://{address}").parse().unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
