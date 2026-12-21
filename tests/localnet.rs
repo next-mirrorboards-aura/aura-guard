@@ -46,6 +46,7 @@ use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
     DelegationContent, DelegationKind, MsgCreateIdentityRequest, MsgCreateOwnedIdentityRequest,
     MsgRevokeDelegationRequest, MsgSetServiceRequest, PublicService, Service,
 };
+use mirrorboards_chain_sdk::installation::GasPrice;
 use mirrorboards_chain_sdk::{address, gas, tx};
 use xboards_echo_api::{EchoClient, SayRequest, WatchRequest};
 
@@ -148,6 +149,7 @@ async fn send(
             sequence,
         },
         gas::IDENTITY_GAS_LIMIT,
+        None,
         0,
     )
     .sign(private)
@@ -477,13 +479,29 @@ const POLICY_GAS: Gas = Gas {
     limit: |simulated| simulated.checked_mul(3).map(|gas| gas / 2),
 };
 
+/// Cena gazu instalacji localnetu ze spisu łańcucha Mirrorboards (FW-285).
+async fn gas_price(chain: &Chain<SharedHttp2Connection>) -> GasPrice {
+    let installation = chain
+        .installation(INSTALLATION)
+        .await
+        .unwrap()
+        .expect("the localnet lists its aura");
+    installation
+        .gas_price
+        .as_option()
+        .and_then(mirrorboards_chain_sdk::installation::gas_price)
+        .expect("the installation has a gas price")
+}
+
 /// Wysyła na aurę transakcję z wiadomością `message` z konta klucza `private`: symulacja, gaz
-/// według `gas`, podpis i blok; zwraca wysokość bloku albo odmowę łańcucha.
+/// według `gas`, opłata po cenie `price` płacona przez konto, podpis i blok; zwraca wysokość
+/// bloku albo odmowę łańcucha.
 async fn aura_send(
     aura: &AuraChain<SharedHttp2Connection>,
     private: &[u8; 32],
     message: buffa_types::google::protobuf::Any,
     gas: &Gas,
+    price: &GasPrice,
 ) -> Result<i64, AuraError> {
     let key = public(private);
     let account = aura
@@ -491,6 +509,7 @@ async fn aura_send(
         .await?
         .expect("the operator funded the aura account");
     let prepare = |gas_limit| {
+        let amount = aura_chain_sdk::fee::price(price.atto, gas_limit).expect("the fee");
         tx::prepare(
             INSTALLATION,
             vec![message.clone()],
@@ -500,6 +519,11 @@ async fn aura_send(
                 sequence: account.sequence,
             },
             gas_limit,
+            Some(&tx::Payment {
+                denom: &price.denom,
+                amount,
+                granter: None,
+            }),
             0,
         )
     };
@@ -525,6 +549,7 @@ async fn pin_allow_anyone(chain: &Chain<SharedHttp2Connection>) {
     use buffa::Message as _;
 
     let aura = aura().await;
+    let price = gas_price(chain).await;
     let service = chain.identity(SERVICE).await.unwrap().unwrap();
     let admin_key = random_key();
     let admin = aura_chain_sdk::account::of_key(&public(&admin_key)).unwrap();
@@ -541,7 +566,7 @@ async fn pin_allow_anyone(chain: &Chain<SharedHttp2Connection>) {
             "--gas-adjustment",
             "1.5",
             "--gas-prices",
-            "0uakt",
+            "0.025uakt",
         ])
         .args([
             "--keyring-backend",
@@ -571,6 +596,7 @@ async fn pin_allow_anyone(chain: &Chain<SharedHttp2Connection>) {
         &admin_key,
         aura_chain_sdk::policy::create_message(&admin, service.owner),
         &POLICY_GAS,
+        &price,
     )
     .await
     .unwrap();
@@ -609,6 +635,7 @@ async fn pin_allow_anyone(chain: &Chain<SharedHttp2Connection>) {
         &admin_key,
         aura_chain_sdk::policy::write_message(&admin, id, 0, policy),
         &POLICY_GAS,
+        &price,
     )
     .await
     .unwrap();
@@ -650,7 +677,7 @@ async fn pin_allow_anyone(chain: &Chain<SharedHttp2Connection>) {
             waited += Duration::from_millis(500);
         };
         let message = catalog::pin_message(&admin, service.number, &content, &signature, proof);
-        match aura_send(&aura, &admin_key, message, &PIN_GAS).await {
+        match aura_send(&aura, &admin_key, message, &PIN_GAS, &price).await {
             Ok(block) => break block,
             Err(AuraError::Node(ChainError::Refused {
                 codespace, code, ..
