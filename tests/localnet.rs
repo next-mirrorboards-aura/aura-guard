@@ -41,12 +41,12 @@ use connectrpc::{ErrorCode, Protocol};
 use mirrorboards_chain_sdk::chain::Chain;
 use mirrorboards_chain_sdk::chain::ChainError;
 use mirrorboards_chain_sdk::delegation;
+use mirrorboards_chain_sdk::installation::GasPrice;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
     DelegationContent, DelegationKind, MsgCreateIdentityRequest, MsgCreateOwnedIdentityRequest,
     MsgRevokeDelegationRequest, MsgSetServiceRequest, PublicService, Service,
 };
-use mirrorboards_chain_sdk::installation::GasPrice;
 use mirrorboards_chain_sdk::{address, gas, tx};
 use xboards_echo_api::{EchoClient, SayRequest, WatchRequest};
 
