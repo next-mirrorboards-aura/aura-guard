@@ -57,6 +57,8 @@ pub mod ratchet;
 pub mod refusal;
 mod registry;
 mod response;
+pub mod state;
+pub mod trust;
 
 pub use guard::{BoxError, Guard, GuardBody};
 

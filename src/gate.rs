@@ -590,6 +590,8 @@ mod tests {
             include_str!("refusal.rs"),
             include_str!("registry.rs"),
             include_str!("response.rs"),
+            include_str!("state.rs"),
+            include_str!("trust.rs"),
         ];
         let needle = ["Roles", "::Unknown"].concat();
         let uses: usize = sources

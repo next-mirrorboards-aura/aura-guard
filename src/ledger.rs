@@ -1,8 +1,8 @@
 //! Stan łańcucha Mirrorboards, który czyta strażnik: tożsamość po numerze i po nazwie i odwołanie
 //! delegacji, z kopii nagłówków Mirrorboards w aurze (FW-11, `mirrorlink`).
 //!
-//! [`ProvenLedger`] ufa tylko nagłówkowi aury L z węzła własnej instalacji (CometBFT `/commit`;
-//! później sprawdzi go lekki klient, `open.typ`). Bieżący korzeń Mirrorboards z przypięciem
+//! [`ProvenLedger`] ufa tylko nagłówkowi aury L, który sprawdził lekki klient strażnika
+//! ([`crate::trust`], FW-296), a nie węzłowi. Bieżący korzeń Mirrorboards z przypięciem
 //! (rekord `mirrorlink`, KP3) bierze z magazynu aury z dowodem z wysokości L−1 względem AppHash
 //! nagłówka L, a z węzła Mirrorboards wpisy magazynu tożsamości z dowodem z wysokości o jeden
 //! niższej niż nagłówek Mirrorboards. Węzłowi Mirrorboards nie ufa: wpis bez dowodu względem
@@ -32,8 +32,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aura_chain_sdk::header::{COMMIT_LIMIT, Header};
 use aura_chain_sdk::mirrorlink::{self, Aged, CurrentRootError};
+
+use crate::trust::{Header, Latest};
 use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
 use aura_chain_sdk::{catalog, policy};
 use aura_policy::Policies;
@@ -243,9 +244,10 @@ impl Expiry {
     }
 }
 
-/// Węzeł aury: najnowszy nagłówek (strażnik mu ufa) i wpisy magazynów aury z dowodem.
+/// Aura: najnowszy nagłówek, któremu ufa lekki klient strażnika, i wpisy magazynów aury
+/// z dowodem od węzła.
 pub trait Aura: Send + Sync + 'static {
-    /// Najnowszy nagłówek aury.
+    /// Najnowszy nagłówek aury, któremu ufa lekki klient strażnika.
     fn header(&self) -> impl Future<Output = Result<Header, LedgerError>> + Send;
 
     /// Wpis pod kluczem `key` magazynu aury `store` na wysokości `height`, z dowodem, w odpowiedzi
@@ -1119,19 +1121,20 @@ pub use aura_chain_sdk::chain::{
     CONTENT_MESSAGE_LIMIT as AURA_CONTENT_MESSAGE_LIMIT, MESSAGE_LIMIT as AURA_MESSAGE_LIMIT,
 };
 
-/// Węzeł aury: nagłówek przez CometBFT RPC (`/commit`, HTTP/1.1), wpisy z dowodem przez gRPC.
+/// Aura: nagłówek z lekkiego klienta strażnika ([`crate::trust::Follower`]), wpisy z dowodem
+/// od węzła przez gRPC.
 #[derive(Debug)]
 pub struct AuraNode {
     chain: aura_chain_sdk::chain::Chain<SharedHttp2Connection>,
     /// Ten sam węzeł i to samo połączenie z limitem odpowiedzi treści polityki.
     contents: aura_chain_sdk::chain::Chain<SharedHttp2Connection>,
-    rpc: std::net::SocketAddr,
+    latest: Latest,
 }
 
 impl AuraNode {
-    /// Klient węzła pod adresem gRPC `uri` i adresem CometBFT RPC `rpc`; łączy się przy każdym
-    /// nagłówku i przy pierwszym wpisie oraz po zerwaniu.
-    pub fn new(uri: http::Uri, rpc: std::net::SocketAddr) -> Self {
+    /// Węzeł pod adresem gRPC `uri` z nagłówkami lekkiego klienta `latest`; łączy się przy
+    /// pierwszym wpisie i po zerwaniu.
+    pub fn new(uri: http::Uri, latest: Latest) -> Self {
         let connection = Http2Connection::lazy_plaintext(uri.clone()).shared(16);
         let config = |limit| node_config(uri.clone(), limit);
         Self {
@@ -1143,57 +1146,14 @@ impl AuraNode {
                 connection,
                 config(AURA_CONTENT_MESSAGE_LIMIT),
             ),
-            rpc,
+            latest,
         }
-    }
-
-    /// Bajty odpowiedzi `GET /commit` węzła, najwyżej [`COMMIT_LIMIT`] (dłuższa jest odrzucana
-    /// bez czytania reszty).
-    async fn commit(&self) -> Result<Vec<u8>, LedgerError> {
-        let failed = |text: &str, failure: &dyn std::fmt::Display| {
-            error(format!("aura RPC {}: {text}: {failure}", self.rpc))
-        };
-        let stream = tokio::net::TcpStream::connect(self.rpc)
-            .await
-            .map_err(|failure| failed("connect", &failure))?;
-        let (mut sender, connection) =
-            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-                .await
-                .map_err(|failure| failed("handshake", &failure))?;
-        // hyper kończy połączenie, gdy giną nadawca i odpowiedź: z tym wywołaniem, także przy
-        // błędzie i przy limicie czasu, który porzuca wywołanie.
-        tokio::spawn(connection);
-
-        let request = http::Request::get("/commit")
-            .header(http::header::HOST, self.rpc.to_string())
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
-            .expect("a static request");
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|failure| failed("request", &failure))?;
-        if response.status() != http::StatusCode::OK {
-            return Err(error(format!(
-                "aura RPC {}: status {}",
-                self.rpc,
-                response.status()
-            )));
-        }
-
-        let body = http_body_util::Limited::new(response.into_body(), COMMIT_LIMIT);
-        let bytes = http_body_util::BodyExt::collect(body)
-            .await
-            .map_err(|failure| failed("body", &failure))?
-            .to_bytes();
-
-        Ok(bytes.to_vec())
     }
 }
 
 impl Aura for AuraNode {
     async fn header(&self) -> Result<Header, LedgerError> {
-        let body = self.commit().await?;
-        aura_chain_sdk::header::parse_commit(&body).map_err(|failure| error(failure.to_string()))
+        self.latest.borrow().clone().map_err(error)
     }
 
     async fn proven(&self, store: &str, key: &[u8], height: i64) -> Result<Proven, LedgerError> {

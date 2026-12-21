@@ -8,30 +8,24 @@
 //! - najwyższą wersję każdej polityki usługi ze skrótem treści: starsza daje
 //!   [`Unready::OlderVersion`], inna treść tej samej wersji [`Unready::ConflictingVersion`].
 //!
-//! Zapis jest atomowy (plik obok, fsync, zmiana nazwy, fsync katalogu) i idzie przed publikacją
-//! migawki, której dotyczy. Wysokość nagłówka sama idzie na dysk co [`HEIGHT_STEP`] bloków:
-//! niższa zapisana wysokość to dalej poprawna dolna granica. Strażnik nie zapisuje pliku, którego
-//! nie otworzyłby po restarcie, a katalog stanu trzyma jeden strażnik naraz (blokada
-//! [`RATCHET_LOCK`]). Uszkodzony plik zatrzymuje start strażnika. Zapadka to obrona w głąb:
-//! główną ochroną przed starym stanem jest limit wieku nagłówka. Węzeł, który kłamie, nie wbije
-//! jej wyżej bez dowodu względem nagłówka aury, któremu strażnik ufa; do lekkiego klienta aury
-//! (Z1) taki węzeł może jednak zablokować usługę na tym strażniku do ręcznego usunięcia pliku.
+//! Zapis jest atomowy ([`StateDir`]) i idzie przed publikacją migawki, której dotyczy. Wysokość
+//! nagłówka sama idzie na dysk co [`HEIGHT_STEP`] bloków: niższa zapisana wysokość to dalej
+//! poprawna dolna granica. Strażnik nie zapisuje pliku, którego nie otworzyłby po restarcie.
+//! Uszkodzony plik zatrzymuje start strażnika. Zapadka to obrona w głąb: główną ochroną przed
+//! starym stanem jest limit wieku nagłówka. Węzeł, który kłamie, nie wbije jej wyżej bez dowodu
+//! względem nagłówka aury, któremu ufa lekki klient strażnika ([`crate::trust`]).
 
 use std::collections::BTreeMap;
-use std::fs::TryLockError;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::gate::Unready;
+use crate::state::{StateDir, StateError};
 
 /// Nazwa pliku zapadki w katalogu stanu strażnika.
 pub const RATCHET_FILE: &str = "ratchet.json";
-
-/// Nazwa pliku blokady katalogu stanu: trzyma ją strażnik, który ma ten katalog.
-pub const RATCHET_LOCK: &str = "ratchet.lock";
 
 /// Co ile bloków sama wysokość nagłówka aury idzie na dysk.
 const HEIGHT_STEP: u64 = 64;
@@ -52,20 +46,9 @@ const MAX_VERSIONS: usize = 1024;
 /// Zapadki nie da się przeczytać albo zapisać.
 #[derive(Debug, thiserror::Error)]
 pub enum RatchetError {
-    /// Błąd wejścia i wyjścia.
-    #[error("the ratchet {path}: {error}")]
-    Io {
-        /// Plik albo katalog.
-        path: PathBuf,
-        /// Błąd systemu.
-        error: std::io::Error,
-    },
-    /// Katalog stanu ma inny strażnik.
-    #[error("the state of the guard {path} is held by another guard")]
-    Busy {
-        /// Plik blokady.
-        path: PathBuf,
-    },
+    /// Katalog stanu odmówił odczytu albo zapisu.
+    #[error("the ratchet: {0}")]
+    State(#[from] StateError),
     /// Zapadka po zapisie byłaby dłuższa, niż strażnik otworzy.
     #[error("the ratchet {path} would be longer than {MAX_FILE_BYTES} bytes")]
     TooLong {
@@ -130,12 +113,10 @@ struct Installation {
 /// Zapadka w katalogu stanu strażnika.
 #[derive(Debug)]
 pub struct Ratchet {
-    dir: PathBuf,
+    dir: Arc<StateDir>,
     state: Mutex<State>,
     /// Jeden zapis naraz, poza blokadą `state`: sprawdzenia nie czekają na fsync.
     writing: Mutex<()>,
-    /// Blokada katalogu stanu na całe życie strażnika.
-    _lock: std::fs::File,
 }
 
 #[derive(Debug)]
@@ -147,55 +128,30 @@ struct State {
 }
 
 impl Ratchet {
-    /// Zapadka z katalogu `dir`, który musi istnieć; bez pliku zapadka jest pusta.
-    pub fn open(dir: &Path) -> Result<Self, RatchetError> {
-        let io = |error| RatchetError::Io {
-            path: dir.to_owned(),
-            error,
-        };
-        if !std::fs::metadata(dir).map_err(io)?.is_dir() {
-            return Err(RatchetError::Damaged {
-                path: dir.to_owned(),
-                reason: "the state of the guard is not a directory".to_owned(),
-            });
-        }
-
-        let lock_path = dir.join(RATCHET_LOCK);
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|error| RatchetError::Io {
-                path: lock_path.clone(),
-                error,
-            })?;
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(RatchetError::Busy { path: lock_path }),
-            Err(TryLockError::Error(error)) => {
-                return Err(RatchetError::Io {
-                    path: lock_path,
-                    error,
+    /// Zapadka z katalogu stanu `dir`; bez pliku zapadka jest pusta.
+    pub fn open(dir: Arc<StateDir>) -> Result<Self, RatchetError> {
+        let path = dir.path(RATCHET_FILE);
+        let marks = match dir.read(RATCHET_FILE, MAX_FILE_BYTES) {
+            Ok(None) => Marks::default(),
+            Ok(Some(data)) => parse(&path, &data)?,
+            Err(StateError::Io { error, .. })
+                if error.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                return Err(RatchetError::Damaged {
+                    path,
+                    reason: error.to_string(),
                 });
             }
-        }
-
-        let path = dir.join(RATCHET_FILE);
-        let marks = match std::fs::File::open(&path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Marks::default(),
-            Err(error) => return Err(RatchetError::Io { path, error }),
-            Ok(file) => read(&path, file)?,
+            Err(error) => return Err(error.into()),
         };
 
         Ok(Self {
-            dir: dir.to_owned(),
+            dir,
             state: Mutex::new(State {
                 written: marks.clone(),
                 marks,
             }),
             writing: Mutex::new(()),
-            _lock: lock,
         })
     }
 
@@ -286,29 +242,16 @@ impl Ratchet {
         self.state.lock().expect("the ratchet lock is not poisoned")
     }
 
-    /// Zapis atomowy: plik obok, fsync, zmiana nazwy, fsync katalogu.
+    /// Zapis atomowy w katalogu stanu.
     fn write(&self, marks: &Marks) -> Result<(), RatchetError> {
-        let path = self.dir.join(RATCHET_FILE);
-        let temporary = self.dir.join(format!("{RATCHET_FILE}.next"));
-        let io = |path: &Path| {
-            let path = path.to_owned();
-            move |error| RatchetError::Io { path, error }
-        };
         let mut data = serde_json::to_vec(marks).expect("the marks serialize");
         data.push(b'\n');
         if u64::try_from(data.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
-            return Err(RatchetError::TooLong { path });
+            return Err(RatchetError::TooLong {
+                path: self.dir.path(RATCHET_FILE),
+            });
         }
-
-        let mut file = std::fs::File::create(&temporary).map_err(io(&temporary))?;
-        file.write_all(&data).map_err(io(&temporary))?;
-        file.sync_all().map_err(io(&temporary))?;
-        drop(file);
-        std::fs::rename(&temporary, &path).map_err(io(&path))?;
-        std::fs::File::open(&self.dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(io(&self.dir))?;
-        Ok(())
+        Ok(self.dir.write(RATCHET_FILE, &data)?)
     }
 }
 
@@ -369,26 +312,13 @@ fn needs_write(written: &Marks, next: &Marks) -> bool {
         })
 }
 
-/// Zapadka z otwartego pliku `file`, w granicach.
-fn read(path: &Path, file: std::fs::File) -> Result<Marks, RatchetError> {
+/// Zapadka z bajtów pliku `path`, w granicach.
+fn parse(path: &Path, data: &[u8]) -> Result<Marks, RatchetError> {
     let damaged = |reason: String| RatchetError::Damaged {
         path: path.to_owned(),
         reason,
     };
-    let mut data = Vec::new();
-    std::io::Read::read_to_end(
-        &mut std::io::Read::take(file, MAX_FILE_BYTES + 1),
-        &mut data,
-    )
-    .map_err(|error| RatchetError::Io {
-        path: path.to_owned(),
-        error,
-    })?;
-    if u64::try_from(data.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
-        return Err(damaged(format!("longer than {MAX_FILE_BYTES} bytes")));
-    }
-
-    let marks: Marks = serde_json::from_slice(&data).map_err(|error| damaged(error.to_string()))?;
+    let marks: Marks = serde_json::from_slice(data).map_err(|error| damaged(error.to_string()))?;
     if marks.installations.len() > MAX_INSTALLATIONS {
         return Err(damaged("too many installations".to_owned()));
     }
@@ -450,6 +380,11 @@ fn evict<K: Ord + Clone, V>(map: &mut BTreeMap<K, V>, limit: usize) {
 mod tests {
     use super::*;
 
+    /// Zapadka z katalogu stanu `dir`.
+    fn open(dir: &Path) -> Result<Ratchet, RatchetError> {
+        Ratchet::open(StateDir::open(dir).unwrap())
+    }
+
     const AURA: &str = "aura-test";
 
     fn pin(sequence: u64, policy: u64) -> PinMark {
@@ -477,13 +412,13 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
-        let ratchet = Ratchet::open(dir.path()).unwrap();
+        let ratchet = open(dir.path()).unwrap();
         ratchet.save(AURA, 40, Some((7, pin(3, 1))), None).unwrap();
 
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
         assert!(matches!(
             ratchet.save(AURA, 41, Some((7, pin(4, 1))), None),
-            Err(RatchetError::Io { .. })
+            Err(RatchetError::State(_))
         ));
         assert_eq!(
             ratchet.check_pin(AURA, 7, &pin(3, 1)),
@@ -494,7 +429,7 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         ratchet.save(AURA, 41, Some((7, pin(4, 1))), None).unwrap();
         drop(ratchet);
-        let reopened = Ratchet::open(dir.path()).unwrap();
+        let reopened = open(dir.path()).unwrap();
         assert_eq!(
             reopened.check_pin(AURA, 7, &pin(3, 1)),
             Err(Unready::OlderPin)
@@ -504,7 +439,7 @@ mod tests {
     #[test]
     fn the_marks_survive_a_restart_and_never_fall() {
         let dir = tempfile::tempdir().unwrap();
-        let ratchet = Ratchet::open(dir.path()).unwrap();
+        let ratchet = open(dir.path()).unwrap();
         assert_eq!(ratchet.aura_height(AURA), 0);
         ratchet
             .save(AURA, 40, Some((7, pin(3, 1))), Some(version(1, 2, 9)))
@@ -513,11 +448,6 @@ mod tests {
         ratchet
             .save(AURA, 30, Some((7, pin(2, 1))), Some(version(1, 1, 8)))
             .unwrap();
-        // Katalog stanu ma jeden strażnik naraz.
-        assert!(matches!(
-            Ratchet::open(dir.path()),
-            Err(RatchetError::Busy { .. })
-        ));
         // Sama wysokość idzie na dysk dopiero o HEIGHT_STEP wyżej niż zapisana.
         ratchet
             .save(AURA, 40 + HEIGHT_STEP - 1, None, None)
@@ -525,7 +455,7 @@ mod tests {
         assert_eq!(ratchet.aura_height(AURA), 40 + HEIGHT_STEP - 1);
         drop(ratchet);
 
-        let reopened = Ratchet::open(dir.path()).unwrap();
+        let reopened = open(dir.path()).unwrap();
         assert_eq!(reopened.aura_height(AURA), 40);
         assert_eq!(reopened.aura_height("aura-other"), 0);
         assert_eq!(reopened.check_pin(AURA, 7, &pin(3, 1)), Ok(()));
@@ -568,7 +498,7 @@ mod tests {
 
         reopened.save(AURA, 40 + HEIGHT_STEP, None, None).unwrap();
         drop(reopened);
-        let reopened = Ratchet::open(dir.path()).unwrap();
+        let reopened = open(dir.path()).unwrap();
         assert_eq!(reopened.aura_height(AURA), 40 + HEIGHT_STEP);
 
         // Nowe przypięcie albo wersja idą na dysk od razu, bez kroku wysokości.
@@ -576,7 +506,7 @@ mod tests {
             .save(AURA, 40 + HEIGHT_STEP, Some((7, pin(4, 2))), None)
             .unwrap();
         drop(reopened);
-        let reopened = Ratchet::open(dir.path()).unwrap();
+        let reopened = open(dir.path()).unwrap();
         assert_eq!(
             reopened.check_pin(AURA, 7, &pin(3, 1)),
             Err(Unready::OlderPin)
@@ -586,7 +516,7 @@ mod tests {
             .unwrap();
         drop(reopened);
         assert_eq!(
-            Ratchet::open(dir.path())
+            open(dir.path())
                 .unwrap()
                 .check_version(AURA, &version(1, 2, 9)),
             Err(Unready::OlderVersion)
@@ -598,7 +528,7 @@ mod tests {
     #[test]
     fn a_full_ratchet_opens_again() {
         let dir = tempfile::tempdir().unwrap();
-        let ratchet = Ratchet::open(dir.path()).unwrap();
+        let ratchet = open(dir.path()).unwrap();
         let pin = PinMark {
             sequence: u64::MAX,
             policy: u64::MAX,
@@ -626,7 +556,7 @@ mod tests {
         };
         ratchet.write(&full).unwrap();
         drop(ratchet);
-        let reopened = Ratchet::open(dir.path()).unwrap();
+        let reopened = open(dir.path()).unwrap();
         assert_eq!(reopened.lock().marks, full);
         let size = std::fs::metadata(dir.path().join(RATCHET_FILE))
             .unwrap()
@@ -717,26 +647,19 @@ mod tests {
             (long, "longer than"),
         ] {
             std::fs::write(&path, &damaged).unwrap();
-            let opened = Ratchet::open(dir.path());
+            let opened = open(dir.path());
             assert!(
                 matches!(&opened, Err(RatchetError::Damaged { reason: found, .. }) if found.contains(reason)),
                 "{}: {opened:?}",
                 &damaged[..damaged.len().min(80)]
             );
         }
-        std::fs::remove_file(&path).unwrap();
-        assert!(Ratchet::open(&path).is_err(), "a missing directory");
-        std::fs::write(&path, "{}").unwrap();
-        assert!(matches!(
-            Ratchet::open(&path),
-            Err(RatchetError::Damaged { .. })
-        ));
     }
 
     #[test]
     fn the_ratchet_holds_a_bounded_number_of_marks() {
         let dir = tempfile::tempdir().unwrap();
-        let ratchet = Ratchet::open(dir.path()).unwrap();
+        let ratchet = open(dir.path()).unwrap();
         for policy in 1..=u64::try_from(MAX_VERSIONS).unwrap() + 2 {
             ratchet
                 .save(AURA, 1, None, Some(version(policy, 1, 1)))
@@ -753,7 +676,7 @@ mod tests {
                 .unwrap();
         }
         drop(ratchet);
-        let reopened = Ratchet::open(dir.path()).unwrap();
+        let reopened = open(dir.path()).unwrap();
         let marks = &reopened.lock().marks;
         assert_eq!(marks.installations.len(), MAX_INSTALLATIONS);
         // Wypada najmniejszy klucz: instalacja testu jest po `aura-NN` i została.

@@ -9,10 +9,10 @@ jedną usługę. Decyzje przekroju 1: AF-Q185.
 Stan łańcucha Mirrorboards (tożsamości, nazwy, odwołania delegacji) strażnik czyta z kopii
 nagłówków Mirrorboards w aurze (FW-11, moduł `mirrorlink`):
 
-- **Węzeł aury instalacji**: strażnik **ufa** tylko jego nagłówkowi L z CometBFT RPC
-  (`AURA_GUARD_AURA_RPC`, `GET /commit`, odpowiedź najwyżej 1 MiB): chain-id instalacji, wysokość,
-  czas i AppHash. To świadome do czasu lekkiego klienta aury, który sprawdzi podpisy tego samego
-  nagłówka. Bieżący korzeń Mirrorboards z przypięciem (rekord `CurrentRoot` modułu `mirrorlink`,
+- **Węzeł aury instalacji**: strażnik mu **nie ufa**. Nagłówek aury L (chain-id instalacji,
+  wysokość, czas i AppHash) daje ledgerowi lekki klient strażnika, który sprawdza go podpisami
+  walidatorów od punktu kontrolnego instalacji (sekcja „Lekki klient aury”, FW-296). Bieżący
+  korzeń Mirrorboards z przypięciem (rekord `CurrentRoot` modułu `mirrorlink`,
   zapisywany przez EndBlocker aury tylko przy zmianie) strażnik bierze przez gRPC
   (`AURA_GUARD_AURA`, odpowiedź najwyżej 64 KiB) z dowodem ICS23 z wysokości L−1 i sprawdza go
   AppHashem nagłówka L. Dowód braku rekordu znaczy, że aura nie ma aktywnego klienta.
@@ -57,6 +57,67 @@ do limitu wieku, a potem odmawia `chain_unavailable`; przed pierwszym pobraniem 
 aura **udowodni** stan bez korzenia (klient zamrożony, wygasły albo odpięty, przypięcie innego
 łańcucha albo bez limitu wieku), ostatni korzeń kończy życie od razu, także dla wywołań w locie.
 Koniec zadania odświeżania (panika) kończy proces strażnika.
+
+## Lekki klient aury
+
+Lekki klient (`src/trust.rs`, rdzeń `aura_chain_sdk::light` i dostawca bloków
+`aura_chain_sdk::comet` z CometBFT RPC `AURA_GUARD_AURA_RPC`) biegnie na własnym wątku z własnym
+runtime'em tokio, więc pobieranie, parsowanie i podpisy nie zabierają wątków toru wywołań.
+Ledgerowi oddaje najnowszy zaufany nagłówek przez kanał; ledger nigdy nie pyta węzła o nagłówek.
+Koniec lekkiego klienta (błąd startu niżej albo panika) kończy proces strażnika.
+
+**Punkt kontrolny** (`AURA_GUARD_CHECKPOINT_HEIGHT`, `AURA_GUARD_CHECKPOINT_HASH`) to nagłówek
+aury, od którego strażnik ufa łańcuchowi. W produkcji kopertę strażnika składa `x deploy` (K18)
+i wpisuje do niej punkt z konfiguracji instalacji sprawdzonej podpisem operatora (FW-298),
+odnawiając go przy każdym renderze koperty. Na localnecie punkt bierze axmx z własnego węzła
+przy każdym `up` (najnowszy nagłówek, co najmniej wysokość 2). Strażnik nigdy nie bierze punktu
+od węzła sam.
+
+**Start**, zawsze od punktu z koperty:
+- blok punktu z podpisami (skrót równy punktowi, w oknie 14 dni), potem okres zaufania z dowodu
+  parametrów modułu staking (magazyn `staking`, klucz `0x51`) na wysokości h−1 względem AppHash
+  punktu: krótszy z 14 dni i 2/3 okresu odwiązania (FW-299). Dopiero wtedy cokolwiek idzie
+  w przód. Punkt poza okresem zaufania zatrzymuje strażnika: potrzebny jest nowy punkt od
+  `x deploy`, a zapisany stan niczego nie zmienia. Punkt starszy niż połowa okresu daje
+  ostrzeżenie w dzienniku.
+- zapisany stan tej instalacji (`trust.json` niżej) wyżej od punktu: zwykła aktualizacja od
+  punktu do jego wysokości (postęp zostaje między próbami), a łańcuch od punktu musi mieć tam
+  zapisany skrót. Zapisany stan nie wyżej od punktu niczego nie wnosi.
+- Punkt, który nie jest nagłówkiem swojej wysokości, łańcuch od punktu z innym skrótem niż
+  zapisany i uszkodzony plik zatrzymują strażnika z powodem. Brak odpowiedzi węzła albo dowodu
+  (każdy dowód parametrów ma termin `AURA_GUARD_LIGHT_TIMEOUT`) to tylko ponowienie.
+- Wymagania węzła: nieprzycięty stan na h−1 punktu, a bloki i zbiory walidatorów od punktu
+  w górę dostępne przez CometBFT RPC, dopóki punkt jest w kopercie.
+
+**Odświeżenie** co `AURA_GUARD_ROOT_REFRESH`: wysokość z `/header` węzła (tylko cel, nic
+więcej), aktualizacja z bisekcją najwyżej 16 MiB odpowiedzi w terminie
+`AURA_GUARD_LIGHT_TIMEOUT`, sprawdzanym przed każdym żądaniem do węzła (każdy przyjęty blok
+zostaje; gdy skończy się termin albo budżet, następne odświeżenie celuje we front bisekcji, a nie
+od nowa w czubek, więc duże zbiory walidatorów i wolny węzeł też idą naprzód),
+potem dowód parametrów staking na L−1 względem AppHash nowego L. Bez tego dowodu L nie idzie do
+ledgera, a okres z dowodu obowiązuje następne odświeżenie. Po odmowie podpisów, dowodu albo
+limitów odstęp rośnie dwukrotnie do 1 min, a odmowa trafia do dziennika jako ostrzeżenie
+(możliwy atak). Gdy zaufany nagłówek jest starszy niż połowa okresu zaufania, dziennik ostrzega.
+Zaufanie, które wygasło (aura stoi albo węzeł nie daje bloków dłużej niż okres), daje każdemu
+wywołaniu `chain_unavailable` z poleceniem nowego punktu powyżej ostatniego nagłówka.
+
+**Stan zaufania** `trust.json` w katalogu stanu: instalacja, wysokość i skrót nagłówka, któremu
+strażnik już ufał. To nie jest punkt zaufania: nagłówek z pliku nigdy nie staje się zaufany sam,
+a plik tylko wykrywa, że łańcuch od punktu po restarcie nie jest tym, któremu strażnik ufał
+(W2; uwierzytelnienie pliku to otwarta decyzja Q5). Stan innej instalacji strażnik pomija. Zapis
+jest atomowy, co 64 bloki i przy każdej zmianie zbioru walidatorów, a błąd zapisu to tylko
+ostrzeżenie. Katalog stanu musi być trwały (nie `emptyDir`), inaczej restart nie wykryje
+cofnięcia łańcucha i zgubi zapadkę.
+
+Świadome granice:
+- Zegar strażnika cofnięty o mniej niż dryf lekkiego klienta (10 s) przejdzie niezauważony.
+  Zegar cofnięty bardziej poniżej czasu zaufanego nagłówka daje odmowę z powodem i ponowienie,
+  aż zegar wróci.
+- Reset aury z tym samym chain-id: zapisany stan i zapadka należą do starego łańcucha, więc
+  strażnik nie wstanie (łańcuch od punktu przeczy zapisanemu albo jest niższy niż zapisany stan,
+  wtedy ponawia z powodem) albo odmówi. Operator usuwa wtedy `trust.json`
+  i `ratchet.json` po sprawdzeniu, że nowa aura jest tą, której strażnik ma służyć. Każdy `up`
+  localnetu daje strażnikowi świeży katalog stanu.
 
 ## Bramka polityki usługi
 
@@ -140,14 +201,11 @@ próbuje zapisać je znowu. Sama wysokość
 nagłówka idzie na dysk co 64 bloki: niższa zapisana wysokość to dalej poprawna dolna granica.
 Pełna zapadka (4 instalacje, 64 przypięcia i 1024 wersje na instalację) mieści się w 1 MiB,
 a dłuższej strażnik nie zapisuje. Uszkodzony plik zatrzymuje start strażnika. Katalog stanu ma
-jeden strażnik naraz: blokada `ratchet.lock` trwa całe jego życie, a drugi strażnik na tym samym
-katalogu nie startuje.
+jeden strażnik naraz: blokada `state.lock` (`src/state.rs`, jedna dla zapadki i stanu zaufania)
+trwa całe jego życie, a drugi strażnik na tym samym katalogu nie startuje.
 
-Zapadka to obrona w głąb: główną ochroną przed starym stanem jest limit wieku nagłówka. Do
-lekkiego klienta aury (Z1) węzeł aury, któremu strażnik ufa, może wbić zapadkę wysoko (np. przy
-resecie łańcucha z tym samym chain-id) i zablokować usługę na tym strażniku. Wtedy trzeba ręcznie
-usunąć `ratchet.json` po sprawdzeniu, że aura jest tą, której strażnik ma służyć. Reset localnetu
-daje strażnikowi świeży katalog stanu.
+Zapadka to obrona w głąb: główną ochroną przed starym stanem jest limit wieku nagłówka, a nagłówki
+sprawdza lekki klient.
 
 ## Widok strażnika
 
@@ -317,16 +375,19 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | Zmienna | Znaczenie |
 |---|---|
 | `AURA_GUARD_AURA` | adres gRPC węzła aury instalacji z bieżącym korzeniem Mirrorboards z dowodem, np. `127.0.0.1:9190` |
-| `AURA_GUARD_AURA_RPC` | adres CometBFT RPC tego samego węzła aury, np. `127.0.0.1:26757`: nagłówek, któremu strażnik ufa; podany wprost |
+| `AURA_GUARD_AURA_RPC` | adres CometBFT RPC tego samego węzła aury, np. `127.0.0.1:26757`: bloki i zbiory walidatorów dla lekkiego klienta; podany wprost |
+| `AURA_GUARD_CHECKPOINT_HEIGHT` | wysokość punktu kontrolnego instalacji, co najmniej 2 |
+| `AURA_GUARD_CHECKPOINT_HASH` | skrót nagłówka punktu kontrolnego, 64 znaki szesnastkowe |
 | `AURA_GUARD_CHAIN` | adres gRPC węzła łańcucha Mirrorboards z wpisami z dowodem, np. `127.0.0.1:9090`; strażnik mu nie ufa |
 | `AURA_GUARD_CHAIN_ID` | chain-id łańcucha Mirrorboards |
 | `AURA_GUARD_INSTALLATION` | instalacja Aury: chain-id jej aura chaina, np. `aura-localnet` |
 | `AURA_GUARD_SERVICE` | adres usługi za strażnikiem (h2c), np. `127.0.0.1:8091` |
 | `AURA_GUARD_SERVICE_TYPE` | typ usługi, np. `xboards.echo.v1.Echo` |
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
-| `AURA_GUARD_STATE` | katalog stanu strażnika, który musi istnieć: zapadka `ratchet.json`; bez niego strażnik nie wstaje |
+| `AURA_GUARD_STATE` | trwały katalog stanu strażnika, który musi istnieć: zapadka `ratchet.json` i stan zaufania `trust.json`; bez niego strażnik nie wstaje |
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
-| `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury w tle; domyślnie `3s` |
+| `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury w tle i odświeżeń lekkiego klienta; domyślnie `3s` |
+| `AURA_GUARD_LIGHT_TIMEOUT` | termin jednej aktualizacji lekkiego klienta z bisekcją; domyślnie `30s` |
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
 | `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia Connect (nagłówki odpowiedzi usługi); domyślnie `10s` |
 | `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na każde inne wywołanie, czyli całą akcję; domyślnie `5m` |
@@ -334,7 +395,7 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS` (inaczej strażnik nie wstaje i mówi dlaczego); domyślnie `32` |
 
 Sonda zdrowia `grpc.health.v1.Health` odpowiada strażnik, bez podpisu. Na localnecie strażnika
-uruchamia `axmx` i losuje token przy każdym `up`.
+uruchamia `axmx`, który przy każdym `up` losuje token i bierze punkt kontrolny.
 
 ## Układ
 
@@ -344,6 +405,9 @@ uruchamia `axmx` i losuje token przy każdym `up`.
   i widok strażnika (`aura.guard.v1.Guard`).
 - `src/ledger.rs`: stan łańcucha Mirrorboards z kopii w aurze (cechy `Ledger` i `View`,
   `ProvenLedger` nad węzłem aury `AuraNode` i węzłem Mirrorboards `MirrorboardsNode`).
+- `src/trust.rs`: lekki klient aury (`Follower`) i stan zaufania `trust.json`.
+- `src/state.rs`: katalog stanu z blokadą i zapisem atomowym.
+- `src/ratchet.rs`: zapadka.
 - `src/nonces.rs`: pamięć nonce.
 - `src/refusal.rs`: tabela powodów i odpowiedź w protokole żądania.
 - `src/main.rs`: proces i koperta.
@@ -365,6 +429,19 @@ przed pytaniem o odwołanie, nonce wolny po odmowie), limity czasu (łańcuch, c
 koniec okna i delegacji w trakcie ciała, limity wywołań w locie (129. obserwator `watch
 --follow` dostaje szybką odmowę, a po zamknięciu jednego strumienia wywołanie przechodzi),
 limit ciał w locie, przydział nonce na tożsamość i kształt odmowy na drucie.
+
+Testy `tests/trust.rs` sprawdzają lekki klient na łańcuchu z tendermint-testgen podpisanym
+kluczami ed25519, z AppHash z wektorów parametrów staking (`aura-chain-sdk`,
+`testdata/light/staking.json`), na atrapie CometBFT RPC i ze wstrzymanym czasem tokio: wejście
+od punktu i śledzenie aury, restart od punktu do zapisanej wysokości (także w kilku
+aktualizacjach), zapisany nagłówek spoza łańcucha punktu (podpisany przez obcy zbiór) i powyżej
+węzła, zapis nie wyżej od punktu, punkt, który nie jest nagłówkiem swojej wysokości, punkt poza
+okresem z dowodu i poza oknem wejścia (także przy świeżym zapisie), wygaśnięcie okresu z dowodu,
+nagłówek bez dowodu okresu (brak, dowód innego korzenia, brak odpowiedzi), uszkodzony plik (pole,
+skrót, wysokość, JSON, rozmiar), stan innej instalacji, zegar cofnięty poniżej punktu, zapis przy
+zmianie zbioru, rosnący odstęp po odmowie bloku,
+wysokość z `/header` tylko jako cel, długa droga przez zbiory bez wspólnych walidatorów w kilku
+odświeżeniach z terminem i termin, który mieści tylko dwa bloki (front bisekcji).
 
 Test na localnecie: usługa strażnika `mania/echo` na łańcuchu Mirrorboards (test ją zakłada
 stałymi kluczami testowymi, gdy jej nie ma, a `mania` jest wolna albo jego), przypięta polityka
