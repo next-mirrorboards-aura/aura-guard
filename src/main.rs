@@ -13,6 +13,7 @@
 //! strażnika ([`aura_guard::life`]) biegnie obok, a jego koniec to koniec procesu.
 
 use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt as _;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,6 +45,8 @@ async fn serve() -> Result<(), String> {
     secrets
         .insert(STATE_KEY_SECRET, Zeroizing::new(key.to_vec()))
         .map_err(|error| error.to_string())?;
+    // Ta kopia klucza nie żyje dalej w stanie tej funkcji przez całe życie procesu (N3).
+    drop(key);
     let issued_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "the clock is before 1970".to_owned())?
@@ -88,7 +91,8 @@ fn take_state_key(
         .into_iter()
         .filter_map(|(name, value)| {
             if name == STATE_KEY_VARIABLE {
-                text = Some(value.into_string().map(Zeroizing::new));
+                // Bajty, nie tekst: błąd UTF-8 nie oddaje niezerowanej kopii wartości (N3).
+                text = Some(Zeroizing::new(value.into_vec()));
                 None
             } else {
                 Some((name, value))
@@ -96,17 +100,15 @@ fn take_state_key(
         })
         .collect();
     let refused = || format!("{STATE_KEY_VARIABLE} must be 64 lowercase hexadecimal characters");
-    let text = text
-        .ok_or_else(|| format!("{STATE_KEY_VARIABLE} is required"))?
-        .map_err(|_| refused())?;
+    let text = text.ok_or_else(|| format!("{STATE_KEY_VARIABLE} is required"))?;
     if !text
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        .iter()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
     {
         return Err(refused());
     }
     let mut key = Zeroizing::new([0; 32]);
-    hex::decode_to_slice(text, key.as_mut_slice()).map_err(|_| refused())?;
+    hex::decode_to_slice(&*text, key.as_mut_slice()).map_err(|_| refused())?;
     Ok((key, Variables::from_os_pairs(rest)))
 }
 

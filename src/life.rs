@@ -2,7 +2,8 @@
 //!
 //! 1. [`Stage::AwaitingSecrets`]: strażnik czeka na pakiet sekretów, który otworzyła komórka
 //!    (`aura_chain_sdk::secrets::open_in_cell`), z jednym sekretem [`STATE_KEY_SECRET`]. Pakiet
-//!    podpisany później niż teraz na zegarze strażnika to odmowa dostawy (FW-309); pakiet bez
+//!    podpisany później niż teraz na zegarze strażnika plus [`CLOCK_LAG`] to odmowa dostawy
+//!    (FW-309); pakiet bez
 //!    klucza stanu albo z czymś więcej też. Odmowa wraca do komórki, a strażnik czeka dalej.
 //! 2. Przyjęcie: zegar strażnika dostaje dolną granicę z czasu podpisu pakietu ([`crate::clock`]),
 //!    a każda następna dostawa dostaje odpowiedź „już mam klucz” (jeden klucz na życie procesu).
@@ -19,7 +20,7 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -38,6 +39,13 @@ use crate::state::{StateDir, StateKey};
 use crate::trust::{Follower, Following, Header, ParamsNode, TrustError};
 use crate::{BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Settings, nonces};
 
+/// Najwięcej, o ile zegar strażnika może być wcześniejszy niż podpisany czas pakietu (FW-309):
+/// nadawca podpisuje dokładny czas, bez zaokrąglenia w dół, a zegar komórki może trochę odstawać.
+/// Od przyjęcia zegar strażnika i tak nie schodzi poniżej tego czasu ([`crate::clock`]), więc
+/// strażnik po restarcie nie wchodzi w obsługę przed końcem poprzedniego procesu (M1 przeglądu
+/// kodu S3).
+pub const CLOCK_LAG: Duration = Duration::from_secs(120);
+
 /// Nazwa jedynego sekretu strażnika: klucz stanu (FW-302), dokładnie 32 bajty.
 pub const STATE_KEY_SECRET: &str = "state-key";
 
@@ -55,17 +63,17 @@ pub struct Delivery {
 pub enum Accepted {
     /// Ten pakiet dał strażnikowi klucz stanu.
     Now,
-    /// Strażnik już ma klucz stanu z wcześniejszego pakietu i tego nie bierze; nadawca nie musi
-    /// wysyłać dalej (L1).
+    /// Strażnik już ma klucz stanu z wcześniejszego pakietu, obsługuje i tego nie bierze; nadawca
+    /// nie musi wysyłać dalej (L1).
     AlreadyHeld,
 }
 
 /// Odmowa dostawy: strażnik czeka na następną.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DeliveryRefused {
-    /// Pakiet podpisany później niż teraz na zegarze strażnika (FW-309).
+    /// Pakiet podpisany później niż teraz na zegarze strażnika plus [`CLOCK_LAG`] (FW-309).
     #[error(
-        "the package was signed at {issued_at} s, after the clock of the guard ({now} s; FW-309)"
+        "the package was signed at {issued_at} s, more than 120 s after the clock of the guard ({now} s; FW-309)"
     )]
     IssuedLater {
         /// Czas podpisu, sekundy Unix.
@@ -81,6 +89,14 @@ pub enum DeliveryRefused {
     NotAStateKey {
         /// Nazwy sekretów pakietu.
         names: Vec<String>,
+    },
+    /// Strażnik ma już klucz stanu z wcześniejszego pakietu, ale nie obsługuje (L1 przeglądu
+    /// S3): pakiet z wysokością, której aura nie osiąga, nie wisi jako sukces. Nowy klucz to nowy
+    /// proces.
+    #[error("the guard already holds a state key and does not serve: {stage}")]
+    KeyHeld {
+        /// Stan strażnika z powodem.
+        stage: String,
     },
 }
 
@@ -156,6 +172,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
             .expect("a socket address makes a URI")
     };
     let state = StateDir::open(&envelope.state).map_err(|error| error.to_string())?;
+    token_dir(&token_file, &envelope.state)?;
     let ratchet = Arc::new(Ratchet::open(Arc::clone(&state)).map_err(|error| error.to_string())?);
     let settings = Settings {
         chain_id: envelope.chain_id,
@@ -336,7 +353,7 @@ pub async fn live<S: Start>(
     let Running { light, refresh } = start.start(key, clock.as_clock(), latest);
     let mut light = light;
     let mut refresh = refresh;
-    let mut held = pin!(answer_held(deliveries));
+    let mut held = pin!(answer_held(deliveries, stage.subscribe()));
 
     let progress = pin!(async {
         // FW-309: zaufana aura co najmniej na wysokości z pakietu. Bramka czyta ten sam kanał
@@ -350,6 +367,10 @@ pub async fn live<S: Start>(
                 ),
                 Err(reason) => reason.clone(),
             };
+            let changed = !matches!(&*stage.borrow(), Stage::Starting { reason: shown } if *shown == reason);
+            if changed {
+                tracing::info!(%reason, "the guard is starting");
+            }
             stage.send_replace(Stage::Starting { reason });
             if gate.changed().await.is_err() {
                 // Lekki klient skończył: jego koniec rozstrzyga gałąź `light`.
@@ -403,16 +424,64 @@ pub async fn live<S: Start>(
     }
 }
 
+/// Sprawdza katalog pliku tokenu `token_file` (L4 przeglądu kodu S3): należy do strażnika, nikt
+/// inny w nim nie pisze i nie leży w katalogu stanu `state`. Kto pisze w tym katalogu, ten może
+/// zająć plik tymczasowy tokenu, a strażnik zapisuje token raz na życie (L6) i bez niego odmawia
+/// wszystkiego; katalog stanu trzyma za to dostawca (FW-305), a nie usługa, która czyta token.
+fn token_dir(token_file: &Path, state: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = token_file
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| format!("the token file {} has no directory", token_file.display()))?;
+    let real = |path: &Path| {
+        std::fs::canonicalize(path).map_err(|error| format!("{}: {error}", path.display()))
+    };
+    let (dir, state) = (real(dir)?, real(state)?);
+    if dir.starts_with(&state) {
+        return Err(format!(
+            "the token file {} lies in the state directory {} of the guard",
+            token_file.display(),
+            state.display()
+        ));
+    }
+    let metadata = std::fs::metadata(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(format!(
+            "the directory {} of the token file belongs to another user than the guard",
+            dir.display()
+        ));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "others than the guard may write in the directory {} of the token file (mode {:o})",
+            dir.display(),
+            metadata.mode() & 0o777
+        ));
+    }
+    Ok(())
+}
+
 /// Stan odmowy na zawsze z powodem `reason`.
 fn refuse(stage: &watch::Sender<Stage>, reason: String) {
+    // Powód zostaje w dzienniku i w stanie; dzwoniący dostaje tylko nazwę stanu (N2).
     tracing::error!(%reason, "the guard refuses all calls");
     stage.send_replace(Stage::Refusing { reason });
 }
 
-/// Odpowiada „już mam klucz” na każdą dostawę po przyjęciu; po zamknięciu kanału czeka bez końca.
-async fn answer_held(mut deliveries: mpsc::Receiver<Delivery>) -> Infallible {
+/// Odpowiada na każdą dostawę po przyjęciu: „już mam klucz” w obsłudze, a poza nią odmowa ze
+/// stanem z `stage`; po zamknięciu kanału czeka bez końca.
+async fn answer_held(
+    mut deliveries: mpsc::Receiver<Delivery>,
+    stage: watch::Receiver<Stage>,
+) -> Infallible {
     while let Some(Delivery { answer, .. }) = deliveries.recv().await {
-        let _answered = answer.send(Ok(Accepted::AlreadyHeld));
+        let answered = match stage.borrow().reason() {
+            None => Ok(Accepted::AlreadyHeld),
+            Some(stage) => Err(DeliveryRefused::KeyHeld { stage }),
+        };
+        let _answered = answer.send(answered);
     }
     std::future::pending().await
 }
@@ -425,7 +494,7 @@ fn accept(delivered: &Delivered, clock: &GuardClock) -> Result<StateKey, Deliver
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970")
         .as_secs();
-    if delivered.issued_at > now {
+    if delivered.issued_at > now.saturating_add(CLOCK_LAG.as_secs()) {
         return Err(DeliveryRefused::IssuedLater {
             issued_at: delivered.issued_at,
             now,
@@ -452,4 +521,40 @@ fn token() -> GuardToken {
     let mut bytes = zeroize::Zeroizing::new([0; 32]);
     getrandom::fill(bytes.as_mut_slice()).expect("the system has randomness");
     GuardToken::from_bytes(&bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::token_dir;
+
+    #[test]
+    fn the_token_lies_outside_the_state_in_a_directory_only_the_guard_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let (state, tokens) = (root.path().join("state"), root.path().join("tokens"));
+        std::fs::create_dir(&state).unwrap();
+        std::fs::create_dir(&tokens).unwrap();
+        let mode = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(&tokens, 0o755);
+        token_dir(&tokens.join("token"), &state).unwrap();
+
+        for writable in [0o775, 0o757, 0o777] {
+            mode(&tokens, writable);
+            let error = token_dir(&tokens.join("token"), &state).unwrap_err();
+            assert!(error.contains("may write"), "{error}");
+        }
+        mode(&tokens, 0o700);
+
+        let error = token_dir(&state.join("token"), &state).unwrap_err();
+        assert!(error.contains("state directory"), "{error}");
+        let error = token_dir(&root.path().join("state/../state/token"), &state).unwrap_err();
+        assert!(error.contains("state directory"), "{error}");
+        let error = token_dir(std::path::Path::new("token"), &state).unwrap_err();
+        assert!(error.contains("no directory"), "{error}");
+        let error = token_dir(&root.path().join("missing/token"), &state).unwrap_err();
+        assert!(error.contains("missing"), "{error}");
+    }
 }

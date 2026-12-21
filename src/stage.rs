@@ -3,6 +3,8 @@
 //!
 //! Wywołanie poza [`Stage::Serving`] dostaje odmowę [`crate::refusal::Reason::NotServing`]
 //! i nie dotyka usługi; pytanie o widok strażnika dostaje `unavailable` z tym samym szczegółem.
+//! Szczegół mówi tylko, który to stan ([`Stage::refusal`]): powód ([`Stage::reason`], np. ścieżki,
+//! błędy lekkiego klienta) idzie do dziennika i do komórki, nie do nieuwierzytelnionych dzwoniących.
 
 use std::time::SystemTime;
 
@@ -36,8 +38,20 @@ pub enum Stage {
 }
 
 impl Stage {
-    /// Szczegół odmowy wywołania w tym stanie; `None` w [`Stage::Serving`].
-    pub fn refusal(&self) -> Option<String> {
+    /// Szczegół odmowy wywołania w tym stanie, bez powodu; `None` w [`Stage::Serving`].
+    pub fn refusal(&self) -> Option<&'static str> {
+        match self {
+            Self::AwaitingSecrets => Some("the guard awaits its secrets"),
+            Self::Starting { .. } => Some("the guard is starting"),
+            Self::Serving { .. } => None,
+            Self::Refusing { .. } => {
+                Some("the guard refuses all calls until its operator starts it anew")
+            }
+        }
+    }
+
+    /// Stan z powodem, dla dziennika i komórki; `None` w [`Stage::Serving`].
+    pub fn reason(&self) -> Option<String> {
         match self {
             Self::AwaitingSecrets => Some("the guard awaits its secrets".to_owned()),
             Self::Starting { reason } => Some(format!("the guard is starting: {reason}")),

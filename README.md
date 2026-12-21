@@ -246,29 +246,38 @@ Strażnik (`life::start`, `life::live`) obsługuje wywołania dopiero wtedy, gdy
 i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
 
 1. **Czeka na sekrety** (`AwaitingSecrets`). Komórka podaje pakiet, który otworzyła
-   (`aura_chain_sdk::secrets::open_in_cell`), i dostaje odpowiedź. Pakiet podpisany później niż
-   teraz na zegarze strażnika to odmowa dostawy (FW-309); pakiet z czymś innym niż jeden sekret
+   (`aura_chain_sdk::secrets::open_in_cell`), i dostaje odpowiedź. Pakiet podpisany więcej niż
+   120 s po zegarze strażnika to odmowa dostawy (FW-309, `CLOCK_LAG`: nadawca podpisuje dokładną
+   chwilę, a zegar komórki może trochę odstawać); pakiet z czymś innym niż jeden sekret
    `state-key` o 32 bajtach też (odmowa podaje nazwy, nigdy wartości). Strażnik czeka wtedy dalej.
-2. **Przyjmuje** jeden pakiet na życie procesu: każda następna dostawa dostaje odpowiedź „już mam
-   klucz”. Od przyjęcia zegar strażnika to max(zegar ścienny, czas podpisu pakietu + czas
+2. **Przyjmuje** jeden pakiet na życie procesu: każda następna dostawa dostaje w obsłudze odpowiedź
+   „już mam klucz”, a przed nią odmowę `KeyHeld` ze stanem, np. „czekam na wysokość 5, zaufana 4”
+   (pomyłka w wysokości nie wisi jako sukces; nowy klucz to nowy proces). Od przyjęcia zegar strażnika to max(zegar ścienny, czas podpisu pakietu + czas
    monotoniczny od przyjęcia), jeden dla sprawdzeń wywołań, lekkiego klienta i ledgera
    (`clock.rs`): zegar komórki cofnięty po przyjęciu nie cofa strażnika poniżej czasu, który
-   potwierdził nadawca.
+   potwierdził nadawca. Pakiet jest pod klucz HPKE nowej komórki, więc jego czas jest nie
+   wcześniejszy niż jej start, a zatem niż koniec poprzedniego procesu.
 3. **Wstaje** (`Starting`): lekki klient biegnie z kluczem, ledger odświeża korzeń, a strażnik
    czeka, aż zaufany nagłówek aury ma co najmniej najmniejszą wysokość z pakietu. W S4 tu
    (AF-Q270) dojdzie sprawdzenie, że raport komórki wiąże najem i skrót konfiguracji strażnika.
 4. **Obsługuje** (`Serving`): losuje 32-bajtowy token, zapisuje go atomowo (0444) do pliku
    `KOREA_CALLER_GUARD_TOKEN_FILE`, który czyta usługa (`korea::caller::GuardTokenFile`),
-   i dopiero wtedy przyjmuje wywołania. Jeden token i jeden zapis na życie procesu; plik zostaje
+   i dopiero wtedy przyjmuje wywołania. Katalog tego pliku należy do strażnika, nikt inny w nim
+   nie pisze i nie leży w katalogu stanu; inaczej strażnik nie startuje (ktoś, kto pisze w tym
+   katalogu, zająłby plik tymczasowy tokenu). Jeden token i jeden zapis na życie procesu; plik zostaje
    także po błędzie. Wywołanie podpisane w sekundzie wcześniejszej niż wejście w obsługę dostaje
    `signed_before_serving`: po restarcie pamięć nonce jest pusta, a `x` podpisuje je jeszcze
-   raz, raz. Podpis ma dokładność sekundy, więc wywołanie z sekundy wejścia przechodzi.
+   raz, raz. Podpis ma dokładność sekundy, więc wywołanie z sekundy wejścia przechodzi; cięcie
+   AF-Q281 daje czas podpisu w milisekundach, okno czasu wywołania 60 s wstecz i 5 s naprzód
+   i wejście w obsługę dopiero 5 s po starcie, a wtedy strażnik przyjmuje tylko czas podpisu
+   późniejszy niż wejście w obsługę.
 5. **Odmawia na zawsze** (`Refusing`) po błędzie, którego sam nie naprawi: stan zaufania, którego
    nie przyjmie, punkt, który przeczy łańcuchowi, wygasłe zaufanie, plik tokenu, którego nie
    zapisze, dostawa zamknięta przed sekretami. Proces działa dalej i mówi powód; kończy go tylko
    awaria lekkiego klienta albo odświeżania korzenia.
 
-Poza `Serving` wywołanie dostaje `not_serving` ze stanem, bez łańcucha, ciała i usługi.
+Poza `Serving` wywołanie dostaje `not_serving` z nazwą stanu, bez łańcucha, ciała i usługi. Powód
+stanu (ścieżki, błędy lekkiego klienta) idzie do dziennika i do komórki, nie do dzwoniących.
 
 ## Widok strażnika
 

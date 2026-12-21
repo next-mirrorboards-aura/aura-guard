@@ -125,8 +125,11 @@ pub(crate) async fn before_body<L: Ledger>(
     // przejść przez poprzedni proces, więc strażnik go nie przyjmuje (M2 przeglądu planu K17 S3).
     // Podpis jest już sprawdzony: odmowa nie mówi nic o wywołaniu, którego nikt nie podpisał.
     // Dzwoniący podpisuje czas w pełnych sekundach, więc strażnik porównuje pełne sekundy:
-    // wywołanie z sekundy wejścia w obsługę przechodzi. Powtórka z tej samej sekundy wymagałaby
-    // restartu w niej, a restart potrzebuje nowego pakietu sekretów i zaufanej aury.
+    // wywołanie z sekundy wejścia w obsługę przechodzi. Zostaje okno: okno czasu wywołania sięga
+    // 60 s naprzód (`call::check_content`), więc poprzedni proces mógł przyjąć wywołanie z czasem
+    // podpisu po swoim końcu, a to wywołanie przechodzi tu jeszcze raz (M1 przeglądu kodu S3).
+    // Zamyka je cięcie AF-Q281: czas podpisu w milisekundach, okno 5 s naprzód, obsługa dopiero
+    // 5 s po starcie i porównanie ścisłe.
     if call.time().seconds < timestamp(since).seconds {
         return Err(Refusal::new(
             Reason::SignedBeforeServing,

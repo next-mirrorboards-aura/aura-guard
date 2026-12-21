@@ -252,7 +252,7 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
     assert!(message.contains("awaits its secrets"), "{message}");
 
     // FW-309: podpis pakietu później niż teraz na zegarze strażnika.
-    let later = seconds_now() + 3600;
+    let later = seconds_now() + 125;
     assert!(matches!(
         world.deliver(package(&[(STATE_KEY_SECRET, &KEY)], later, 5)).await,
         Err(DeliveryRefused::IssuedLater { issued_at, .. }) if issued_at == later
@@ -283,12 +283,14 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
     );
     let handed = world.handed().await;
     assert!(format!("{:?}", handed.key).contains(".."));
-    // Każda następna dostawa: strażnik już ma klucz (L1).
-    assert_eq!(
-        world
-            .deliver(package(&[(STATE_KEY_SECRET, &[1; 32])], ago(5), 9))
-            .await,
-        Ok(Accepted::AlreadyHeld)
+    // Każda następna dostawa przed obsługą: strażnik ma klucz, ale mówi, na co czeka (L1).
+    let held = world
+        .deliver(package(&[(STATE_KEY_SECRET, &[1; 32])], ago(5), 9))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&held, DeliveryRefused::KeyHeld { stage } if stage.contains("is starting")),
+        "{held}"
     );
 
     let _previous = handed.latest.send_replace(Ok(header(4)));
@@ -311,6 +313,8 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
         "not_serving",
     );
     assert!(message.contains("is starting"), "{message}");
+    // Powód stanu (N2) idzie do dziennika, nie do dzwoniącego.
+    assert!(!message.contains("height"), "{message}");
 
     let _previous = handed.latest.send_replace(Ok(header(5)));
     world
@@ -341,6 +345,33 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
         "{:?}",
         answer.connect_error()
     );
+    // W obsłudze następna dostawa to „już mam klucz”.
+    assert_eq!(
+        world
+            .deliver(package(&[(STATE_KEY_SECRET, &[1; 32])], ago(5), 9))
+            .await,
+        Ok(Accepted::AlreadyHeld)
+    );
+}
+
+/// Pakiet podpisany do 120 s po zegarze strażnika przechodzi (FW-309: nadawca nie zaokrągla
+/// czasu), a od przyjęcia zegar strażnika nie schodzi poniżej czasu podpisu (M1 przeglądu kodu).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_signed_a_little_after_the_guard_clock_lifts_it() {
+    let mut world = World::new().await;
+    let issued_at = seconds_now() + 60;
+    assert_eq!(
+        world
+            .deliver(package(&[(STATE_KEY_SECRET, &KEY)], issued_at, 1))
+            .await,
+        Ok(Accepted::Now)
+    );
+    let handed = world.handed().await;
+    let now = (handed.clock)()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert!(now >= issued_at, "the clock {now} is below the package {issued_at}");
 }
 
 /// Zegar strażnika od przyjęcia nie schodzi poniżej czasu podpisu pakietu (M1), a wywołanie
@@ -387,14 +418,17 @@ async fn a_lasting_error_of_the_light_client_refuses_everything_without_ending()
         "not_serving",
     );
     assert!(message.contains("refuses all calls"), "{message}");
+    assert!(!message.contains("header 7"), "{message}");
     // Plik tokenu zostaje (L6): usługa nie traci tokenu, który zna.
     assert!(world.token_file.exists());
     assert!(!world.life.is_finished());
-    assert_eq!(
-        world
-            .deliver(package(&[(STATE_KEY_SECRET, &KEY)], ago(1), 1))
-            .await,
-        Ok(Accepted::AlreadyHeld)
+    let held = world
+        .deliver(package(&[(STATE_KEY_SECRET, &KEY)], ago(1), 1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&held, DeliveryRefused::KeyHeld { stage } if stage.contains("header 7 expired")),
+        "{held}"
     );
 
     let _sent = world.refresh.take().unwrap().send("panicked".to_owned());
@@ -459,33 +493,40 @@ async fn a_delivery_closed_before_any_secrets_refuses_everything() {
     assert!(!world.life.is_finished());
 }
 
-/// Start otwiera katalog stanu od razu: zajęty katalog to błąd przed obsługą.
+/// Start otwiera katalog stanu od razu: zajęty katalog to błąd przed obsługą. Tak samo plik
+/// tokenu w katalogu stanu (L4).
 #[tokio::test(flavor = "multi_thread")]
 async fn start_opens_the_state_directory_before_serving() {
     let state = tempfile::tempdir().unwrap();
+    let tokens = tempfile::tempdir().unwrap();
+    let config = |token_file: &std::path::Path| {
+        aura_guard::config::Config::read(&korea::envelope::Variables::from_pairs([
+            ("AURA_GUARD_AURA", "127.0.0.1:9190"),
+            ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
+            ("AURA_GUARD_CHECKPOINT_HEIGHT", "3"),
+            (
+                "AURA_GUARD_CHECKPOINT_HASH",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
+            ("AURA_GUARD_CHAIN_ID", CHAIN_ID),
+            ("AURA_GUARD_INSTALLATION", INSTALLATION),
+            ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+            ("AURA_GUARD_SERVICE_TYPE", ECHO),
+            ("AURA_GUARD_SERVICE_IDENTITY", TARGET),
+            ("AURA_GUARD_STATE", state.path().to_str().unwrap()),
+            ("KOREA_CALLER_GUARD_TOKEN_FILE", token_file.to_str().unwrap()),
+        ]))
+        .unwrap()
+    };
     let held = aura_guard::state::StateDir::open(state.path()).unwrap();
-    let config = aura_guard::config::Config::read(&korea::envelope::Variables::from_pairs([
-        ("AURA_GUARD_AURA", "127.0.0.1:9190"),
-        ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
-        ("AURA_GUARD_CHECKPOINT_HEIGHT", "3"),
-        (
-            "AURA_GUARD_CHECKPOINT_HASH",
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-        ),
-        ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
-        ("AURA_GUARD_CHAIN_ID", CHAIN_ID),
-        ("AURA_GUARD_INSTALLATION", INSTALLATION),
-        ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
-        ("AURA_GUARD_SERVICE_TYPE", ECHO),
-        ("AURA_GUARD_SERVICE_IDENTITY", TARGET),
-        ("AURA_GUARD_STATE", state.path().to_str().unwrap()),
-        ("KOREA_CALLER_GUARD_TOKEN_FILE", "/nonexistent/guard-token"),
-    ]))
-    .unwrap();
     let (_deliver, deliveries) = mpsc::channel(1);
-    let error = life::start(config.clone(), deliveries).unwrap_err();
+    let error = life::start(config(&tokens.path().join("token")), deliveries).unwrap_err();
     assert!(error.contains("held by another guard"), "{error}");
     drop(held);
     let (_deliver, deliveries) = mpsc::channel(1);
-    life::start(config, deliveries).unwrap();
+    let error = life::start(config(&state.path().join("token")), deliveries).unwrap_err();
+    assert!(error.contains("state directory"), "{error}");
+    let (_deliver, deliveries) = mpsc::channel(1);
+    life::start(config(&tokens.path().join("token")), deliveries).unwrap();
 }
