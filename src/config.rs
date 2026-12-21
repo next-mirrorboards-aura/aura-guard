@@ -240,6 +240,8 @@ mod tests {
     use aura_chain_sdk::cell::guard_config::GuardConfig;
 
     use super::{Config, GuardEnvelope, checkpoint, limits};
+    use korea::caller::CallerEnvelope;
+    use korea::server::ServerEnvelope;
 
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF";
     /// Klucz Ed25519 z ziarna `[9; 32]` (złoty wektor pakietu w SDK).
@@ -605,5 +607,46 @@ mod tests {
         );
         let error = Config::read(&without).unwrap_err();
         assert!(error.contains("KOREA_CALLER_GUARD_TOKEN_FILE"), "{error}");
+    }
+
+    /// Każda zmienna kopert strażnika ma w pliku SDK jedno miejsce: koperta z SDL
+    /// (`Cell.spec.guard`), stała operatora albo adres, który ustawia aura-cell; operator i nadawca
+    /// biorą je z tego pliku przez SDK Go, więc zmienna strażnika spoza pliku nie trafi do komórki
+    /// ani do skrótu konfiguracji (L4 przeglądu planu K17 S5).
+    #[test]
+    fn every_variable_of_the_guard_is_in_the_file_of_the_sdk() {
+        #[derive(serde::Deserialize)]
+        struct File {
+            envelope: Vec<String>,
+            operator: std::collections::BTreeMap<String, String>,
+            cell: std::collections::BTreeMap<String, String>,
+        }
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../aura-chain-sdk/testdata/cell/guard-environment.json"
+        );
+        let file: File =
+            serde_json::from_slice(&std::fs::read(path).expect("plik SDK")).expect("plik SDK");
+
+        let mut known: Vec<String> = [
+            (GuardEnvelope::KIND, GuardEnvelope::FIELDS),
+            (ServerEnvelope::KIND, ServerEnvelope::FIELDS),
+            (CallerEnvelope::KIND, CallerEnvelope::FIELDS),
+        ]
+        .into_iter()
+        .flat_map(|(kind, fields)| fields.iter().map(move |field| field.variable(kind)))
+        .collect();
+        known.sort();
+
+        let mut listed: Vec<String> = file
+            .envelope
+            .iter()
+            .chain(file.operator.keys())
+            .chain(file.cell.keys())
+            .cloned()
+            .collect();
+        listed.sort();
+        assert_eq!(listed, known);
+        assert_eq!(file.operator["AURA_GUARD_STATE"], "/var/lib/aura-guard");
     }
 }
