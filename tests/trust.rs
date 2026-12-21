@@ -14,13 +14,16 @@ use std::time::{Duration, UNIX_EPOCH};
 use aura_chain_sdk::comet::{Answer, Fetch, FetchError, PER_PAGE};
 use aura_chain_sdk::light::{CONSENSUS_HASH, Checkpoint};
 use aura_guard::ledger::Clock;
-use aura_guard::state::StateDir;
+use aura_guard::state::{StateDir, StateKey};
 use aura_guard::trust::{
-    Follower, Following, Header, Latest, Params, SAVE_STEP, TRUST_FILE, TrustError,
+    Follower, Following, Header, Latest, MAX_TRUST_FILE_BYTES, Params, SAVE_STEP, TRUST_FILE,
+    TRUST_LABEL, TrustError,
 };
+use hmac::{Hmac, Mac as _};
 use mirrorboards_chain_sdk::proof::{Op, Proven};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::Sha256;
 use tendermint::block::{self as tm_block, CommitSig};
 use tendermint::vote::{self, SignedVote, ValidatorIndex};
 use tendermint::{AppHash, Hash, Time};
@@ -387,7 +390,39 @@ struct Test {
     staked: Staked,
     now: Now,
     root: Vec<u8>,
+    /// Dowód parametrów staking względem `root`.
+    proven: Proven,
+    /// Klucz stanu strażnika.
+    key: [u8; 32],
     dir: tempfile::TempDir,
+}
+
+/// Tag HMAC-SHA256 pliku stanu kluczem `key`: etykieta i stan, liczony tu niezależnie od strażnika.
+fn tag(key: &[u8; 32], state: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+    mac.update(TRUST_LABEL);
+    mac.update(state);
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// Plik stanu: etykieta, tag kluczem `key`, stan.
+fn sealed(key: &[u8; 32], state: &serde_json::Value) -> Vec<u8> {
+    let state = serde_json::to_vec(state).unwrap();
+    [TRUST_LABEL, &tag(key, &state), &state].concat()
+}
+
+/// Punkt kontrolny w pliku stanu.
+fn point(checkpoint: &Checkpoint) -> serde_json::Value {
+    json!({"height": checkpoint.height, "hash": hex::encode(checkpoint.hash)})
+}
+
+/// Punkt kontrolny, którego nie ma na żadnym łańcuchu testu: plik z nim tylko wskazuje wysokość.
+fn elsewhere() -> Checkpoint {
+    Checkpoint {
+        chain_id: CHAIN.to_owned(),
+        height: 1,
+        hash: [0xee; 32],
+    }
 }
 
 impl Test {
@@ -395,6 +430,7 @@ impl Test {
     /// bloku `top`.
     fn new(blocks: BTreeMap<u64, LightBlock>, top: u64, unbonding: &str) -> Self {
         let staking = staking(unbonding);
+        let proven = staking.proven.clone();
         let now = Now(Arc::new(AtomicI64::new(0)));
         now.set(after(top, 1));
         Self {
@@ -415,6 +451,8 @@ impl Test {
             }))),
             now,
             root: staking.root,
+            proven,
+            key: [0x5a; 32],
             dir: tempfile::tempdir().unwrap(),
         }
     }
@@ -445,6 +483,7 @@ impl Test {
                 timeout,
             },
             StateDir::open(self.dir.path()).unwrap(),
+            StateKey::new(self.key),
             self.now.clock(),
             sender,
         );
@@ -460,36 +499,60 @@ impl Test {
         }
     }
 
+    /// Stan spod tagu pliku stanu; tag musi być ważny kluczem testu.
     fn file(&self) -> serde_json::Value {
-        serde_json::from_slice(&std::fs::read(self.dir.path().join(TRUST_FILE)).unwrap()).unwrap()
+        let data = std::fs::read(self.dir.path().join(TRUST_FILE)).unwrap();
+        let rest = data
+            .strip_prefix(TRUST_LABEL)
+            .expect("the label of the trust state");
+        let (sealed, state) = rest.split_at(32);
+        assert_eq!(sealed, tag(&self.key, state), "the tag of the trust state");
+        serde_json::from_slice(state).unwrap()
     }
 
-    fn write_file(&self, file: &serde_json::Value) {
-        std::fs::write(
-            self.dir.path().join(TRUST_FILE),
-            serde_json::to_vec(file).unwrap(),
-        )
-        .unwrap();
+    /// Plik stanu `state` z tagiem kluczem testu.
+    fn write_file(&self, state: &serde_json::Value) {
+        self.write_bytes(&sealed(&self.key, state));
     }
 
-    /// Wysokość nagłówka w pliku stanu.
+    fn write_bytes(&self, data: &[u8]) {
+        std::fs::write(self.dir.path().join(TRUST_FILE), data).unwrap();
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        std::fs::read(self.dir.path().join(TRUST_FILE)).unwrap()
+    }
+
+    /// Wysokość bloku w pliku stanu; jego skrót to skrót bloku tej wysokości na łańcuchu węzła.
     fn saved(&self) -> u64 {
-        let file = self.file();
-        assert_eq!(
-            file["hash"].as_str().unwrap(),
-            hex::encode(self.checkpoint(file["height"].as_u64().unwrap()).hash)
-        );
-        file["height"].as_u64().unwrap()
+        let block: LightBlock = serde_json::from_value(self.file()["block"].clone()).unwrap();
+        let point = checkpoint_of(&block);
+        assert_eq!(point.hash, self.checkpoint(point.height).hash);
+        point.height
     }
 
-    /// Plik stanu tej instalacji z nagłówkiem `block`.
-    fn save(&self, block: &LightBlock) {
-        let point = checkpoint_of(block);
-        self.write_file(&json!({
+    /// Stan tej instalacji z blokiem `block` zapisany przy punkcie `checkpoint`, z dowodem
+    /// parametrów testu.
+    fn state(&self, block: &LightBlock, checkpoint: &Checkpoint) -> serde_json::Value {
+        json!({
             "installation": CHAIN,
-            "height": point.height,
-            "hash": hex::encode(point.hash),
-        }));
+            "checkpoint": point(checkpoint),
+            "block": block,
+            "params": {
+                "value": hex::encode(&self.proven.value),
+                "ops": self.proven.ops.iter().map(|op| json!({
+                    "kind": op.kind,
+                    "key": hex::encode(&op.key),
+                    "data": hex::encode(&op.data),
+                })).collect::<Vec<_>>(),
+            },
+        })
+    }
+
+    /// Plik stanu tej instalacji z blokiem `block` zapisany przy innym punkcie ([`elsewhere`]):
+    /// tylko wskazuje wysokość.
+    fn save(&self, block: &LightBlock) {
+        self.write_file(&self.state(block, &elsewhere()));
     }
 }
 
@@ -563,8 +626,39 @@ async fn the_guard_enters_at_its_checkpoint_and_follows_aura() {
     assert_eq!(t.saved(), 3);
 }
 
+/// Restart z tym samym punktem wstaje z zapisanego stanu (FW-302): bez bloku punktu i bez pytania
+/// o parametry, z okresem z zapisanego dowodu.
 #[tokio::test(start_paused = true)]
-async fn a_restart_enters_at_its_checkpoint_and_finds_the_saved_header_on_its_chain() {
+async fn a_restart_with_the_same_checkpoint_comes_back_from_its_saved_state() {
+    let top = 3 + SAVE_STEP;
+    let t = Test::new(chain(1..=top, &staking(DAYS_21).root), top, DAYS_21);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, top).await;
+    })
+    .await;
+    assert_eq!(t.saved(), top);
+    assert_eq!(t.file()["checkpoint"], point(&t.checkpoint(3)));
+
+    t.node.asked.borrow_mut().clear();
+    let params = t.staked.asked().len();
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        assert_eq!(until(&mut latest, trusted).await, Ok(t.header(top)));
+    })
+    .await;
+    let asked = t.node.asked();
+    assert!(
+        asked.iter().all(|path| !path.starts_with("/commit")),
+        "{asked:?}"
+    );
+    assert_eq!(t.staked.asked().len(), params);
+}
+
+/// Restart z innym punktem wchodzi od niego, a zapisany stan tylko wskazuje wysokość: zwykła
+/// aktualizacja od punktu musi dojść tam do zapisanego skrótu.
+#[tokio::test(start_paused = true)]
+async fn a_restart_with_another_checkpoint_enters_at_it_and_finds_the_saved_header_on_its_chain() {
     let top = 3 + SAVE_STEP;
     let t = Test::new(chain(1..=top, &staking(DAYS_21).root), top, DAYS_21);
     let (follower, mut latest) = t.follower(t.checkpoint(3));
@@ -575,20 +669,93 @@ async fn a_restart_enters_at_its_checkpoint_and_finds_the_saved_header_on_its_ch
     assert_eq!(t.saved(), top);
 
     t.node.asked.borrow_mut().clear();
+    let (follower, mut latest) = t.follower(t.checkpoint(4));
+    with(follower, async {
+        assert_eq!(until(&mut latest, trusted).await, Ok(t.header(top)));
+    })
+    .await;
+    let asked = t.node.asked();
+    assert_eq!(asked[0], "/commit?height=4");
+    assert!(
+        asked.contains(&format!("/commit?height={top}")),
+        "{asked:?}"
+    );
+    // Zapis zaraz po wejściu niesie nowy punkt.
+    assert_eq!(t.file()["checkpoint"], point(&t.checkpoint(4)));
+    assert_eq!(t.saved(), top);
+}
+
+/// Plik z innym punktem na tej samej wysokości co punkt koperty (inny skrót) nie jest punktem
+/// wejścia: punkt porównuje się w całości, nie samą wysokością.
+#[tokio::test(start_paused = true)]
+async fn a_saved_state_of_another_checkpoint_at_the_same_height_only_names_a_height() {
+    let top = 3 + SAVE_STEP;
+    let t = Test::new(chain(1..=top, &staking(DAYS_21).root), top, DAYS_21);
+    let other = Checkpoint {
+        hash: [0xee; 32],
+        ..t.checkpoint(3)
+    };
+    t.write_file(&t.state(&t.node.blocks.borrow()[&top], &other));
     let (follower, mut latest) = t.follower(t.checkpoint(3));
     with(follower, async {
         assert_eq!(until(&mut latest, trusted).await, Ok(t.header(top)));
     })
     .await;
-    // Zaufanie od punktu, a do zapisanej wysokości zwykłą aktualizacją od niego.
     let asked = t.node.asked();
     assert_eq!(asked[0], "/commit?height=3");
     assert!(
         asked.contains(&format!("/commit?height={top}")),
         "{asked:?}"
     );
+    assert_eq!(t.file()["checkpoint"], point(&t.checkpoint(3)));
 }
 
+/// Okres zaufania pliku to okres z zapisanego dowodu względem AppHash zapisanego bloku: dowód
+/// odwiązania 6 dni daje 4 dni, więc plik 5 dni po bloku wygasa (i punkt razem z nim), a dowód
+/// innego korzenia nie przechodzi i plik jest pominięty.
+#[tokio::test(start_paused = true)]
+async fn the_trust_period_of_a_saved_state_is_that_of_its_saved_proof() {
+    let top = 3 + SAVE_STEP;
+    let t = Test::new(chain(1..=top, &staking(DAYS_6).root), top, DAYS_6);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, top).await;
+    })
+    .await;
+    assert_eq!(t.saved(), top);
+    t.now.set(after(top, 5 * DAY));
+    let (follower, _latest) = t.follower(t.checkpoint(3));
+    let error = fatal(follower).await;
+    assert!(
+        matches!(error, TrustError::Expired { height: 3 }),
+        "{error}"
+    );
+
+    // Dowód innego korzenia: plik pominięty, wejście od punktu, nowy zapis.
+    let mut state = t.file();
+    let other = staking(DAYS_21).proven;
+    state["params"] = json!({
+        "value": hex::encode(&other.value),
+        "ops": other.ops.iter().map(|op| json!({
+            "kind": op.kind,
+            "key": hex::encode(&op.key),
+            "data": hex::encode(&op.data),
+        })).collect::<Vec<_>>(),
+    });
+    t.write_file(&state);
+    t.now.set(after(top, 1));
+    t.node.asked.borrow_mut().clear();
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, top).await;
+    })
+    .await;
+    assert_eq!(t.node.asked()[0], "/commit?height=3");
+    assert_eq!(
+        t.file()["params"]["value"],
+        json!(hex::encode(&t.proven.value))
+    );
+}
 /// Plik stanu nigdy nie jest punktem zaufania (W2): nagłówek z pliku, którego nie ma na łańcuchu od
 /// punktu, zatrzymuje start, choć jego blok jest podpisany przez swój zbiór.
 #[tokio::test(start_paused = true)]
@@ -628,29 +795,11 @@ async fn a_saved_header_that_is_not_on_the_chain_of_the_checkpoint_stops_the_gua
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_saved_header_not_above_the_checkpoint_changes_nothing() {
+async fn a_saved_header_below_the_checkpoint_changes_nothing() {
     let t = Test::new(chain(1..=10, &staking(DAYS_21).root), 3, DAYS_21);
     let (follower, mut latest) = t.follower(t.checkpoint(3));
     with(follower, async {
         reach(&mut latest, 3).await;
-    })
-    .await;
-    assert_eq!(t.saved(), 3);
-
-    t.node.asked.borrow_mut().clear();
-    let (follower, mut latest) = t.follower(t.checkpoint(3));
-    with(follower, async {
-        assert_eq!(until(&mut latest, trusted).await, Ok(t.header(3)));
-    })
-    .await;
-    assert_eq!(t.node.asked()[0], "/commit?height=3");
-
-    // Zapis na wysokości punktu z innym skrótem: punkt wygrywa, a zapis znika przy pierwszym zapisie.
-    let others = validators(&["x", "y", "z"]);
-    t.save(&block(3, &others, &others, &others, &staking(DAYS_21).root));
-    let (follower, mut latest) = t.follower(t.checkpoint(3));
-    with(follower, async {
-        assert_eq!(until(&mut latest, trusted).await, Ok(t.header(3)));
     })
     .await;
     assert_eq!(t.saved(), 3);
@@ -667,6 +816,21 @@ async fn a_saved_header_not_above_the_checkpoint_changes_nothing() {
     assert_eq!(t.node.asked()[0], "/commit?height=8");
 }
 
+/// Zapisany stan z innym punktem na wysokości punktu z koperty z innym skrótem: łańcuch punktu
+/// przeczy temu, któremu strażnik ufał (FW-302).
+#[tokio::test(start_paused = true)]
+async fn a_saved_header_at_the_height_of_the_checkpoint_with_another_hash_stops_the_guard() {
+    let root = staking(DAYS_21).root;
+    let t = Test::new(chain(1..=5, &root), 5, DAYS_21);
+    let others = validators(&["x", "y", "z"]);
+    t.save(&block(3, &others, &others, &others, &root));
+    let (follower, _latest) = t.follower(t.checkpoint(3));
+    let error = fatal(follower).await;
+    assert!(
+        matches!(&error, TrustError::Conflict { height: 3, .. }),
+        "{error}"
+    );
+}
 #[tokio::test(start_paused = true)]
 async fn a_checkpoint_that_is_not_the_header_of_its_height_stops_the_guard() {
     let t = Test::new(chain(1..=5, &staking(DAYS_21).root), 5, DAYS_21);
@@ -698,7 +862,7 @@ async fn a_checkpoint_past_its_proven_trust_period_stops_the_guard() {
     assert_eq!(t.staked.asked(), [2]);
 
     // 15 dni: poza oknem wejścia, bez pytania o parametry. Zapisany nagłówek wyżej, w okresie
-    // zaufania, niczego nie ratuje.
+    // zaufania, ale z innym punktem niczego nie ratuje.
     let blocks = chain((1..=5).chain([300_000]), &staking(DAYS_21).root);
     let t = Test::new(blocks, 300_000, DAYS_21);
     t.save(&t.node.blocks.borrow()[&300_000]);
@@ -784,58 +948,108 @@ async fn the_params_of_the_checkpoint_are_awaited_before_anything_is_trusted() {
     .await;
 }
 
+/// Plik bez ważnego tagu strażnik pomija (FW-302): wchodzi od punktu i nadpisuje go przy pierwszym
+/// zapisie; przed sprawdzeniem tagu niczego z pliku nie czyta.
 #[tokio::test(start_paused = true)]
-async fn a_damaged_trust_state_stops_the_guard() {
+async fn a_trust_state_without_a_valid_tag_is_skipped() {
     let t = Test::new(chain(1..=5, &staking(DAYS_21).root), 3, DAYS_21);
     let (follower, mut latest) = t.follower(t.checkpoint(3));
     with(follower, async {
         reach(&mut latest, 3).await;
     })
     .await;
-    let saved = t.file();
+    let good = t.bytes();
+    let state = t.file();
 
-    let mut unknown = saved.clone();
+    let mut flipped = good.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    let mut retagged = good.clone();
+    retagged[TRUST_LABEL.len()] ^= 1;
+    let mut unknown = state.clone();
     unknown["note"] = json!("x");
-    let mut short = saved.clone();
-    short["hash"] = json!("abcd");
-    let mut negative = saved.clone();
-    negative["height"] = json!(-1);
-    for (file, part) in [
-        (unknown, "unknown field"),
-        (short, "length"),
-        (negative, "invalid value"),
+    let mut v2 = sealed(&t.key, &state);
+    v2[TRUST_LABEL.len() - 2] = b'2';
+    let old = serde_json::to_vec(&json!({
+        "installation": CHAIN,
+        "height": 3,
+        "hash": hex::encode(t.checkpoint(3).hash),
+    }))
+    .unwrap();
+    let long = [
+        good.clone(),
+        vec![b' '; usize::try_from(MAX_TRUST_FILE_BYTES).unwrap() + 1 - good.len()],
+    ]
+    .concat();
+    for (name, data) in [
+        ("another key", sealed(&[0xa5; 32], &state)),
+        ("a changed state", flipped),
+        ("a changed tag", retagged),
+        ("another version", v2),
+        ("the format before the tag", old),
+        ("a label only", TRUST_LABEL.to_vec()),
+        ("a short tag", [TRUST_LABEL, &[0; 31]].concat()),
+        ("garbage", b"{".to_vec()),
+        ("too long", long),
+        // Ważny tag, ale stan, którego strażnik nie czyta.
+        ("an unknown field", sealed(&t.key, &unknown)),
+        ("no JSON", [TRUST_LABEL, &tag(&t.key, b"{"), b"{"].concat()),
     ] {
-        t.write_file(&file);
-        let (follower, _latest) = t.follower(t.checkpoint(3));
-        let error = fatal(follower).await;
-        assert!(
-            matches!(&error, TrustError::Damaged { reason, .. } if reason.contains(part)),
-            "{part}: {error}"
-        );
+        t.write_bytes(&data);
+        t.node.asked.borrow_mut().clear();
+        let (follower, mut latest) = t.follower(t.checkpoint(3));
+        with(follower, async {
+            reach(&mut latest, 3).await;
+        })
+        .await;
+        assert_eq!(t.node.asked()[0], "/commit?height=3", "{name}");
+        assert_eq!(t.bytes(), good, "{name}: the guard saves its state again");
     }
-    std::fs::write(t.dir.path().join(TRUST_FILE), b"{").unwrap();
-    let (follower, _latest) = t.follower(t.checkpoint(3));
-    assert!(matches!(fatal(follower).await, TrustError::Damaged { .. }));
-    std::fs::write(t.dir.path().join(TRUST_FILE), vec![b' '; 4097]).unwrap();
-    let (follower, _latest) = t.follower(t.checkpoint(3));
-    let error = fatal(follower).await;
-    assert!(
-        matches!(&error, TrustError::Damaged { reason, .. } if reason.contains("4096")),
-        "{error}"
-    );
 }
 
+/// Podrobiony plik bez klucza stanu (FW-302): plik z blokiem obcego łańcucha na wysokości wyżej od
+/// punktu, z tym samym punktem albo z innym, nie zatrzymuje strażnika ani go nie przenosi.
+#[tokio::test(start_paused = true)]
+async fn a_forged_trust_state_without_the_key_changes_nothing() {
+    let root = staking(DAYS_21).root;
+    let t = Test::new(chain(1..=5, &root), 5, DAYS_21);
+    let others = validators(&["x", "y", "z"]);
+    let forged = block(5, &others, &others, &others, &root);
+    for checkpoint in [t.checkpoint(3), elsewhere()] {
+        t.write_bytes(&sealed(&[0xa5; 32], &t.state(&forged, &checkpoint)));
+        t.node.asked.borrow_mut().clear();
+        let (follower, mut latest) = t.follower(t.checkpoint(3));
+        with(follower, async {
+            assert_eq!(until(&mut latest, trusted).await, Ok(t.header(3)));
+            reach(&mut latest, 5).await;
+        })
+        .await;
+        assert_eq!(t.node.asked()[0], "/commit?height=3");
+        assert_eq!(t.saved(), 3);
+    }
+    // Ten sam plik z kluczem strażnika: blok obcego łańcucha z tym samym punktem przechodzi
+    // podpisy swojego zbioru, więc klucz jest korzeniem zaufania równym punktowi.
+    t.write_file(&t.state(&forged, &t.checkpoint(3)));
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        assert_eq!(
+            until(&mut latest, trusted).await.unwrap().height,
+            5,
+            "the key holder is trusted"
+        );
+    })
+    .await;
+}
 #[tokio::test(start_paused = true)]
 async fn the_trust_state_of_another_installation_is_not_used() {
     let root = staking(DAYS_21).root;
     let t = Test::new(chain(1..=5, &root), 5, DAYS_21);
     let others = validators(&["x", "y", "z"]);
-    let point = checkpoint_of(&block(5, &others, &others, &others, &root));
-    t.write_file(&json!({
-        "installation": "aura-other",
-        "height": 5,
-        "hash": hex::encode(point.hash),
-    }));
+    let mut state = t.state(
+        &block(5, &others, &others, &others, &root),
+        &t.checkpoint(4),
+    );
+    state["installation"] = json!("aura-other");
+    t.write_file(&state);
     let (follower, mut latest) = t.follower(t.checkpoint(4));
     with(follower, async {
         assert_eq!(until(&mut latest, trusted).await, Ok(t.header(4)));
@@ -844,7 +1058,6 @@ async fn the_trust_state_of_another_installation_is_not_used() {
     .await;
     assert_eq!(t.file()["installation"], CHAIN);
 }
-
 #[tokio::test(start_paused = true)]
 async fn a_new_validator_set_is_saved_at_once() {
     let root = staking(DAYS_21).root;
@@ -1226,4 +1439,250 @@ async fn the_trust_that_expires_on_the_way_to_the_saved_header_stops_the_guard()
     );
     let error = ended.expect("the light client ends");
     assert!(matches!(error, TrustError::Expired { .. }), "{error}");
+}
+
+/// Zapisany stan z tym samym punktem przeżywa punkt (FW-302): punkt poza okresem zaufania, a blok
+/// z pliku w nim, więc strażnik wstaje z pliku; bez pliku punkt zatrzymuje start.
+#[tokio::test(start_paused = true)]
+async fn a_saved_state_of_its_checkpoint_outlives_the_checkpoint() {
+    // Blok 200 000 jest 11,6 dnia po bloku 3: w okresie 14 dni od punktu.
+    let far = 200_000;
+    let t = Test::new(
+        chain((1..=5).chain([far]), &staking(DAYS_21).root),
+        5,
+        DAYS_21,
+    );
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, 5).await;
+        t.node.top.set(far);
+        t.now.set(after(far, 1));
+        reach(&mut latest, far).await;
+    })
+    .await;
+    assert_eq!(t.saved(), far);
+
+    t.now.set(after(far, 3 * DAY));
+    t.node.asked.borrow_mut().clear();
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        assert_eq!(until(&mut latest, trusted).await, Ok(t.header(far)));
+    })
+    .await;
+    assert!(!t.node.asked().contains(&"/commit?height=3".to_owned()));
+
+    std::fs::remove_file(t.dir.path().join(TRUST_FILE)).unwrap();
+    let (follower, _latest) = t.follower(t.checkpoint(3));
+    let error = fatal(follower).await;
+    assert!(
+        matches!(error, TrustError::Expired { height: 3 }),
+        "{error}"
+    );
+}
+
+/// Zapisany stan z tym samym punktem, który nie przechodzi sprawdzeń bloku (podpisy, które nie są
+/// podpisami nagłówka, blok innego łańcucha), strażnik pomija w całości (M1 przeglądu 4b): błąd
+/// w dzienniku, wejście od punktu i nowy zapis, bez porównania skrótu.
+#[tokio::test(start_paused = true)]
+async fn a_saved_state_that_does_not_restore_enters_at_the_checkpoint() {
+    let t = Test::new(chain(1..=5, &staking(DAYS_21).root), 5, DAYS_21);
+    let saved = t.state(&t.node.blocks.borrow()[&5], &t.checkpoint(3));
+    // Ten sam blok 5 z podpisami, które nie są podpisami jego nagłówka.
+    let mut unsigned = saved.clone();
+    for signature in unsigned["block"]["signed_header"]["commit"]["signatures"]
+        .as_array_mut()
+        .unwrap()
+    {
+        // Inny pierwszy znak base64: inne pierwsze 6 bitów podpisu.
+        let text = signature["signature"].as_str().unwrap();
+        let first = if text.starts_with('A') { "B" } else { "A" };
+        signature["signature"] = json!(format!("{first}{}", &text[1..]));
+    }
+    let mut other = saved;
+    other["block"]["signed_header"]["header"]["chain_id"] = json!("aura-other");
+    for state in [unsigned, other] {
+        t.write_file(&state);
+        t.node.asked.borrow_mut().clear();
+        let (follower, mut latest) = t.follower(t.checkpoint(3));
+        with(follower, async {
+            // Najpierw sam punkt: pominięty plik nie prowadzi do swojej wysokości.
+            assert_eq!(until(&mut latest, trusted).await, Ok(t.header(3)));
+            reach(&mut latest, 5).await;
+        })
+        .await;
+        assert_eq!(t.node.asked()[0], "/commit?height=3");
+        // Nowy zapis zaraz po wejściu zastąpił pominięty plik.
+        assert_eq!(t.saved(), 3);
+    }
+}
+
+/// Zegar cofnięty poniżej zapisanego bloku: start z pliku czeka na zegar i nie wchodzi od punktu.
+#[tokio::test(start_paused = true)]
+async fn a_clock_behind_the_saved_block_waits_for_the_clock() {
+    let top = 3 + SAVE_STEP;
+    let t = Test::new(chain(1..=top, &staking(DAYS_21).root), top, DAYS_21);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, top).await;
+    })
+    .await;
+
+    t.now.set(after(3, 1));
+    t.node.asked.borrow_mut().clear();
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        let refusal = until(&mut latest, |latest| {
+            latest
+                .as_ref()
+                .is_err_and(|refusal| refusal.contains("behind"))
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            refusal.starts_with("no trusted aura header yet"),
+            "{refusal}"
+        );
+        tokio::time::sleep(REFRESH * 5).await;
+        t.now.set(after(top, 1));
+        assert_eq!(until(&mut latest, trusted).await, Ok(t.header(top)));
+    })
+    .await;
+    assert!(
+        t.node
+            .asked()
+            .iter()
+            .all(|path| !path.starts_with("/commit")),
+        "{:?}",
+        t.node.asked()
+    );
+}
+
+/// Dostawca oddaje starszy prawdziwy plik (FW-305): strażnik wstaje z wcześniejszego bloku i idzie
+/// dalej; starszy plik poza okresem zaufania razem z punktem zatrzymuje start.
+#[tokio::test(start_paused = true)]
+async fn an_older_saved_state_given_back_restores_the_earlier_block() {
+    let top = 3 + SAVE_STEP;
+    let t = Test::new(chain(1..=top, &staking(DAYS_21).root), 3, DAYS_21);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, 3).await;
+    })
+    .await;
+    let older = t.bytes();
+    t.node.top.set(top);
+    t.now.set(after(top, 1));
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, top).await;
+    })
+    .await;
+    assert_eq!(t.saved(), top);
+
+    t.write_bytes(&older);
+    t.node.asked.borrow_mut().clear();
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        assert_eq!(until(&mut latest, trusted).await, Ok(t.header(3)));
+        reach(&mut latest, top).await;
+    })
+    .await;
+    let asked = t.node.asked();
+    assert!(!asked.contains(&"/commit?height=3".to_owned()), "{asked:?}");
+    assert_eq!(t.saved(), top);
+
+    t.write_bytes(&older);
+    t.now.set(after(3, 15 * DAY));
+    let (follower, _latest) = t.follower(t.checkpoint(3));
+    let error = fatal(follower).await;
+    assert!(
+        matches!(error, TrustError::Expired { height: 3 }),
+        "{error}"
+    );
+}
+
+/// Bloki `heights` rozwidlenia po wysokości `fork` łańcucha [`chain`]: walidatorzy a, b, c
+/// podpisują na `fork + 1` inny blok, ze zbiorem następnym a, b, d, i dalej idzie ten zbiór.
+fn forked(fork: u64, top: u64, root: &[u8]) -> BTreeMap<u64, LightBlock> {
+    let old = validators(&["a", "b", "c"]);
+    let new = validators(&["a", "b", "d"]);
+    let mut blocks = chain(1..=fork, root);
+    blocks.insert(fork + 1, block(fork + 1, &old, &new, &old, root));
+    blocks.extend((fork + 2..=top).map(|height| (height, block(height, &new, &new, &new, root))));
+    blocks
+}
+
+/// H1 (przegląd zagrożeń 4b), rozwidlenie: nowy punkt poniżej rozwidlenia, a zapisany stan
+/// z innego odgałęzienia wyżej. Łańcuch od punktu ma na zapisanej wysokości inny skrót: start się
+/// zatrzymuje, a nie idzie po nowym odgałęzieniu.
+#[tokio::test(start_paused = true)]
+async fn a_new_checkpoint_below_a_fork_does_not_cross_the_saved_branch() {
+    let root = staking(DAYS_21).root;
+    let top = 3 + SAVE_STEP;
+    let t = Test::new(chain(1..=top, &root), top, DAYS_21);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, top).await;
+    })
+    .await;
+    assert_eq!(t.saved(), top);
+
+    *t.node.blocks.borrow_mut() = forked(4, top, &root);
+    let (follower, mut latest) = t.follower(t.checkpoint(4));
+    let error = fatal(follower).await;
+    assert!(
+        matches!(&error, TrustError::Conflict { height, .. } if *height == top),
+        "{error}"
+    );
+    let refusal = until(&mut latest, |latest| latest.is_err())
+        .await
+        .unwrap_err();
+    assert!(refusal.contains("conflicts"), "{refusal}");
+}
+
+/// H1, reset aury z tym samym chain-id: nowy łańcuch od początku, inni walidatorzy, nowy punkt.
+/// Zapisany stan starego łańcucha wyżej: dopóki nowy łańcuch jest niżej, bez zaufania z powodem;
+/// gdy dojdzie do zapisanej wysokości, inny skrót zatrzymuje start.
+#[tokio::test(start_paused = true)]
+async fn a_reset_aura_with_the_same_chain_id_does_not_take_the_place_of_the_saved_chain() {
+    let root = staking(DAYS_21).root;
+    let top = 3 + SAVE_STEP;
+    let t = Test::new(chain(1..=top, &root), top, DAYS_21);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, top).await;
+    })
+    .await;
+
+    let others = validators(&["x", "y", "z"]);
+    *t.node.blocks.borrow_mut() = (1..=top)
+        .map(|height| (height, block(height, &others, &others, &others, &root)))
+        .collect();
+    t.node.top.set(10);
+    t.now.set(after(10, 1));
+    let (follower, mut latest) = t.follower(t.checkpoint(2));
+    with(follower, async {
+        let refusal = until(&mut latest, |latest| {
+            latest
+                .as_ref()
+                .is_err_and(|refusal| refusal.contains(&format!("/commit?height={top}")))
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            refusal.starts_with("no trusted aura header yet"),
+            "{refusal}"
+        );
+        tokio::time::sleep(REFRESH * 10).await;
+        assert!(latest.borrow().is_err());
+    })
+    .await;
+
+    t.node.top.set(top);
+    t.now.set(after(top, 1));
+    let (follower, _latest) = t.follower(t.checkpoint(2));
+    let error = fatal(follower).await;
+    assert!(
+        matches!(&error, TrustError::Conflict { height, .. } if *height == top),
+        "{error}"
+    );
 }

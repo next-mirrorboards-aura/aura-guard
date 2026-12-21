@@ -20,6 +20,7 @@ connectrpc = { workspace = true, features = ["client"] }
 http = { workspace = true }
 http-body = { workspace = true }
 hex = { workspace = true, features = ["serde"] }
+hmac = { workspace = true }
 http-body-util = { workspace = true }
 korea = { workspace = true }
 mirrorboards-chain-sdk = { workspace = true, features = ["rpc"] }
@@ -27,10 +28,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 tendermint = { workspace = true }
+tendermint-light-client-verifier = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tower-service = { workspace = true }
 tracing = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 connectrpc = { workspace = true, features = ["client", "server"] }
@@ -41,7 +44,6 @@ http-body-util = { workspace = true, features = ["channel"] }
 k256 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
-tendermint-light-client-verifier = { workspace = true }
 tendermint-testgen = { workspace = true }
 xboards-echo-api = { workspace = true }
 xboards-echo-server = { workspace = true }

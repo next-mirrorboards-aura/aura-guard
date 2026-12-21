@@ -10,6 +10,11 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use hmac::{Hmac, Mac as _};
+use korea::envelope::{FieldKind, Value};
+use sha2::Sha256;
+use zeroize::Zeroizing;
+
 /// Nazwa pliku blokady katalogu stanu: trzyma ją strażnik, który ma ten katalog.
 pub const STATE_LOCK: &str = "state.lock";
 
@@ -121,6 +126,73 @@ impl StateDir {
             .and_then(|dir| dir.sync_all())
             .map_err(io(&self.dir))?;
         Ok(())
+    }
+}
+
+/// Długość klucza stanu w znakach: 32 bajty jako małe litery szesnastkowe.
+pub const STATE_KEY_LENGTH: usize = 64;
+
+/// Bajty tagu HMAC-SHA256.
+pub const TAG_BYTES: usize = 32;
+
+/// Klucz stanu strażnika (FW-302): HMAC-SHA256 pliku stanu zaufania. Należy do jednego
+/// strażnika, jest stały między restartami, zmienia się razem z punktem kontrolnym i przychodzi
+/// tylko drogą sekretów (FW-205, FW-206; na localnecie w środowisku, jak token strażnika). Sam
+/// klucz jest pełnym korzeniem zaufania: kto go ma, napisze plik, z którego strażnik wstanie.
+/// `Debug` go nie pokazuje, a błąd odczytu nie powtarza ani jednego znaku.
+/// Klucz leży na stercie: przeniesienie klucza nie zostawia jego kopii na stosie.
+pub struct StateKey(Box<Zeroizing<[u8; 32]>>);
+
+impl std::fmt::Debug for StateKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("StateKey(..)")
+    }
+}
+
+impl StateKey {
+    /// Klucz z 32 bajtów.
+    pub fn new(bytes: [u8; 32]) -> Self {
+        Self(Box::new(Zeroizing::new(bytes)))
+    }
+
+    fn mac(&self) -> Hmac<Sha256> {
+        Hmac::<Sha256>::new_from_slice(self.0.as_slice()).expect("HMAC takes a key of any length")
+    }
+
+    /// Tag HMAC-SHA256 części `parts` wziętych po kolei.
+    pub(crate) fn tag(&self, parts: &[&[u8]]) -> [u8; TAG_BYTES] {
+        let mut mac = self.mac();
+        for part in parts {
+            mac.update(part);
+        }
+        mac.finalize().into_bytes().into()
+    }
+
+    /// Czy `tag` to tag części `parts`; porównanie w stałym czasie.
+    pub(crate) fn verifies(&self, parts: &[&[u8]], tag: &[u8]) -> bool {
+        let mut mac = self.mac();
+        for part in parts {
+            mac.update(part);
+        }
+        mac.verify_slice(tag).is_ok()
+    }
+}
+
+impl Value for StateKey {
+    const KIND: FieldKind = FieldKind::String;
+
+    fn parse(text: &str) -> Result<Self, String> {
+        let refused = || format!("expected {STATE_KEY_LENGTH} lowercase hexadecimal characters");
+        if text.len() != STATE_KEY_LENGTH
+            || !text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(refused());
+        }
+        let mut key = Box::new(Zeroizing::new([0; 32]));
+        hex::decode_to_slice(text, key.as_mut_slice()).map_err(|_| refused())?;
+        Ok(Self(key))
     }
 }
 

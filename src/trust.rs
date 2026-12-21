@@ -9,9 +9,16 @@
 //! sprawdzonej podpisem operatora, FW-298; na localnecie axmx; strażnik nie pobiera punktu sam):
 //! nagłówek o skrócie punktu z podpisami, a okres zaufania z dowodu parametrów staking na h−1
 //! względem AppHash punktu, zanim cokolwiek pójdzie w przód (W1: nigdy aktualizacja z okresem
-//! domyślnym). Plik [`TRUST_FILE`] nie jest punktem zaufania (W2): niesie tylko wysokość i skrót
-//! nagłówka, któremu strażnik już ufał, a gdy jest wyżej od punktu, łańcuch od punktu musi mieć
-//! na tej wysokości ten sam skrót.
+//! domyślnym).
+//!
+//! Plik [`TRUST_FILE`] (FW-302) niesie ostatni zapisany zaufany blok z dowodem jego okresu,
+//! instalację i punkt z koperty, od którego strażnik zszedł, pod tagiem HMAC-SHA256 kluczem stanu
+//! ([`StateKey`]). Plik z ważnym tagiem i tym samym punktem jest punktem wejścia: strażnik wstaje
+//! z niego bez pobierania punktu, także gdy punkt wyszedł z okresu zaufania, po tych samych
+//! sprawdzeniach podpisów i okresu co przy punkcie ([`light::restore`]). Plik z ważnym tagiem
+//! i innym punktem tylko wskazuje wysokość do sprawdzenia od punktu z koperty, a inny skrót na
+//! niej zatrzymuje start. Plik bez ważnego tagu (inny klucz, inna wersja, inna treść) strażnik
+//! pomija: wchodzi od punktu i nadpisuje go przy pierwszym zapisie.
 //!
 //! Odświeżenie co [`Following::refresh`]: najnowsza wysokość węzła, aktualizacja z bisekcją
 //! w terminie [`Following::timeout`] i budżecie [`TRUST_BUDGET`] (postęp zostaje po każdym
@@ -29,20 +36,44 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use aura_chain_sdk::comet::{CometError, Fetch, Source};
 use aura_chain_sdk::light::{
-    Checkpoint, LightError, STAKING_PARAMS_KEY, STAKING_STORE, TrustPeriod, Trusted, UnbondingError,
+    self, Checkpoint, LightError, MAX_VALIDATORS, STAKING_PARAMS_KEY, STAKING_STORE, TrustPeriod,
+    Trusted, UnbondingError,
 };
 use connectrpc::client::{Http2Connection, SharedHttp2Connection};
-use mirrorboards_chain_sdk::proof::Proven;
+use mirrorboards_chain_sdk::proof::{Op, Proven};
 use serde::{Deserialize, Serialize};
 use tendermint::Time;
+use tendermint_light_client_verifier::types::LightBlock;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::ledger::Clock;
-use crate::state::{StateDir, StateError};
+use crate::state::{StateDir, StateError, StateKey, TAG_BYTES};
 
 /// Nazwa pliku stanu zaufania w katalogu stanu strażnika.
-pub const TRUST_FILE: &str = "trust.json";
+pub const TRUST_FILE: &str = "trust.state";
+
+/// Początek pliku stanu zaufania i zarazem początek treści pod tagiem: wersja formatu. Plik
+/// innej wersji nie ma ważnego tagu, więc strażnik go pomija.
+pub const TRUST_LABEL: &[u8] = b"aura-guard trust state v1\0";
+
+/// Najwięcej bajtów jednego walidatora w JSON zbioru zapisanego bloku: adres, klucz z typem, moc
+/// do 19 cyfr i priorytet do 20 znaków (193 bajty przy mocy z 15 cyframi w teście największego
+/// stanu, 197 przy 19 cyfrach).
+const VALIDATOR_JSON_BYTES: u64 = 208;
+
+/// Najwięcej bajtów jednego podpisu w JSON commitu zapisanego bloku: znacznik, adres, czas
+/// z nanosekundami i podpis (231 bajtów w teście największego stanu).
+const SIGNATURE_JSON_BYTES: u64 = 240;
+
+/// Najwięcej bajtów pliku stanu zaufania: etykieta, tag, nagłówek z zapasem, dwa zbiory i commit
+/// po [`MAX_VALIDATORS`] oraz dowód parametrów w szesnastkowym (dwa razy limit wiadomości aury).
+/// Strażnik nie zapisuje pliku, którego by nie otworzył; dłuższy plik pomija jak plik bez tagu.
+pub const MAX_TRUST_FILE_BYTES: u64 = TRUST_LABEL.len() as u64
+    + TAG_BYTES as u64
+    + 16 * 1024
+    + MAX_VALIDATORS as u64 * (2 * VALIDATOR_JSON_BYTES + SIGNATURE_JSON_BYTES)
+    + 2 * crate::ledger::AURA_MESSAGE_LIMIT as u64;
 
 /// Najwięcej bajtów odpowiedzi węzła na jedno odświeżenie lekkiego klienta strażnika; mniej niż
 /// `comet::UPDATE_BUDGET`, bo postęp zostaje, a następne odświeżenie idzie dalej.
@@ -53,9 +84,6 @@ pub const SAVE_STEP: u64 = 64;
 
 /// Najdłuższy odstęp odświeżeń po odmowie podpisów albo limitów.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
-
-/// Najwięcej bajtów pliku stanu zaufania (instalacja, wysokość i skrót mieszczą się z zapasem).
-const MAX_TRUST_FILE_BYTES: u64 = 4096;
 
 /// Nagłówek aury, któremu ufa lekki klient strażnika: to, czego ledger potrzebuje do dowodów.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,14 +164,6 @@ pub enum TrustError {
     /// Katalog stanu odmówił odczytu.
     #[error(transparent)]
     State(#[from] StateError),
-    /// Plik stanu zaufania jest, ale nie jest stanem zaufania strażnika.
-    #[error("the trust state {path} is damaged ({reason}); the guard does not start on it")]
-    Damaged {
-        /// Plik.
-        path: std::path::PathBuf,
-        /// Co jest nie tak.
-        reason: String,
-    },
     /// Punkt z koperty nie jest nagłówkiem swojej wysokości albo łańcuch od niego przeczy
     /// zapisanemu stanowi.
     #[error("the header of height {height} conflicts with what the guard trusts: {reason}")]
@@ -153,7 +173,8 @@ pub enum TrustError {
         /// Co się nie zgadza.
         reason: String,
     },
-    /// Punkt z koperty wyszedł z okresu zaufania (zapisany stan tego nie zmienia).
+    /// Punkt z koperty wyszedł z okresu zaufania, a pliku stanu z tym punktem, z którego
+    /// strażnik by wstał, nie ma.
     #[error(
         "the checkpoint of height {height} is past its trust period; the guard needs a fresh checkpoint"
     )]
@@ -163,23 +184,105 @@ pub enum TrustError {
     },
 }
 
-/// Zaufany nagłówek z okresem zaufania z dowodu parametrów staking.
+/// Zaufany nagłówek z okresem zaufania i dowodem parametrów staking, z którego ten okres wynika.
 #[derive(Debug, Clone)]
 struct Accepted {
     trusted: Trusted,
     period: TrustPeriod,
+    params: Proven,
 }
 
-/// Plik stanu zaufania: instalacja, wysokość i skrót nagłówka, któremu strażnik już ufał. To nie
-/// jest punkt zaufania (W2): zaufanie zawsze wychodzi od punktu z koperty, a plik tylko mówi, jaki
-/// skrót łańcuch od punktu musi mieć na tej wysokości.
+/// Stan zaufania pod tagiem pliku [`TRUST_FILE`]: instalacja, punkt z koperty, od którego strażnik
+/// zszedł, i ostatni zapisany zaufany blok z dowodem parametrów staking na wysokości o jeden
+/// niższej.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     installation: String,
+    checkpoint: Point,
+    block: LightBlock,
+    params: SavedProof,
+}
+
+/// Punkt kontrolny w pliku stanu: wysokość i skrót.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Point {
     height: u64,
     #[serde(with = "hex::serde")]
     hash: [u8; 32],
+}
+
+impl Point {
+    fn of(checkpoint: &Checkpoint) -> Self {
+        Self {
+            height: checkpoint.height,
+            hash: checkpoint.hash,
+        }
+    }
+}
+
+/// Dowód parametrów staking w pliku stanu.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedProof {
+    #[serde(with = "hex::serde")]
+    value: Vec<u8>,
+    ops: Vec<SavedOp>,
+}
+
+/// Jedna operacja dowodu w pliku stanu.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedOp {
+    kind: String,
+    #[serde(with = "hex::serde")]
+    key: Vec<u8>,
+    #[serde(with = "hex::serde")]
+    data: Vec<u8>,
+}
+
+impl From<&Proven> for SavedProof {
+    fn from(proven: &Proven) -> Self {
+        Self {
+            value: proven.value.clone(),
+            ops: proven
+                .ops
+                .iter()
+                .map(|op| SavedOp {
+                    kind: op.kind.clone(),
+                    key: op.key.clone(),
+                    data: op.data.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<&SavedProof> for Proven {
+    fn from(saved: &SavedProof) -> Self {
+        Self {
+            value: saved.value.clone(),
+            ops: saved
+                .ops
+                .iter()
+                .map(|op| Op {
+                    kind: op.kind.clone(),
+                    key: op.key.clone(),
+                    data: op.data.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Zapisany stan nie wrócił do zaufania.
+enum Restored {
+    /// Zegar cofnięty poniżej czasu bloku: start próbuje znowu.
+    Again(Transient),
+    /// Strażnik wchodzi od punktu z koperty (zaufanie z pliku wygasło albo plik nie przeszedł
+    /// sprawdzeń); `expired` mówi, czy to tylko upływ czasu.
+    Skip { reason: String, expired: bool },
 }
 
 /// Błąd jednego kroku lekkiego klienta, po którym klient próbuje dalej.
@@ -197,7 +300,17 @@ enum Transient {
 
 impl Transient {
     /// Odmowa podpisów, dowodu albo limitów: odstęp rośnie, a odmowa treści to ostrzeżenie.
+    /// Budget jest tu dla dziennika (rozpoznanie przyczyny), nie dla odstępu: zawsze zostawia
+    /// front bisekcji, więc liczy się jako postęp ([`Follower::moved`]).
+    /// Zegar cofnięty to nie odmowa: winny jest zegar strażnika, nie aura.
     fn refused(&self) -> bool {
+        if matches!(
+            self,
+            Self::Light(LightError::ClockBehind { .. })
+                | Self::Comet(CometError::Light(LightError::ClockBehind { .. }))
+        ) {
+            return false;
+        }
         matches!(
             self,
             Self::Comet(
@@ -244,9 +357,11 @@ pub struct Follower<F, P> {
     /// Front bisekcji z aktualizacji, której skończył się termin albo budżet: następna celuje
     /// w niego, a nie od nowa w czubek (M3 przeglądu).
     frontier: Cell<Option<u64>>,
-    /// Czas i okres zaufania punktu, od którego klient wszedł: ostrzeżenie, zanim restart będzie
-    /// potrzebował nowego punktu.
-    entry: Cell<Option<(Time, TrustPeriod)>>,
+    /// Klucz stanu: tag pliku [`TRUST_FILE`].
+    key: StateKey,
+    /// Czas i okres zaufania ostatniego zapisanego bloku: ostrzeżenie, zanim restart z pliku
+    /// będzie potrzebował nowego punktu.
+    stored: Cell<Option<(Time, TrustPeriod)>>,
 }
 
 impl<F, P> std::fmt::Debug for Follower<F, P> {
@@ -262,13 +377,15 @@ impl<F, P> std::fmt::Debug for Follower<F, P> {
 impl<F: Fetch, P: Params> Follower<F, P> {
     /// Lekki klient instalacji `installation` (chain-id aury) z nagłówkami od `fetch` (CometBFT
     /// RPC węzła aury, w produkcji `comet::HttpFetch`), parametrami od `params`, stanem w `state`
-    /// i zegarem `clock`, który oddaje nagłówki do `latest`.
+    /// pod kluczem `key` i zegarem `clock`, który oddaje nagłówki do `latest`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         fetch: F,
         params: P,
         installation: String,
         following: Following,
         state: Arc<StateDir>,
+        key: StateKey,
         clock: Clock,
         latest: watch::Sender<Result<Header, String>>,
     ) -> Self {
@@ -281,7 +398,8 @@ impl<F: Fetch, P: Params> Follower<F, P> {
             clock,
             latest,
             frontier: Cell::new(None),
-            entry: Cell::new(None),
+            key,
+            stored: Cell::new(None),
         }
     }
 
@@ -306,7 +424,7 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         self.publish(&current);
         let mut saved = self.save(&current, None);
         let mut halfway = false;
-        let mut checkpoint_old = false;
+        let mut stored_old = false;
         wait = self.following.refresh;
 
         loop {
@@ -341,16 +459,15 @@ impl<F: Fetch, P: Params> Follower<F, P> {
             }
             halfway = late;
             let old = self
-                .entry
+                .stored
                 .get()
                 .is_some_and(|(time, period)| self.late(time, period));
-            if old && !checkpoint_old {
+            if old && !stored_old {
                 tracing::warn!(
-                    height = self.following.checkpoint.height,
-                    "the checkpoint is older than half of its trust period; a restart after its end needs a fresh checkpoint"
+                    "the saved trust state is older than half of its trust period; a restart after its end needs a fresh checkpoint"
                 );
             }
-            checkpoint_old = old;
+            stored_old = old;
         }
     }
 
@@ -401,25 +518,51 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         let _previous = self.latest.send_replace(Err(reason));
     }
 
-    /// Zaufanie na starcie, zawsze od punktu z koperty. Zapisany stan wyżej od punktu strażnik
-    /// sprawdza zwykłą aktualizacją od punktu do jego wysokości: łańcuch musi mieć tam zapisany
-    /// skrót, inaczej start się nie udaje. Zapisany stan nie niżej od punktu nic nie wnosi.
+    /// Zaufanie na starcie (FW-302). Zapisany stan z tym samym punktem co koperta wraca do
+    /// zaufania sam ([`Self::restore`]); inaczej wejście od punktu z koperty. Zapisany stan z innym
+    /// punktem albo taki, któremu skończył się okres, wskazuje wtedy tylko wysokość: na niej łańcuch
+    /// od punktu musi mieć zapisany skrót, inaczej start się nie udaje; stan niżej od punktu nic nie
+    /// wnosi. Zapisany stan z tym samym punktem, który nie przechodzi sprawdzeń bloku albo dowodu,
+    /// strażnik pomija w całości (M1 przeglądu 4b).
     /// Droga do zapisanej wysokości może trwać kilka aktualizacji: postęp zostaje między nimi,
     /// a od punktu wchodzi od nowa dopiero wygaśnięcie.
     async fn start(&self) -> Result<Accepted, Start> {
+        let mut saved = self.load()?;
+        if let Some(same) = saved
+            .as_ref()
+            .filter(|saved| saved.checkpoint == Point::of(&self.following.checkpoint))
+        {
+            match self.restore(same) {
+                Ok(restored) => return Ok(restored),
+                Err(Restored::Again(transient)) => return Err(transient.into()),
+                Err(Restored::Skip {
+                    reason,
+                    expired: true,
+                }) => {
+                    tracing::warn!(%reason, "the saved trust state expired; the guard enters at its checkpoint")
+                }
+                Err(Restored::Skip { reason, .. }) => {
+                    tracing::error!(
+                        %reason,
+                        "the saved trust state does not restore; the guard skips it and enters at its checkpoint"
+                    );
+                    saved = None;
+                }
+            }
+        }
         let entered = self.enter().await?;
-        self.entry
-            .set(Some((entered.trusted.time(), entered.period)));
-        let Some(saved) = self.load()? else {
+        let Some(saved) = saved else {
             return Ok(entered);
         };
-        if saved.height <= entered.trusted.height() {
+        let header = &saved.block.signed_header.header;
+        let (height, hash) = (header.height.value(), header.hash());
+        if height < entered.trusted.height() {
             return Ok(entered);
         }
         let mut current = entered;
         let mut wait = self.following.refresh;
-        while current.trusted.height() < saved.height {
-            let (next, failure) = self.update(&current, saved.height).await;
+        while current.trusted.height() < height {
+            let (next, failure) = self.update(&current, height).await;
             let moved = self.moved(&next);
             if let Some(next) = next {
                 current = next;
@@ -429,10 +572,9 @@ impl<F: Fetch, P: Params> Follower<F, P> {
                     expired @ (Transient::Light(LightError::Expired { .. })
                     | Transient::Comet(CometError::Light(LightError::Expired { .. }))),
                 ) => return Err(expired.into()),
-                Some(failure) if current.trusted.height() < saved.height => {
+                Some(failure) if current.trusted.height() < height => {
                     self.refuse(format!(
-                        "no trusted aura header yet: on the way from the checkpoint to the saved header of height {}: {failure}",
-                        saved.height
+                        "no trusted aura header yet: on the way from the checkpoint to the saved header of height {height}: {failure}"
                     ));
                     wait = self.pause(wait, &failure, moved);
                     tokio::time::sleep(wait).await;
@@ -440,17 +582,42 @@ impl<F: Fetch, P: Params> Follower<F, P> {
                 _ => wait = self.following.refresh,
             }
         }
-        if current.trusted.hash().as_bytes() != saved.hash {
+        if current.trusted.hash() != hash {
             return Err(Start::Fatal(TrustError::Conflict {
-                height: saved.height,
+                height,
                 reason: format!(
-                    "the chain from the checkpoint has the hash {}, the saved trust state {}",
+                    "the chain from the checkpoint has the hash {}, the saved trust state {hash}",
                     current.trusted.hash(),
-                    hex::encode_upper(saved.hash)
                 ),
             }));
         }
         Ok(current)
+    }
+
+    /// Zaufanie z zapisanego stanu z tym samym punktem: okres z zapisanego dowodu parametrów
+    /// względem AppHash zapisanego bloku, potem te same sprawdzenia co przy punkcie bez jego
+    /// skrótu ([`light::restore`]) w chwili teraz.
+    fn restore(&self, saved: &Saved) -> Result<Accepted, Restored> {
+        let params = Proven::from(&saved.params);
+        let app_hash = saved.block.signed_header.header.app_hash.as_bytes();
+        let period = TrustPeriod::proven(app_hash, &params).map_err(|error| Restored::Skip {
+            reason: format!("its staking params: {error}"),
+            expired: false,
+        })?;
+        match light::restore(&self.installation, saved.block.clone(), period, self.now()) {
+            Ok(trusted) => Ok(Accepted {
+                trusted,
+                period,
+                params,
+            }),
+            Err(behind @ LightError::ClockBehind { .. }) => {
+                Err(Restored::Again(Transient::Light(behind)))
+            }
+            Err(error) => Err(Restored::Skip {
+                expired: matches!(error, LightError::Expired { .. }),
+                reason: error.to_string(),
+            }),
+        }
     }
 
     /// Zaufanie z punktu: nagłówek o jego skrócie z podpisami, w oknie najdłuższego okresu, a zaraz
@@ -479,25 +646,34 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         }
     }
 
-    /// Zapisany stan tej instalacji; `None`, gdy go nie ma albo jest innej instalacji.
+    /// Zapisany stan tej instalacji z ważnym tagiem; `None`, gdy go nie ma, gdy plik nie ma
+    /// ważnego tagu albo jest za długi (pominięty z błędem w dzienniku) albo gdy stan jest innej
+    /// instalacji. Tylko błąd odczytu katalogu kończy start.
     fn load(&self) -> Result<Option<Saved>, TrustError> {
-        let path = self.state.path(TRUST_FILE);
-        let damaged = |reason: String| TrustError::Damaged {
-            path: path.clone(),
-            reason,
-        };
         let data = match self.state.read(TRUST_FILE, MAX_TRUST_FILE_BYTES) {
             Ok(None) => return Ok(None),
             Ok(Some(data)) => data,
             Err(StateError::Io { error, .. })
                 if error.kind() == std::io::ErrorKind::InvalidData =>
             {
-                return Err(damaged(error.to_string()));
+                tracing::error!(%error, "the trust state is too long; the guard enters at its checkpoint");
+                return Ok(None);
             }
             Err(error) => return Err(error.into()),
         };
-        let saved: Saved =
-            serde_json::from_slice(&data).map_err(|error| damaged(error.to_string()))?;
+        let Some(state) = self.open(&data) else {
+            tracing::error!(
+                "the trust state has no valid tag (another state key, another format or not a trust state of this guard); the guard enters at its checkpoint"
+            );
+            return Ok(None);
+        };
+        let saved: Saved = match serde_json::from_slice(state) {
+            Ok(saved) => saved,
+            Err(error) => {
+                tracing::error!(%error, "the trust state has a valid tag but does not read; the guard enters at its checkpoint");
+                return Ok(None);
+            }
+        };
         if saved.installation != self.installation {
             tracing::warn!(
                 saved = saved.installation,
@@ -508,9 +684,20 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         Ok(Some(saved))
     }
 
+    /// Stan spod tagu pliku: [`TRUST_LABEL`], tag HMAC-SHA256 etykiety i stanu, stan. Bez ważnego
+    /// tagu `None`; przed sprawdzeniem tagu nic nie jest czytane.
+    fn open<'a>(&self, data: &'a [u8]) -> Option<&'a [u8]> {
+        let rest = data.strip_prefix(TRUST_LABEL)?;
+        let (tag, state) = rest.split_at_checked(TAG_BYTES)?;
+        self.key
+            .verifies(&[TRUST_LABEL, state], tag)
+            .then_some(state)
+    }
+
     /// Zapisuje stan, gdy nic nie jest zapisane, gdy jest o [`SAVE_STEP`] bloków wyżej od
-    /// zapisanego albo ma inny zbiór następny; wraca z tym, co jest na dysku. Błąd zapisu to tylko
-    /// ostrzeżenie: następne odświeżenie spróbuje znowu.
+    /// zapisanego albo ma inny zbiór następny; wraca z tym, co jest na dysku. Błąd zapisu i stan
+    /// dłuższy niż [`MAX_TRUST_FILE_BYTES`] to tylko ostrzeżenie: następne odświeżenie spróbuje
+    /// znowu.
     fn save(&self, accepted: &Accepted, saved: Option<Mark>) -> Option<Mark> {
         let header = &accepted.trusted.block().signed_header.header;
         let mark = (header.height.value(), header.next_validators_hash);
@@ -520,19 +707,28 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         {
             return saved;
         }
-        let file = Saved {
+        let state = Saved {
             installation: self.installation.clone(),
-            height: mark.0,
-            hash: header
-                .hash()
-                .as_bytes()
-                .try_into()
-                .expect("a header hash has 32 bytes"),
+            checkpoint: Point::of(&self.following.checkpoint),
+            block: accepted.trusted.block().clone(),
+            params: SavedProof::from(&accepted.params),
         };
-        let mut data = serde_json::to_vec(&file).expect("the trust state serializes");
-        data.push(b'\n');
+        let state = serde_json::to_vec(&state).expect("the trust state serializes");
+        let tag = self.key.tag(&[TRUST_LABEL, &state]);
+        let data = [TRUST_LABEL, &tag, &state].concat();
+        if data.len() as u64 > MAX_TRUST_FILE_BYTES {
+            tracing::warn!(
+                bytes = data.len(),
+                "the trust state is longer than the guard would open; it is not saved"
+            );
+            return saved;
+        }
         match self.state.write(TRUST_FILE, &data) {
-            Ok(()) => Some(mark),
+            Ok(()) => {
+                self.stored
+                    .set(Some((accepted.trusted.time(), accepted.period)));
+                Some(mark)
+            }
             Err(failure) => {
                 tracing::warn!(%failure, "the trust state is not saved");
                 saved
@@ -626,6 +822,79 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         let period = TrustPeriod::proven(trusted.app_hash(), &params)
             .map_err(|error| Transient::Unbonding { height, error })?;
         trusted.check(period, self.now())?;
-        Ok(Accepted { trusted, period })
+        Ok(Accepted {
+            trusted,
+            period,
+            params,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tendermint::block::{CommitSig, Round};
+    use tendermint::validator::{Info, ProposerPriority, Set};
+    use tendermint::{PublicKey, Signature, account, vote};
+    use tendermint_testgen::Generator as _;
+
+    use super::*;
+
+    /// Największy stan, jaki strażnik może zapisać: [`MAX_VALIDATORS`] walidatorów w obu zbiorach
+    /// i w commicie, liczby najdłuższe w swoich granicach i dowód parametrów o długości limitu
+    /// odpowiedzi aury. Mieści się w [`MAX_TRUST_FILE_BYTES`], a limit nie jest dużo większy.
+    #[test]
+    fn the_largest_trust_state_fits_in_its_limit() {
+        let key = ed25519_consensus::SigningKey::from([7; 32]);
+        let pub_key = PublicKey::from_raw_ed25519(key.verification_key().as_bytes()).unwrap();
+        let power = (i64::MAX / 8) as u64 / MAX_VALIDATORS as u64;
+        let validators: Vec<Info> = (0..MAX_VALIDATORS)
+            .map(|index| Info {
+                address: account::Id::new([u8::try_from(index % 256).unwrap() | 0xa0; 20]),
+                pub_key,
+                power: vote::Power::try_from(power).unwrap(),
+                name: None,
+                proposer_priority: ProposerPriority::from(i64::MIN),
+            })
+            .collect();
+        let set = Set::new(validators.clone(), validators.first().cloned());
+        let raw = tendermint_testgen::LightBlock::new_default(1)
+            .generate()
+            .unwrap();
+        let mut block = LightBlock::new(raw.signed_header, set.clone(), set, raw.provider);
+        block.signed_header.commit.round = Round::try_from(i32::MAX).unwrap();
+        block.signed_header.commit.signatures = validators
+            .iter()
+            .map(|validator| CommitSig::BlockIdFlagCommit {
+                validator_address: validator.address,
+                timestamp: Time::parse_from_rfc3339("9999-12-31T23:59:59.999999999Z").unwrap(),
+                signature: Some(Signature::new(vec![0xff; 64]).unwrap().unwrap()),
+            })
+            .collect();
+        let saved = Saved {
+            installation: "a".repeat(50),
+            checkpoint: Point {
+                height: i64::MAX as u64,
+                hash: [0xff; 32],
+            },
+            block,
+            params: SavedProof {
+                value: Vec::new(),
+                ops: vec![SavedOp {
+                    kind: String::new(),
+                    key: Vec::new(),
+                    data: vec![0xff; crate::ledger::AURA_MESSAGE_LIMIT],
+                }],
+            },
+        };
+        let bytes =
+            (TRUST_LABEL.len() + TAG_BYTES + serde_json::to_vec(&saved).unwrap().len()) as u64;
+        assert!(
+            bytes <= MAX_TRUST_FILE_BYTES,
+            "{bytes} > {MAX_TRUST_FILE_BYTES}"
+        );
+        assert!(
+            bytes * 5 > MAX_TRUST_FILE_BYTES * 4,
+            "the limit {MAX_TRUST_FILE_BYTES} is far above {bytes}"
+        );
     }
 }

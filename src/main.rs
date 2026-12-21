@@ -15,7 +15,7 @@ use aura_chain_sdk::light::Checkpoint;
 use aura_chain_sdk::proto::aura::guard::v1::GUARD_SERVICE_NAME;
 use aura_guard::ledger::{AuraNode, MirrorboardsNode, ProvenLedger, Serving};
 use aura_guard::ratchet::Ratchet;
-use aura_guard::state::StateDir;
+use aura_guard::state::{StateDir, StateKey};
 use aura_guard::trust::{Follower, Following, ParamsNode};
 use aura_guard::{
     BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Settings, nonces,
@@ -25,7 +25,7 @@ use korea::caller::CallerEnvelope;
 use korea::envelope::{Envelope, NonZeroDuration};
 
 /// Koperta strażnika.
-#[derive(Debug, Clone, PartialEq, Eq, korea::Envelope)]
+#[derive(Debug, korea::Envelope)]
 #[envelope(kind = "aura_guard")]
 struct GuardEnvelope {
     /// Adres gRPC węzła aury instalacji: bieżący korzeń Mirrorboards z dowodem.
@@ -55,6 +55,11 @@ struct GuardEnvelope {
     /// Katalog stanu strażnika, który musi istnieć: zapadka (`ratchet.json`), czyli to, czego
     /// stan aury nie może cofnąć także po restarcie. Bez niego strażnik nie wstaje.
     state: PathBuf,
+    /// Klucz stanu (FW-302): 64 małe litery szesnastkowe (32 losowe bajty), tag HMAC-SHA256 pliku
+    /// stanu zaufania. Jeden na strażnika, stały między restartami, nowy razem z nowym punktem;
+    /// w produkcji tylko drogą sekretów (FW-205, FW-206), na localnecie od axmx w środowisku.
+    /// Nowy klucz unieważnia stary plik: strażnik wraca do punktu z koperty.
+    state_key: StateKey,
     /// Najdłuższy czas na jedno pytanie łańcucha.
     #[field(default = "5s")]
     chain_timeout: NonZeroDuration,
@@ -157,11 +162,12 @@ async fn main() -> ExitCode {
             timeout: envelope.light_timeout.get(),
         },
         settings.chain_timeout,
+        envelope.state_key,
     );
     let spawned = std::thread::Builder::new()
         .name("aura-light".to_owned())
         .spawn(move || {
-            let (rpc, aura, installation, following, timeout) = follower;
+            let (rpc, aura, installation, following, timeout, key) = follower;
             let ended = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -175,6 +181,7 @@ async fn main() -> ExitCode {
                             installation,
                             following,
                             state,
+                            key,
                             Arc::new(std::time::SystemTime::now),
                             latest_sender,
                         )
@@ -283,6 +290,7 @@ mod tests {
     use super::{GuardEnvelope, checkpoint, limits};
 
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF";
+    const KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
     fn envelope(max_calls: &str, calls_per_identity: &str) -> GuardEnvelope {
         envelope_of("xboards.echo.v1.Echo", max_calls, calls_per_identity)
@@ -301,6 +309,7 @@ mod tests {
             ("AURA_GUARD_SERVICE_TYPE", service_type),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
             ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
+            ("AURA_GUARD_STATE_KEY", KEY),
             ("AURA_GUARD_MAX_CALLS", max_calls),
             ("AURA_GUARD_CALLS_PER_IDENTITY", calls_per_identity),
         ]))
@@ -321,6 +330,7 @@ mod tests {
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
             ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
+            ("AURA_GUARD_STATE_KEY", KEY),
         ]))
         .unwrap_err();
         assert!(error.to_string().contains("AURA_GUARD_AURA_RPC"), "{error}");
@@ -402,6 +412,7 @@ mod tests {
                 ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
                 ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
                 ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
+                ("AURA_GUARD_STATE_KEY", KEY),
             ]))
         };
         let point = checkpoint(&read("7", HASH).unwrap()).unwrap();
@@ -442,11 +453,59 @@ mod tests {
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
             ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
+            ("AURA_GUARD_STATE_KEY", KEY),
         ]))
         .unwrap_err();
         assert!(
             missing.to_string().contains("AURA_GUARD_CHECKPOINT"),
             "{missing}"
         );
+    }
+
+    /// Klucz stanu jest wymagany, ma 64 małe litery szesnastkowe, a ani błąd, ani `Debug` koperty
+    /// nie pokazują jego znaków (L1, L2 przeglądu 4b).
+    #[test]
+    fn the_state_key_is_required_and_never_shown() {
+        let read = |key: Option<&str>| {
+            let mut pairs = vec![
+                ("AURA_GUARD_AURA", "127.0.0.1:9190"),
+                ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
+                ("AURA_GUARD_CHECKPOINT_HEIGHT", "2"),
+                ("AURA_GUARD_CHECKPOINT_HASH", HASH),
+                ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
+                ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
+                ("AURA_GUARD_INSTALLATION", "aura-test"),
+                ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+                ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+                ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+                ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
+            ];
+            pairs.extend(key.map(|key| ("AURA_GUARD_STATE_KEY", key)));
+            GuardEnvelope::read(&Variables::from_pairs(pairs))
+        };
+        let missing = read(None).unwrap_err().to_string();
+        assert!(missing.contains("AURA_GUARD_STATE_KEY"), "{missing}");
+        // 64 znaki, ale z literami spoza szesnastkowych na końcu.
+        let secret = "5ec2e75ec2e75ec2e75ec2e75ec2e75ec2e75ec2e75ec2e75ec2e75ec2e75ezz";
+        assert_eq!(secret.len(), 64);
+        for bad in [
+            &secret[..62],
+            secret,
+            &format!("{}ab", &secret[..62]).to_uppercase(),
+            &format!("{}a", &secret[..62]),
+        ] {
+            let error = read(Some(bad)).unwrap_err().to_string();
+            assert!(error.contains("AURA_GUARD_STATE_KEY"), "{error}");
+            let lower = error.to_lowercase();
+            assert!(
+                !lower.contains("5ec2e7"),
+                "the error shows the key: {error}"
+            );
+            assert!(!lower.contains("zz"), "the error shows the key: {error}");
+        }
+        let envelope = read(Some(KEY)).unwrap();
+        let shown = format!("{envelope:?}");
+        assert!(shown.contains("StateKey(..)"), "{shown}");
+        assert!(!shown.contains("00112233"), "Debug shows the key: {shown}");
     }
 }

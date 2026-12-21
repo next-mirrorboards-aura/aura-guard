@@ -73,21 +73,31 @@ odnawiając go przy każdym renderze koperty. Na localnecie punkt bierze axmx z 
 przy każdym `up` (najnowszy nagłówek, co najmniej wysokość 2). Strażnik nigdy nie bierze punktu
 od węzła sam.
 
-**Start**, zawsze od punktu z koperty:
-- blok punktu z podpisami (skrót równy punktowi, w oknie 14 dni), potem okres zaufania z dowodu
-  parametrów modułu staking (magazyn `staking`, klucz `0x51`) na wysokości h−1 względem AppHash
-  punktu: krótszy z 14 dni i 2/3 okresu odwiązania (FW-299). Dopiero wtedy cokolwiek idzie
-  w przód. Punkt poza okresem zaufania zatrzymuje strażnika: potrzebny jest nowy punkt od
-  `x deploy`, a zapisany stan niczego nie zmienia. Punkt starszy niż połowa okresu daje
-  ostrzeżenie w dzienniku.
-- zapisany stan tej instalacji (`trust.json` niżej) wyżej od punktu: zwykła aktualizacja od
-  punktu do jego wysokości (postęp zostaje między próbami), a łańcuch od punktu musi mieć tam
-  zapisany skrót. Zapisany stan nie wyżej od punktu niczego nie wnosi.
-- Punkt, który nie jest nagłówkiem swojej wysokości, łańcuch od punktu z innym skrótem niż
-  zapisany i uszkodzony plik zatrzymują strażnika z powodem. Brak odpowiedzi węzła albo dowodu
-  (każdy dowód parametrów ma termin `AURA_GUARD_LIGHT_TIMEOUT`) to tylko ponowienie.
-- Wymagania węzła: nieprzycięty stan na h−1 punktu, a bloki i zbiory walidatorów od punktu
-  w górę dostępne przez CometBFT RPC, dopóki punkt jest w kopercie.
+**Start** (FW-302):
+- zapisany stan tej instalacji (`trust.state` niżej) z tym samym punktem co koperta to punkt
+  wejścia: zapisany blok wraca do zaufania po tych samych sprawdzeniach co punkt poza jego
+  skrótem (zbiory walidatorów zgodne z nagłówkiem, parametry protokołu, podpisy +2/3, chain-id
+  instalacji, czas w okresie zaufania z zapisanego dowodu parametrów staking względem AppHash
+  zapisanego bloku), bez pobierania punktu. Tak strażnik wstaje także wtedy, gdy sam punkt wyszedł
+  już z okresu zaufania, a stan na h−1 punktu jest przycięty. Zapisany stan, któremu skończył się
+  okres, daje ostrzeżenie i wejście od punktu. Taki, który nie przechodzi sprawdzeń bloku albo
+  dowodu, strażnik pomija w całości z błędem w dzienniku i wchodzi od punktu.
+- inaczej wejście od punktu z koperty: blok punktu z podpisami (skrót równy punktowi, w oknie
+  14 dni), potem okres zaufania z dowodu parametrów modułu staking (magazyn `staking`, klucz
+  `0x51`) na wysokości h−1 względem AppHash punktu: krótszy z 14 dni i 2/3 okresu odwiązania
+  (FW-299). Dopiero wtedy cokolwiek idzie w przód. Punkt poza okresem zaufania bez zapisanego
+  stanu z tym punktem zatrzymuje strażnika: potrzebny jest nowy punkt od `x deploy`.
+- zapisany stan z innym punktem (albo z tym samym, któremu skończył się okres) nie niżej od
+  punktu tylko wskazuje wysokość: zwykła aktualizacja od punktu do niej (postęp zostaje między
+  próbami), a łańcuch od punktu musi mieć tam zapisany skrót, także na wysokości samego punktu.
+  Zapisany stan niżej od punktu niczego nie wnosi. Punkt porównuje się w całości (wysokość
+  i skrót).
+- Punkt, który nie jest nagłówkiem swojej wysokości, i łańcuch od punktu z innym skrótem niż
+  zapisany zatrzymują strażnika z powodem. Brak odpowiedzi węzła albo dowodu (każdy dowód
+  parametrów ma termin `AURA_GUARD_LIGHT_TIMEOUT`) to tylko ponowienie.
+- Wymagania węzła: przy wejściu od punktu nieprzycięty stan na h−1 punktu, a bloki i zbiory
+  walidatorów od punktu w górę dostępne przez CometBFT RPC; przy starcie z zapisanego stanu bloki
+  od zapisanej wysokości w górę.
 
 **Odświeżenie** co `AURA_GUARD_ROOT_REFRESH`: wysokość z `/header` węzła (tylko cel, nic
 więcej), aktualizacja z bisekcją najwyżej 16 MiB odpowiedzi w terminie
@@ -101,23 +111,45 @@ limitów odstęp rośnie dwukrotnie do 1 min, a odmowa trafia do dziennika jako 
 Zaufanie, które wygasło (aura stoi albo węzeł nie daje bloków dłużej niż okres), daje każdemu
 wywołaniu `chain_unavailable` z poleceniem nowego punktu powyżej ostatniego nagłówka.
 
-**Stan zaufania** `trust.json` w katalogu stanu: instalacja, wysokość i skrót nagłówka, któremu
-strażnik już ufał. To nie jest punkt zaufania: nagłówek z pliku nigdy nie staje się zaufany sam,
-a plik tylko wykrywa, że łańcuch od punktu po restarcie nie jest tym, któremu strażnik ufał
-(W2; uwierzytelnienie pliku to otwarta decyzja Q5). Stan innej instalacji strażnik pomija. Zapis
-jest atomowy, co 64 bloki i przy każdej zmianie zbioru walidatorów, a błąd zapisu to tylko
-ostrzeżenie. Katalog stanu musi być trwały (nie `emptyDir`), inaczej restart nie wykryje
-cofnięcia łańcucha i zgubi zapadkę.
+**Stan zaufania** `trust.state` w katalogu stanu (FW-302): etykieta wersji
+`aura-guard trust state v1\0`, tag HMAC-SHA256 kluczem stanu (`AURA_GUARD_STATE_KEY`) nad etykietą
+i stanem, potem stan w JSON: instalacja, punkt z koperty, od którego strażnik zszedł, ostatni
+zapisany zaufany blok (nagłówek, commit, zbiór walidatorów i zbiór następny) i dowód parametrów
+staking na wysokości o jeden niższej. Przed sprawdzeniem tagu strażnik niczego z pliku nie czyta.
+Plik bez ważnego tagu (inny klucz, inna wersja formatu, cudza treść, plik dłuższy niż limit)
+strażnik pomija z błędem w dzienniku i wchodzi od punktu; stan innej instalacji pomija
+z ostrzeżeniem. Zapis jest atomowy, co 64 bloki i przy każdej zmianie zbioru walidatorów;
+błąd zapisu i stan dłuższy, niż strażnik by otworzył (limit liczony z 10 000 walidatorów), to
+tylko ostrzeżenie. Zapisany stan starszy niż połowa okresu zaufania daje ostrzeżenie: restart po
+końcu okresu potrzebuje nowego punktu. Katalog stanu musi być trwały (nie `emptyDir`), inaczej
+restart nie ma z czego wstać i gubi zapadkę.
+
+**Klucz stanu** (`AURA_GUARD_STATE_KEY`, 32 losowe bajty jako 64 małe litery szesnastkowe,
+wymagany) należy do jednego strażnika: jest stały między restartami i zmienia się razem
+z punktem. W produkcji przychodzi tylko drogą sekretów (FW-205, FW-206) od `x deploy`; na
+localnecie axmx losuje go przy każdym `up`, podaje w środowisku i trzyma w pliku 0600
+`guard-state.key`. Nowy klucz unieważnia stary plik: strażnik wraca do punktu z koperty
+i nadpisuje plik przy pierwszym zapisie. Kto zna klucz, napisze plik, z którego strażnik wstanie,
+więc klucz jest korzeniem zaufania równym punktowi. Ani dziennik, ani `Debug` koperty, ani błąd
+odczytu klucza nie pokazują jego znaków; klucz leży na stercie i jest czyszczony przy zwolnieniu,
+ale wewnętrzny stan HMAC (`hmac` 0.12) i środowisko procesu już nie.
 
 Świadome granice:
 - Zegar strażnika cofnięty o mniej niż dryf lekkiego klienta (10 s) przejdzie niezauważony.
   Zegar cofnięty bardziej poniżej czasu zaufanego nagłówka daje odmowę z powodem i ponowienie,
   aż zegar wróci.
-- Reset aury z tym samym chain-id: zapisany stan i zapadka należą do starego łańcucha, więc
-  strażnik nie wstanie (łańcuch od punktu przeczy zapisanemu albo jest niższy niż zapisany stan,
-  wtedy ponawia z powodem) albo odmówi. Operator usuwa wtedy `trust.json`
-  i `ratchet.json` po sprawdzeniu, że nowa aura jest tą, której strażnik ma służyć. Każdy `up`
-  localnetu daje strażnikowi świeży katalog stanu.
+- Reset albo rozwidlenie aury z tym samym chain-id przychodzi z nowym punktem, a nowy punkt
+  zgodnie z FW-302 z nowym kluczem stanu. Stary plik nie ma wtedy ważnego tagu, więc strażnik go
+  pomija i wchodzi od nowego punktu: plik nie wykrywa resetu, a to, że nowy punkt należy do
+  właściwej aury, poręcza operator podpisem konfiguracji (FW-298). Tylko gdy klucza nie zmieniono,
+  stary plik wskazuje wysokość: strażnik nie wstanie (łańcuch od punktu przeczy zapisanemu albo
+  jest niższy niż zapisany stan, wtedy ponawia z powodem). Operator usuwa wtedy `trust.state`
+  i `ratchet.json` po sprawdzeniu, że nowa aura jest tą, której strażnik ma służyć, albo daje nowy
+  klucz stanu. Każdy `up` localnetu daje strażnikowi świeży katalog stanu.
+- Dostawca trzyma plik stanu poza komórką (FW-305): może oddać najwyżej starszy prawdziwy plik
+  albo żaden. Starszy plik z tym samym punktem to wejście z wcześniejszego zaufanego bloku, który
+  musi być wciąż w okresie zaufania.
+- Zapadka (`ratchet.json`) nie ma tagu: katalog stanu daje jej tylko dostępność, a nie zaufanie.
 
 ## Bramka polityki usługi
 
@@ -384,7 +416,8 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | `AURA_GUARD_SERVICE` | adres usługi za strażnikiem (h2c), np. `127.0.0.1:8091` |
 | `AURA_GUARD_SERVICE_TYPE` | typ usługi, np. `xboards.echo.v1.Echo` |
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
-| `AURA_GUARD_STATE` | trwały katalog stanu strażnika, który musi istnieć: zapadka `ratchet.json` i stan zaufania `trust.json`; bez niego strażnik nie wstaje |
+| `AURA_GUARD_STATE` | trwały katalog stanu strażnika, który musi istnieć: zapadka `ratchet.json` i stan zaufania `trust.state`; bez niego strażnik nie wstaje |
+| `AURA_GUARD_STATE_KEY` | klucz stanu (FW-302): 64 małe litery szesnastkowe, tag HMAC-SHA256 pliku `trust.state`; jeden na strażnika, stały między restartami, nowy z nowym punktem; tylko drogą sekretów; bez niego strażnik nie wstaje |
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
 | `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury w tle i odświeżeń lekkiego klienta; domyślnie `3s` |
 | `AURA_GUARD_LIGHT_TIMEOUT` | termin jednej aktualizacji lekkiego klienta z bisekcją; domyślnie `30s` |
@@ -395,7 +428,7 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS` (inaczej strażnik nie wstaje i mówi dlaczego); domyślnie `32` |
 
 Sonda zdrowia `grpc.health.v1.Health` odpowiada strażnik, bez podpisu. Na localnecie strażnika
-uruchamia `axmx`, który przy każdym `up` losuje token i bierze punkt kontrolny.
+uruchamia `axmx`, który przy każdym `up` losuje token i klucz stanu i bierze punkt kontrolny.
 
 ## Układ
 
@@ -405,8 +438,8 @@ uruchamia `axmx`, który przy każdym `up` losuje token i bierze punkt kontrolny
   i widok strażnika (`aura.guard.v1.Guard`).
 - `src/ledger.rs`: stan łańcucha Mirrorboards z kopii w aurze (cechy `Ledger` i `View`,
   `ProvenLedger` nad węzłem aury `AuraNode` i węzłem Mirrorboards `MirrorboardsNode`).
-- `src/trust.rs`: lekki klient aury (`Follower`) i stan zaufania `trust.json`.
-- `src/state.rs`: katalog stanu z blokadą i zapisem atomowym.
+- `src/trust.rs`: lekki klient aury (`Follower`) i stan zaufania `trust.state`.
+- `src/state.rs`: katalog stanu z blokadą i zapisem atomowym oraz klucz stanu (`StateKey`).
 - `src/ratchet.rs`: zapadka.
 - `src/nonces.rs`: pamięć nonce.
 - `src/refusal.rs`: tabela powodów i odpowiedź w protokole żądania.
