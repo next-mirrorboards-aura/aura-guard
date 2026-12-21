@@ -31,6 +31,7 @@ use tendermint_light_client_verifier::types::LightBlock;
 use tendermint_testgen::{Commit, Generator, Validator, Vote};
 
 const CHAIN: &str = "aura-guard-test";
+const SERVICE: &str = "mania/echo";
 /// Czas bloku 1 w sekundach od epoki; kolejne bloki co 5 s.
 const START: i64 = 1_800_000_000;
 const DAY: i64 = 24 * 60 * 60;
@@ -477,6 +478,7 @@ impl Test {
             &self.node,
             self.staked.clone(),
             CHAIN.to_owned(),
+            SERVICE.to_owned(),
             Following {
                 checkpoint,
                 refresh: REFRESH,
@@ -536,6 +538,7 @@ impl Test {
     fn state(&self, block: &LightBlock, checkpoint: &Checkpoint) -> serde_json::Value {
         json!({
             "installation": CHAIN,
+            "service_identity": SERVICE,
             "checkpoint": point(checkpoint),
             "block": block,
             "params": {
@@ -967,8 +970,8 @@ async fn a_trust_state_without_a_valid_tag_is_skipped() {
     retagged[TRUST_LABEL.len()] ^= 1;
     let mut unknown = state.clone();
     unknown["note"] = json!("x");
-    let mut v2 = sealed(&t.key, &state);
-    v2[TRUST_LABEL.len() - 2] = b'2';
+    let mut v1 = sealed(&t.key, &state);
+    v1[TRUST_LABEL.len() - 2] = b'1';
     let old = serde_json::to_vec(&json!({
         "installation": CHAIN,
         "height": 3,
@@ -984,7 +987,7 @@ async fn a_trust_state_without_a_valid_tag_is_skipped() {
         ("another key", sealed(&[0xa5; 32], &state)),
         ("a changed state", flipped),
         ("a changed tag", retagged),
-        ("another version", v2),
+        ("another version", v1),
         ("the format before the tag", old),
         ("a label only", TRUST_LABEL.to_vec()),
         ("a short tag", [TRUST_LABEL, &[0; 31]].concat()),
@@ -1057,6 +1060,25 @@ async fn the_trust_state_of_another_installation_is_not_used() {
     })
     .await;
     assert_eq!(t.file()["installation"], CHAIN);
+}
+#[tokio::test(start_paused = true)]
+async fn the_trust_state_of_the_guard_of_another_service_is_not_used() {
+    let root = staking(DAYS_21).root;
+    let t = Test::new(chain(1..=5, &root), 5, DAYS_21);
+    let others = validators(&["x", "y", "z"]);
+    let mut state = t.state(
+        &block(5, &others, &others, &others, &root),
+        &t.checkpoint(4),
+    );
+    state["service_identity"] = json!("mania/other");
+    t.write_file(&state);
+    let (follower, mut latest) = t.follower(t.checkpoint(4));
+    with(follower, async {
+        assert_eq!(until(&mut latest, trusted).await, Ok(t.header(4)));
+        reach(&mut latest, 5).await;
+    })
+    .await;
+    assert_eq!(t.file()["service_identity"], SERVICE);
 }
 #[tokio::test(start_paused = true)]
 async fn a_new_validator_set_is_saved_at_once() {

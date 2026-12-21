@@ -55,7 +55,7 @@ pub const TRUST_FILE: &str = "trust.state";
 
 /// Początek pliku stanu zaufania i zarazem początek treści pod tagiem: wersja formatu. Plik
 /// innej wersji nie ma ważnego tagu, więc strażnik go pomija.
-pub const TRUST_LABEL: &[u8] = b"aura-guard trust state v1\0";
+pub const TRUST_LABEL: &[u8] = b"aura-guard trust state v2\0";
 
 /// Najwięcej bajtów jednego walidatora w JSON zbioru zapisanego bloku: adres, klucz z typem, moc
 /// do 19 cyfr i priorytet do 20 znaków (193 bajty przy mocy z 15 cyframi w teście największego
@@ -192,13 +192,15 @@ struct Accepted {
     params: Proven,
 }
 
-/// Stan zaufania pod tagiem pliku [`TRUST_FILE`]: instalacja, punkt z koperty, od którego strażnik
-/// zszedł, i ostatni zapisany zaufany blok z dowodem parametrów staking na wysokości o jeden
-/// niższej.
+/// Stan zaufania pod tagiem pliku [`TRUST_FILE`]: instalacja i usługa strażnika, punkt z koperty,
+/// od którego strażnik zszedł, i ostatni zapisany zaufany blok z dowodem parametrów staking na
+/// wysokości o jeden niższej. Usługa pod tagiem sprawia, że stan strażnika jednej usługi nie
+/// przejdzie za stan strażnika innej z tym samym kluczem stanu (najem dojdzie w K17).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     installation: String,
+    service_identity: String,
     checkpoint: Point,
     block: LightBlock,
     params: SavedProof,
@@ -350,6 +352,7 @@ pub struct Follower<F, P> {
     source: Source<F>,
     params: P,
     installation: String,
+    service_identity: String,
     following: Following,
     state: Arc<StateDir>,
     clock: Clock,
@@ -375,14 +378,16 @@ impl<F, P> std::fmt::Debug for Follower<F, P> {
 }
 
 impl<F: Fetch, P: Params> Follower<F, P> {
-    /// Lekki klient instalacji `installation` (chain-id aury) z nagłówkami od `fetch` (CometBFT
-    /// RPC węzła aury, w produkcji `comet::HttpFetch`), parametrami od `params`, stanem w `state`
-    /// pod kluczem `key` i zegarem `clock`, który oddaje nagłówki do `latest`.
+    /// Lekki klient instalacji `installation` (chain-id aury) strażnika usługi `service_identity`
+    /// z nagłówkami od `fetch` (CometBFT RPC węzła aury, w produkcji `comet::HttpFetch`),
+    /// parametrami od `params`, stanem w `state` pod kluczem `key` i zegarem `clock`, który oddaje
+    /// nagłówki do `latest`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         fetch: F,
         params: P,
         installation: String,
+        service_identity: String,
         following: Following,
         state: Arc<StateDir>,
         key: StateKey,
@@ -393,6 +398,7 @@ impl<F: Fetch, P: Params> Follower<F, P> {
             source: Source::new(fetch),
             params,
             installation,
+            service_identity,
             following,
             state,
             clock,
@@ -681,6 +687,13 @@ impl<F: Fetch, P: Params> Follower<F, P> {
             );
             return Ok(None);
         }
+        if saved.service_identity != self.service_identity {
+            tracing::error!(
+                saved = saved.service_identity,
+                "the trust state is of the guard of another service; the guard enters at its checkpoint"
+            );
+            return Ok(None);
+        }
         Ok(Some(saved))
     }
 
@@ -709,6 +722,7 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         }
         let state = Saved {
             installation: self.installation.clone(),
+            service_identity: self.service_identity.clone(),
             checkpoint: Point::of(&self.following.checkpoint),
             block: accepted.trusted.block().clone(),
             params: SavedProof::from(&accepted.params),
@@ -875,6 +889,8 @@ mod tests {
             .collect();
         let saved = Saved {
             installation: "a".repeat(50),
+            // Najdłuższa nazwa usługi (FW-101): dwie etykiety po 32 znaki.
+            service_identity: format!("{}/{}", "a".repeat(32), "a".repeat(32)),
             checkpoint: Point {
                 height: i64::MAX as u64,
                 hash: [0xff; 32],

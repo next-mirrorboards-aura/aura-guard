@@ -156,6 +156,7 @@ async fn main() -> ExitCode {
         envelope.aura_rpc,
         uri(envelope.aura),
         settings.installation.clone(),
+        settings.service_identity.clone(),
         Following {
             checkpoint,
             refresh: envelope.root_refresh.get(),
@@ -167,7 +168,7 @@ async fn main() -> ExitCode {
     let spawned = std::thread::Builder::new()
         .name("aura-light".to_owned())
         .spawn(move || {
-            let (rpc, aura, installation, following, timeout, key) = follower;
+            let (rpc, aura, installation, service_identity, following, timeout, key) = follower;
             let ended = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -179,6 +180,7 @@ async fn main() -> ExitCode {
                             HttpFetch::new(rpc, timeout),
                             ParamsNode::new(aura),
                             installation,
+                            service_identity,
                             following,
                             state,
                             key,
