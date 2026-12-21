@@ -941,6 +941,123 @@ async fn a_clock_behind_the_checkpoint_waits_for_the_clock() {
     .await;
 }
 
+/// Zapisany stan, który wygasł w swoim okresie zaufania (krótszym niż okres punktu: inne
+/// parametry staking pod jego blokiem), nie jest pomijany: strażnik wchodzi od punktu i dochodzi
+/// do wysokości zapisanego bloku, więc blok spoza łańcucha punktu zatrzymuje start tak jak
+/// niewygasły.
+#[tokio::test(start_paused = true)]
+async fn an_expired_saved_header_must_still_be_on_the_chain_of_the_checkpoint() {
+    let t = Test::new(chain(1..=5, &staking(DAYS_21).root), 5, DAYS_21);
+    // Blok 5 innego zbioru z parametrami 6 dni (okres 4 dni), pięć dni później: wygasł, a punkt 3
+    // (okres 14 dni) jeszcze nie.
+    let short = staking(DAYS_6);
+    let others = validators(&["x", "y", "z"]);
+    let saved = block(5, &others, &others, &others, &short.root);
+    let mut state = t.state(&saved, &elsewhere());
+    state["params"] = json!({
+        "value": hex::encode(&short.proven.value),
+        "ops": short.proven.ops.iter().map(|op| json!({
+            "kind": op.kind,
+            "key": hex::encode(&op.key),
+            "data": hex::encode(&op.data),
+        })).collect::<Vec<_>>(),
+    });
+    t.write_file(&state);
+    t.now.set(after(5, 5 * DAY));
+    let (follower, _latest) = t.follower(t.checkpoint(3));
+    let error = fatal(follower).await;
+    assert!(
+        matches!(&error, TrustError::Conflict { height: 5, reason } if reason.contains("the saved trust state")),
+        "{error}"
+    );
+}
+
+/// Dziennik `tracing` testu w pamięci, bez kolorów.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    /// Zbiera dziennik wątku testu do końca `guard` (test tokio biegnie na jednym wątku).
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let logs = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || logs.clone())
+                .finish(),
+        )
+    }
+
+    /// Ile razy dziennik ma `text`.
+    fn count(&self, text: &str) -> usize {
+        String::from_utf8_lossy(&self.0.lock().unwrap())
+            .matches(text)
+            .count()
+    }
+}
+
+/// Strażnik ostrzega raz, gdy zaufany nagłówek i zapisany stan są starsze niż połowa okresu
+/// zaufania: restart po jego końcu potrzebuje świeżego punktu.
+#[tokio::test(start_paused = true)]
+async fn the_guard_warns_once_when_its_header_and_saved_state_pass_half_of_the_trust_period() {
+    let logs = Logs::default();
+    let _capture = logs.capture();
+    let t = Test::new(chain(1..=5, &staking(DAYS_21).root), 5, DAYS_21);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    let header = "the trusted aura header is older than half of its trust period";
+    let saved = "the saved trust state is older than half of its trust period";
+    with(follower, async {
+        reach(&mut latest, 5).await;
+        // Zapis co `SAVE_STEP` wysokości: zapisany stan to punkt.
+        assert_eq!(t.saved(), 3);
+        tokio::time::sleep(REFRESH * 3).await;
+        assert_eq!((logs.count(header), logs.count(saved)), (0, 0));
+        // Węzeł stoi, a zegar idzie osiem dni dalej: ponad połowa okresu 14 dni.
+        t.now.set(after(5, 8 * DAY));
+        tokio::time::sleep(REFRESH * 10).await;
+        assert_eq!((logs.count(header), logs.count(saved)), (1, 1));
+    })
+    .await;
+}
+
+/// Nowy nagłówek, który podpisali zaufani walidatorzy, a który jest dalej niż dryf przed zegarem
+/// strażnika, to cofnięty zegar, a nie odmowa: odstęp zostaje odstępem odświeżeń, a nagłówek
+/// przychodzi, gdy zegar go dogoni.
+#[tokio::test(start_paused = true)]
+async fn a_signed_header_from_the_future_waits_for_the_clock() {
+    let t = Test::new(chain(1..=8, &staking(DAYS_21).root), 3, DAYS_21);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, 3).await;
+        // 15 s przed blokiem 8: więcej niż dryf zegara.
+        t.node.top.set(8);
+        t.now.set(after(8, -15));
+        t.node.forget();
+        tokio::time::sleep(REFRESH * 10).await;
+        assert_eq!(*latest.borrow(), Ok(t.header(3)));
+        assert!(t.node.gaps().len() >= 8, "{:?}", t.node.gaps());
+        assert!(
+            t.node.gaps().iter().all(|gap| *gap == 3),
+            "{:?}",
+            t.node.gaps()
+        );
+        t.now.set(after(8, 1));
+        assert_eq!(until(&mut latest, at(8)).await, Ok(t.header(8)));
+    })
+    .await;
+}
+
 /// Bloki 1..=`top`, w których każdy ma zbiór bez wspólnych walidatorów z poprzednim: tylko kroki
 /// sąsiednie, więc bisekcja schodzi do każdego bloku.
 fn rotating(top: u64) -> BTreeMap<u64, LightBlock> {
