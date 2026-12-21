@@ -648,5 +648,9 @@ mod tests {
         listed.sort();
         assert_eq!(listed, known);
         assert_eq!(file.operator["AURA_GUARD_STATE"], "/var/lib/aura-guard");
+        assert_eq!(
+            file.operator["KOREA_CALLER_GUARD_TOKEN_FILE"],
+            "/run/aura-guard/guard/token"
+        );
     }
 }
