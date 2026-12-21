@@ -108,11 +108,12 @@ potem dowód parametrów staking na L−1 względem AppHash nowego L. Bez tego d
 ledgera, a okres z dowodu obowiązuje następne odświeżenie. Po odmowie podpisów, dowodu albo
 limitów odstęp rośnie dwukrotnie do 1 min, a odmowa trafia do dziennika jako ostrzeżenie
 (możliwy atak). Gdy zaufany nagłówek jest starszy niż połowa okresu zaufania, dziennik ostrzega.
-Zaufanie, które wygasło (aura stoi albo węzeł nie daje bloków dłużej niż okres), daje każdemu
-wywołaniu `chain_unavailable` z poleceniem nowego punktu powyżej ostatniego nagłówka.
+Zaufanie, które wygasło (aura stoi albo węzeł nie daje bloków dłużej niż okres), kończy lekkiego
+klienta: strażnik odmawia odtąd każdego wywołania (`not_serving`) z poleceniem nowego punktu
+powyżej ostatniego nagłówka ([Życie strażnika](#życie-strażnika)).
 
 **Stan zaufania** `trust.state` w katalogu stanu (FW-302): etykieta wersji
-`aura-guard trust state v1\0`, tag HMAC-SHA256 kluczem stanu (`AURA_GUARD_STATE_KEY`) nad etykietą
+`aura-guard trust state v2\0`, tag HMAC-SHA256 kluczem stanu nad etykietą
 i stanem, potem stan w JSON: instalacja, punkt z koperty, od którego strażnik zszedł, ostatni
 zapisany zaufany blok (nagłówek, commit, zbiór walidatorów i zbiór następny) i dowód parametrów
 staking na wysokości o jeden niższej. Przed sprawdzeniem tagu strażnik niczego z pliku nie czyta.
@@ -124,10 +125,10 @@ tylko ostrzeżenie. Zapisany stan starszy niż połowa okresu zaufania daje ostr
 końcu okresu potrzebuje nowego punktu. Katalog stanu musi być trwały (nie `emptyDir`), inaczej
 restart nie ma z czego wstać i gubi zapadkę.
 
-**Klucz stanu** (`AURA_GUARD_STATE_KEY`, 32 losowe bajty jako 64 małe litery szesnastkowe,
-wymagany) należy do jednego strażnika: jest stały między restartami i zmienia się razem
-z punktem. W produkcji przychodzi tylko drogą sekretów (FW-205, FW-206) od `x deploy`; na
-localnecie axmx losuje go przy każdym `up`, podaje w środowisku i trzyma w pliku 0600
+**Klucz stanu** (32 losowe bajty, sekret `state-key`) należy do jednego strażnika: jest stały
+między restartami i zmienia się razem z punktem. Przychodzi tylko pakietem sekretów, który
+otwiera komórka ([Życie strażnika](#życie-strażnika)); na hoście localnetu axmx losuje go przy
+każdym `up`, podaje adapterowi `aura-guard` w `AURA_GUARD_STATE_KEY` i trzyma w pliku 0600
 `guard-state.key`. Nowy klucz unieważnia stary plik: strażnik wraca do punktu z koperty
 i nadpisuje plik przy pierwszym zapisie. Kto zna klucz, napisze plik, z którego strażnik wstanie,
 więc klucz jest korzeniem zaufania równym punktowi. Ani dziennik, ani `Debug` koperty, ani błąd
@@ -239,13 +240,44 @@ trwa całe jego życie, a drugi strażnik na tym samym katalogu nie startuje.
 Zapadka to obrona w głąb: główną ochroną przed starym stanem jest limit wieku nagłówka, a nagłówki
 sprawdza lekki klient.
 
+## Życie strażnika
+
+Strażnik (`life::start`, `life::live`) obsługuje wywołania dopiero wtedy, gdy ma klucz stanu
+i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
+
+1. **Czeka na sekrety** (`AwaitingSecrets`). Komórka podaje pakiet, który otworzyła
+   (`aura_chain_sdk::secrets::open_in_cell`), i dostaje odpowiedź. Pakiet podpisany później niż
+   teraz na zegarze strażnika to odmowa dostawy (FW-309); pakiet z czymś innym niż jeden sekret
+   `state-key` o 32 bajtach też (odmowa podaje nazwy, nigdy wartości). Strażnik czeka wtedy dalej.
+2. **Przyjmuje** jeden pakiet na życie procesu: każda następna dostawa dostaje odpowiedź „już mam
+   klucz”. Od przyjęcia zegar strażnika to max(zegar ścienny, czas podpisu pakietu + czas
+   monotoniczny od przyjęcia), jeden dla sprawdzeń wywołań, lekkiego klienta i ledgera
+   (`clock.rs`): zegar komórki cofnięty po przyjęciu nie cofa strażnika poniżej czasu, który
+   potwierdził nadawca.
+3. **Wstaje** (`Starting`): lekki klient biegnie z kluczem, ledger odświeża korzeń, a strażnik
+   czeka, aż zaufany nagłówek aury ma co najmniej najmniejszą wysokość z pakietu. W S4 tu
+   (AF-Q270) dojdzie sprawdzenie, że raport komórki wiąże najem i skrót konfiguracji strażnika.
+4. **Obsługuje** (`Serving`): losuje 32-bajtowy token, zapisuje go atomowo (0444) do pliku
+   `KOREA_CALLER_GUARD_TOKEN_FILE`, który czyta usługa (`korea::caller::GuardTokenFile`),
+   i dopiero wtedy przyjmuje wywołania. Jeden token i jeden zapis na życie procesu; plik zostaje
+   także po błędzie. Wywołanie podpisane w sekundzie wcześniejszej niż wejście w obsługę dostaje
+   `signed_before_serving`: po restarcie pamięć nonce jest pusta, a `x` podpisuje je jeszcze
+   raz, raz. Podpis ma dokładność sekundy, więc wywołanie z sekundy wejścia przechodzi.
+5. **Odmawia na zawsze** (`Refusing`) po błędzie, którego sam nie naprawi: stan zaufania, którego
+   nie przyjmie, punkt, który przeczy łańcuchowi, wygasłe zaufanie, plik tokenu, którego nie
+   zapisze, dostawa zamknięta przed sekretami. Proces działa dalej i mówi powód; kończy go tylko
+   awaria lekkiego klienta albo odświeżania korzenia.
+
+Poza `Serving` wywołanie dostaje `not_serving` ze stanem, bez łańcucha, ciała i usługi.
+
 ## Widok strażnika
 
 Pod swoim adresem strażnik odpowiada sam na `aura.guard.v1.Guard/View` (`aura-chain-sdk`), w każdym
 protokole, bez podpisu i bez przydziałów: chain-id aury i Mirrorboards, wysokość stanu aury, z którego
 ma bieżący korzeń, wysokość stanu Mirrorboards, który tym korzeniem czyta, i czas nagłówka tego
 korzenia. To jawne wysokości bez treści stanu, z pamięci strażnika: pytanie nie idzie do węzłów.
-Bez żywego korzenia odpowiedź to Unavailable z powodem. Ciało pytania ma najwyżej 64 bajty.
+Poza obsługą i bez żywego korzenia odpowiedź to Unavailable z powodem. Ciało pytania ma najwyżej
+64 bajty.
 `x` czeka na ten widok po zapisie wpisu, zamiast zgadywać opóźnienie strażnika. Usługa za
 strażnikiem nie może mieć typu `aura.guard.v1.Guard`: koperta z takim typem nie wstaje.
 
@@ -396,13 +428,15 @@ z żądania.
 | `answer_not_supported` | `internal` |
 | `body_unreadable` | `invalid_argument` |
 | `body_too_slow` | `deadline_exceeded` |
-| `chain_unavailable`, `service_unavailable` | `unavailable` |
+| `chain_unavailable`, `service_unavailable`, `not_serving`, `signed_before_serving` | `unavailable` |
 
 ## Uruchomienie
 
-Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`), koperta
-`korea_caller` (`KOREA_CALLER_GUARD_TOKEN`, ten sam token co w usłudze za strażnikiem) i koperta
-`aura_guard`:
+Konfiguracja (`config.rs`): koperta `korea_server` (adres, dziennik, zamykanie,
+`KOREA_SERVER_MAX_STREAMS`), koperta `korea_caller` (`KOREA_CALLER_GUARD_TOKEN_FILE`, plik, do
+którego strażnik zapisuje token, a usługa go czyta) i koperta `aura_guard`. Zmienna z przedrostkiem
+`AURA_GUARD_`, `KOREA_SERVER_` albo `KOREA_CALLER_`, której strażnik nie zna, to odmowa startu:
+skrót podanych zmiennych wiąże pakiet sekretów (`aura_chain_sdk::cell::guard_config`).
 
 | Zmienna | Znaczenie |
 |---|---|
@@ -417,7 +451,6 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | `AURA_GUARD_SERVICE_TYPE` | typ usługi, np. `xboards.echo.v1.Echo` |
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
 | `AURA_GUARD_STATE` | trwały katalog stanu strażnika, który musi istnieć: zapadka `ratchet.json` i stan zaufania `trust.state`; bez niego strażnik nie wstaje |
-| `AURA_GUARD_STATE_KEY` | klucz stanu (FW-302): 64 małe litery szesnastkowe, tag HMAC-SHA256 pliku `trust.state`; jeden na strażnika, stały między restartami, nowy z nowym punktem; tylko drogą sekretów; bez niego strażnik nie wstaje |
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
 | `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury w tle i odświeżeń lekkiego klienta; domyślnie `3s` |
 | `AURA_GUARD_LIGHT_TIMEOUT` | termin jednej aktualizacji lekkiego klienta z bisekcją; domyślnie `30s` |
@@ -427,11 +460,21 @@ Koperta `korea_server` (adres, dziennik, zamykanie, `KOREA_SERVER_MAX_STREAMS`),
 | `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `128` |
 | `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS` (inaczej strażnik nie wstaje i mówi dlaczego); domyślnie `32` |
 
-Sonda zdrowia `grpc.health.v1.Health` odpowiada strażnik, bez podpisu. Na localnecie strażnika
-uruchamia `axmx`, który przy każdym `up` losuje token i klucz stanu i bierze punkt kontrolny.
+Sonda zdrowia `grpc.health.v1.Health` odpowiada strażnik, bez podpisu, od startu; gotowość do
+wywołań pokazuje widok strażnika.
+
+W komórce strażnika uruchamia `aura-cell` (S4). Binarka `aura-guard` to adapter hosta localnetu
+(cecha `localnet-host`, bez niej się nie buduje): bierze klucz stanu z `AURA_GUARD_STATE_KEY`
+(64 małe litery szesnastkowe), wyjmuje go ze zmiennych konfiguracji i podaje jako jeden pakiet
+z czasem podpisu „teraz” i najmniejszą wysokością 0. Na hoście nie ma nadawcy ani starego pakietu
+do powtórzenia. Adapter znika w S7. Na localnecie strażnika uruchamia `axmx`, który przy każdym
+`up` losuje klucz stanu, bierze punkt kontrolny i czeka na widok strażnika.
 
 ## Układ
 
+- `src/life.rs`: życie strażnika: dostawa sekretów, start, token i stany (`Stage` w `src/stage.rs`).
+- `src/clock.rs`: zegar strażnika z dolną granicą od przyjęcia sekretów.
+- `src/config.rs`: koperty strażnika, punkt kontrolny, limity i odmowa nieznanych zmiennych.
 - `src/quota.rs`: przydziały w locie (wywołania i bajty ciał) na tożsamość i dla strażnika.
 - `src/check.rs`: sprawdzenie dzwoniącego.
 - `src/guard.rs`: serwis `tower_service::Service` dla `korea::server::run_http`, przekazanie
@@ -443,7 +486,7 @@ uruchamia `axmx`, który przy każdym `up` losuje token i klucz stanu i bierze p
 - `src/ratchet.rs`: zapadka.
 - `src/nonces.rs`: pamięć nonce.
 - `src/refusal.rs`: tabela powodów i odpowiedź w protokole żądania.
-- `src/main.rs`: proces i koperta.
+- `src/main.rs`: adapter hosta localnetu (cecha `localnet-host`).
 
 ## Testy
 
@@ -461,7 +504,10 @@ przed sprawdzeniem nagłówków i treści podpisu, powtórka bez łańcucha i ci
 przed pytaniem o odwołanie, nonce wolny po odmowie), limity czasu (łańcuch, ciało, usługa),
 koniec okna i delegacji w trakcie ciała, limity wywołań w locie (129. obserwator `watch
 --follow` dostaje szybką odmowę, a po zamknięciu jednego strumienia wywołanie przechodzi),
-limit ciał w locie, przydział nonce na tożsamość i kształt odmowy na drucie.
+limit ciał w locie, przydział nonce na tożsamość i kształt odmowy na drucie. Testy
+`tests/life.rs` prowadzą życie strażnika przez `life::live` z atrapą lekkiego klienta: odmowy
+dostawy (FW-309, nie sam klucz stanu), start do wysokości z pakietu, token w pliku dopiero
+w obsłudze, `signed_before_serving`, odmowę na zawsze bez końca procesu i koniec po awarii.
 
 Testy `tests/trust.rs` sprawdzają lekki klient na łańcuchu z tendermint-testgen podpisanym
 kluczami ed25519, z AppHash z wektorów parametrów staking (`aura-chain-sdk`,

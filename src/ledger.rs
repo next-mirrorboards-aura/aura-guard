@@ -34,6 +34,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aura_chain_sdk::mirrorlink::{self, Aged, CurrentRootError};
 
+use crate::clock::Clock;
 use crate::trust::{Header, Latest};
 use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
 use aura_chain_sdk::{catalog, policy};
@@ -278,9 +279,6 @@ pub trait Mirrorboards: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Proven, LedgerError>> + Send;
 }
 
-/// Zegar strażnika.
-pub type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
-
 /// Czemu strażnik służy: łańcuch Mirrorboards, instalacja i usługa.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Serving {
@@ -410,26 +408,9 @@ struct Anchor {
 impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
     /// Stan łańcucha Mirrorboards z bieżącego korzenia w aurze instalacji, której służy
     /// strażnik (`serving`), z węzła `aura` i z węzła `mirrorboards`, z zapadką `ratchet`
-    /// i z zegarem systemowym; korzeń pobiera [`Self::keep_fresh`] co `refresh`.
+    /// i z zegarem strażnika `clock` ([`crate::clock`]); korzeń pobiera [`Self::keep_fresh`] co
+    /// `refresh`.
     pub fn new(
-        aura: A,
-        mirrorboards: M,
-        serving: Serving,
-        ratchet: Arc<Ratchet>,
-        refresh: Duration,
-    ) -> Self {
-        Self::with_clock(
-            aura,
-            mirrorboards,
-            serving,
-            ratchet,
-            refresh,
-            Arc::new(SystemTime::now),
-        )
-    }
-
-    /// To samo z zegarem `clock`.
-    pub fn with_clock(
         aura: A,
         mirrorboards: M,
         serving: Serving,

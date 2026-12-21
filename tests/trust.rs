@@ -15,7 +15,7 @@ use aura_chain_sdk::light::Checkpoint;
 use aura_chain_testing::blocks::{Chain, checkpoint, corrupt, validators};
 use aura_chain_testing::node::Node;
 use aura_chain_testing::vectors::staking;
-use aura_guard::ledger::Clock;
+use aura_guard::clock::Clock;
 use aura_guard::state::{StateDir, StateKey};
 use aura_guard::trust::{
     Follower, Following, Header, Latest, MAX_TRUST_FILE_BYTES, Params, SAVE_STEP, TRUST_FILE,
@@ -298,6 +298,19 @@ async fn with<T>(follower: Follower<&Node, Staked>, script: impl Future<Output =
         biased;
         done = script => done,
         fatal = run => panic!("the light client ended: {fatal}"),
+    }
+}
+
+/// `script` obok klienta, który biegnie dalej po nim.
+async fn with_running<T>(
+    run: &mut std::pin::Pin<&mut impl Future<Output = TrustError>>,
+    script: impl Future<Output = T>,
+) -> T {
+    let script = pin!(script);
+    tokio::select! {
+        biased;
+        done = script => done,
+        fatal = run.as_mut() => panic!("the light client ended: {fatal}"),
     }
 }
 
@@ -613,21 +626,28 @@ async fn a_checkpoint_past_its_proven_trust_period_stops_the_guard() {
 async fn the_trust_expires_after_the_proven_period_and_the_ledger_is_told_so() {
     let t = Test::new(chain(1..=5, &staking(DAYS_6).root), 3, DAYS_6);
     let (follower, mut latest) = t.follower(t.checkpoint(3));
-    with(follower, async {
+    let mut run = pin!(follower.run());
+    with_running(&mut run, async {
         reach(&mut latest, 3).await;
         t.now.set(after(3, 3 * DAY));
         tokio::time::sleep(REFRESH * 10).await;
         assert_eq!(*latest.borrow(), Ok(t.header(3)));
         t.now.set(after(3, 4 * DAY + 10));
-        let refusal = until(&mut latest, |latest| latest.is_err())
-            .await
-            .unwrap_err();
-        assert!(
-            refusal.contains("expired") && refusal.contains("fresh checkpoint"),
-            "{refusal}"
-        );
     })
     .await;
+    // Wygasłe zaufanie to koniec lekkiego klienta (M5): strażnik odmawia na zawsze.
+    let lapsed = tokio::time::timeout(Duration::from_secs(3600), run)
+        .await
+        .expect("the light client ends");
+    assert!(
+        matches!(lapsed, TrustError::Lapsed { height: 3 }),
+        "{lapsed}"
+    );
+    let refusal = latest.borrow().clone().unwrap_err();
+    assert!(
+        refusal.contains("expired") && refusal.contains("fresh checkpoint"),
+        "{refusal}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

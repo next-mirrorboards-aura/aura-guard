@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hmac::{Hmac, Mac as _};
-use korea::envelope::{FieldKind, Value};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
@@ -129,18 +128,17 @@ impl StateDir {
     }
 }
 
-/// Długość klucza stanu w znakach: 32 bajty jako małe litery szesnastkowe.
-pub const STATE_KEY_LENGTH: usize = 64;
+/// Bajty klucza stanu.
+pub const STATE_KEY_BYTES: usize = 32;
 
 /// Bajty tagu HMAC-SHA256.
 pub const TAG_BYTES: usize = 32;
 
 /// Klucz stanu strażnika (FW-302): HMAC-SHA256 pliku stanu zaufania. Należy do jednego
 /// strażnika, jest stały między restartami, zmienia się razem z punktem kontrolnym i przychodzi
-/// tylko drogą sekretów (FW-205, FW-206; na localnecie w środowisku, jak token strażnika). Sam
+/// tylko pakietem sekretów (FW-205, FW-206, FW-208; [`crate::life`]). Sam
 /// klucz jest pełnym korzeniem zaufania: kto go ma, napisze plik, z którego strażnik wstanie.
-/// `Debug` go nie pokazuje, a błąd odczytu nie powtarza ani jednego znaku.
-/// Klucz leży na stercie: przeniesienie klucza nie zostawia jego kopii na stosie.
+/// `Debug` go nie pokazuje. Klucz leży na stercie: przeniesienie klucza nie zostawia jego kopii na stosie.
 pub struct StateKey(Box<Zeroizing<[u8; 32]>>);
 
 impl std::fmt::Debug for StateKey {
@@ -153,6 +151,17 @@ impl StateKey {
     /// Klucz z 32 bajtów.
     pub fn new(bytes: [u8; 32]) -> Self {
         Self(Box::new(Zeroizing::new(bytes)))
+    }
+
+    /// Klucz z bajtów sekretu; `None`, gdy nie ma ich dokładnie [`STATE_KEY_BYTES`]. Bajty idą
+    /// wprost na stertę, bez kopii na stosie.
+    pub fn from_secret(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != STATE_KEY_BYTES {
+            return None;
+        }
+        let mut key = Box::new(Zeroizing::new([0; STATE_KEY_BYTES]));
+        key.copy_from_slice(bytes);
+        Some(Self(key))
     }
 
     fn mac(&self) -> Hmac<Sha256> {
@@ -175,24 +184,6 @@ impl StateKey {
             mac.update(part);
         }
         mac.verify_slice(tag).is_ok()
-    }
-}
-
-impl Value for StateKey {
-    const KIND: FieldKind = FieldKind::String;
-
-    fn parse(text: &str) -> Result<Self, String> {
-        let refused = || format!("expected {STATE_KEY_LENGTH} lowercase hexadecimal characters");
-        if !text
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(refused());
-        }
-        // Długość sprawdza dekodowanie: 32 bajty to dokładnie 64 znaki.
-        let mut key = Box::new(Zeroizing::new([0; 32]));
-        hex::decode_to_slice(text, key.as_mut_slice()).map_err(|_| refused())?;
-        Ok(Self(key))
     }
 }
 

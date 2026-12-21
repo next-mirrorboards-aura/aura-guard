@@ -51,6 +51,10 @@ fn every_reason_has_its_code() {
         (PolicyDenied, PermissionDenied),
         (ChainUnavailable, Unavailable),
         (ServiceUnavailable, Unavailable),
+        (AnswerTooLarge, ResourceExhausted),
+        (AnswerNotSupported, Internal),
+        (NotServing, Unavailable),
+        (SignedBeforeServing, Unavailable),
     ] {
         assert_eq!(reason.code(), code, "{}", reason.as_str());
     }

@@ -70,6 +70,13 @@ pub enum Reason {
     /// Odpowiedź usługi łamie kontrakt strażnika (FW-294): kompresja albo unarna odpowiedź bez
     /// dokładnego `Content-Length`.
     AnswerNotSupported,
+    /// Strażnik jeszcze nie obsługuje wywołań (czeka na sekrety albo na zaufaną aurę) albo już
+    /// tylko odmawia ([`crate::stage::Stage`]); szczegół mówi, który stan.
+    NotServing,
+    /// Wywołanie podpisane przed chwilą, od której strażnik obsługuje (M2 przeglądu planu K17
+    /// S3): po restarcie pamięć nonce jest pusta, więc takie wywołanie mogłoby być powtórką.
+    /// Dzwoniący podpisuje je jeszcze raz.
+    SignedBeforeServing,
 }
 
 impl Reason {
@@ -103,6 +110,8 @@ impl Reason {
             Self::ServiceUnavailable => "service_unavailable",
             Self::AnswerTooLarge => "answer_too_large",
             Self::AnswerNotSupported => "answer_not_supported",
+            Self::NotServing => "not_serving",
+            Self::SignedBeforeServing => "signed_before_serving",
         }
     }
 
@@ -133,7 +142,10 @@ impl Reason {
             Self::AnswerNotSupported => ErrorCode::Internal,
             Self::BodyUnreadable => ErrorCode::InvalidArgument,
             Self::BodyTooSlow => ErrorCode::DeadlineExceeded,
-            Self::ChainUnavailable | Self::ServiceUnavailable => ErrorCode::Unavailable,
+            Self::ChainUnavailable
+            | Self::ServiceUnavailable
+            | Self::NotServing
+            | Self::SignedBeforeServing => ErrorCode::Unavailable,
         }
     }
 }

@@ -579,10 +579,13 @@ mod tests {
         // KP6 zmienia tryb ról strażnika jednym cięciem: jedno użycie w całym strażniku.
         let sources = [
             include_str!("check.rs"),
+            include_str!("clock.rs"),
+            include_str!("config.rs"),
             include_str!("gate.rs"),
             include_str!("guard.rs"),
             include_str!("ledger.rs"),
             include_str!("lib.rs"),
+            include_str!("life.rs"),
             include_str!("main.rs"),
             include_str!("nonces.rs"),
             include_str!("quota.rs"),
@@ -590,6 +593,7 @@ mod tests {
             include_str!("refusal.rs"),
             include_str!("registry.rs"),
             include_str!("response.rs"),
+            include_str!("stage.rs"),
             include_str!("state.rs"),
             include_str!("trust.rs"),
         ];

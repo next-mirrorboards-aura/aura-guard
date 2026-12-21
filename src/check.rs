@@ -2,7 +2,8 @@
 //! podpisu i nonce bez łańcucha, potem delegacja z łańcucha Mirrorboards, zaraz po niej podpis
 //! wywołania kluczem z niej, odwołanie, usługa strażnika na łańcuchu i bramka jej polityki,
 //! wszystko z jednego widoku ([`crate::ledger::View`]), czyli z jednej migawki. [`after_body`]: skrót
-//! ciała, okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce.
+//! ciała, okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce. Zegar to zegar
+//! strażnika ([`crate::clock`]).
 
 use std::future::Future;
 use std::sync::Mutex;
@@ -19,6 +20,7 @@ use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::s
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::DelegationKind;
 
 use crate::Settings;
+use crate::clock::Clock;
 use crate::gate::{self, GateState};
 use crate::ledger::{Expiry, Ledger, LedgerError, View};
 use crate::nonces::{NonceError, Nonces};
@@ -54,9 +56,12 @@ impl Pending {
     }
 }
 
-/// Sprawdza wywołanie `path` o nagłówkach `headers` bez ciała.
+/// Sprawdza wywołanie `path` o nagłówkach `headers` bez ciała na zegarze `clock`; strażnik
+/// obsługuje od chwili `since`.
 pub(crate) async fn before_body<L: Ledger>(
     settings: &Settings,
+    clock: &Clock,
+    since: SystemTime,
     ledger: &L,
     nonces: &Mutex<Nonces>,
     headers: &HeaderMap,
@@ -73,7 +78,7 @@ pub(crate) async fn before_body<L: Ledger>(
 
     // Treść podpisu bez łańcucha i bez kryptografii: zły cel, łańcuch, metoda, delegacja albo
     // czas nie kosztują pytania łańcucha ani sprawdzenia podpisu.
-    let screened = call::screen(&signature, &request, &now()).map_err(call_refusal)?;
+    let screened = call::screen(&signature, &request, &now(clock)).map_err(call_refusal)?;
 
     // Numer z delegacji jest niezaufany: mówi tylko, o którą tożsamość zapytać łańcuch.
     let number = delegation::claimed_identity(&delegation).map_err(delegation_refusal)?;
@@ -83,7 +88,7 @@ pub(crate) async fn before_body<L: Ledger>(
     let used = nonces.lock().expect("the nonce lock is not poisoned").used(
         number,
         screened.nonce(),
-        instant(&now()),
+        instant(&now(clock)),
     );
     if used {
         return Err(nonce_used());
@@ -110,15 +115,28 @@ pub(crate) async fn before_body<L: Ledger>(
             identity: issuer.number,
             key: &issuer.key,
         },
-        &now(),
+        &now(clock),
     )
     .map_err(delegation_refusal)?;
     // Podpis wywołania zaraz po delegacji: zły nie kosztuje pytania o odwołanie.
-    let call = call::verify(&signature, verified.key(), &request, &now()).map_err(call_refusal)?;
+    let call =
+        call::verify(&signature, verified.key(), &request, &now(clock)).map_err(call_refusal)?;
+    // Po restarcie pamięć nonce jest pusta: wywołanie podpisane przed wejściem w obsługę mogło
+    // przejść przez poprzedni proces, więc strażnik go nie przyjmuje (M2 przeglądu planu K17 S3).
+    // Podpis jest już sprawdzony: odmowa nie mówi nic o wywołaniu, którego nikt nie podpisał.
+    // Dzwoniący podpisuje czas w pełnych sekundach, więc strażnik porównuje pełne sekundy:
+    // wywołanie z sekundy wejścia w obsługę przechodzi. Powtórka z tej samej sekundy wymagałaby
+    // restartu w niej, a restart potrzebuje nowego pakietu sekretów i zaufanej aury.
+    if call.time().seconds < timestamp(since).seconds {
+        return Err(Refusal::new(
+            Reason::SignedBeforeServing,
+            "the call was signed before the guard started serving; sign it again",
+        ));
+    }
     let revocation = ask(settings, view.revocation(issuer.number, verified.key())).await?;
 
     // Zegar po pytaniu łańcucha: odpowiedź mogła przyjść pod koniec okna albo delegacji.
-    let now = now();
+    let now = now(clock);
     let authorized = verified
         .unrevoked(revocation, &now)
         .map_err(delegation_refusal)?;
@@ -205,11 +223,12 @@ pub(crate) async fn before_body<L: Ledger>(
 pub(crate) fn after_body(
     pending: Pending,
     body: &[u8],
+    clock: &Clock,
     nonces: &Mutex<Nonces>,
 ) -> Result<Caller, Refusal> {
     pending.call.check_body(body).map_err(call_refusal)?;
 
-    let now = now();
+    let now = now(clock);
     in_window(&pending.call, &now)?;
     // Okres delegacji jest prawostronnie otwarty: `[not_before, not_after)`.
     if instant(&now) >= instant(&pending.delegation_ends) {
@@ -347,9 +366,14 @@ fn chain_refusal(error: LedgerError) -> Refusal {
     )
 }
 
-/// Zegar strażnika.
-fn now() -> Timestamp {
-    let since = SystemTime::now()
+/// Bieżący czas na zegarze strażnika `clock`.
+fn now(clock: &Clock) -> Timestamp {
+    timestamp(clock())
+}
+
+/// Chwila `time` jako `Timestamp`.
+fn timestamp(time: SystemTime) -> Timestamp {
+    let since = time
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970");
     Timestamp {

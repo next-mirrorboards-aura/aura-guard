@@ -1,0 +1,455 @@
+//! Życie strażnika (plan K17 S3): od dostawy sekretów przez start do obsługi wywołań.
+//!
+//! 1. [`Stage::AwaitingSecrets`]: strażnik czeka na pakiet sekretów, który otworzyła komórka
+//!    (`aura_chain_sdk::secrets::open_in_cell`), z jednym sekretem [`STATE_KEY_SECRET`]. Pakiet
+//!    podpisany później niż teraz na zegarze strażnika to odmowa dostawy (FW-309); pakiet bez
+//!    klucza stanu albo z czymś więcej też. Odmowa wraca do komórki, a strażnik czeka dalej.
+//! 2. Przyjęcie: zegar strażnika dostaje dolną granicę z czasu podpisu pakietu ([`crate::clock`]),
+//!    a każda następna dostawa dostaje odpowiedź „już mam klucz” (jeden klucz na życie procesu).
+//! 3. [`Stage::Starting`]: lekki klient aury biegnie z kluczem stanu, a ledger odświeża korzeń.
+//!    Strażnik przechodzi dalej, gdy zaufany nagłówek aury ma co najmniej wysokość z pakietu
+//!    (FW-309): stary pakiet nie cofa strażnika do aury sprzed swojego podpisu.
+//! 4. [`Stage::Serving`]: strażnik losuje token, zapisuje go do pliku, który czyta usługa,
+//!    i dopiero wtedy obsługuje wywołania, od tej chwili na swoim zegarze.
+//! 5. [`Stage::Refusing`]: błąd, którego strażnik sam nie naprawi (stan zaufania, którego nie
+//!    przyjmie, wygasłe zaufanie, plik tokenu, którego nie zapisze), to odmowa wszystkiego do
+//!    końca procesu, bez wyjścia (M5). Proces kończy tylko awaria lekkiego klienta albo
+//!    odświeżania korzenia ([`Ended`]).
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::{Pin, pin};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+
+use aura_chain_sdk::comet::HttpFetch;
+use aura_chain_sdk::secrets::Delivered;
+use korea::caller::GuardToken;
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::clock::{Clock, GuardClock};
+use crate::config::Config;
+use crate::ledger::{AuraNode, MirrorboardsNode, ProvenLedger, Serving};
+use crate::ratchet::Ratchet;
+use crate::stage::Stage;
+use crate::state::{StateDir, StateKey};
+use crate::trust::{Follower, Following, Header, ParamsNode, TrustError};
+use crate::{BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Settings, nonces};
+
+/// Nazwa jedynego sekretu strażnika: klucz stanu (FW-302), dokładnie 32 bajty.
+pub const STATE_KEY_SECRET: &str = "state-key";
+
+/// Dostawa sekretów: otwarty pakiet i miejsce na odpowiedź dla komórki.
+#[derive(Debug)]
+pub struct Delivery {
+    /// Pakiet otwarty przez komórkę.
+    pub delivered: Delivered,
+    /// Odpowiedź strażnika.
+    pub answer: oneshot::Sender<Result<Accepted, DeliveryRefused>>,
+}
+
+/// Dostawa przyjęta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accepted {
+    /// Ten pakiet dał strażnikowi klucz stanu.
+    Now,
+    /// Strażnik już ma klucz stanu z wcześniejszego pakietu i tego nie bierze; nadawca nie musi
+    /// wysyłać dalej (L1).
+    AlreadyHeld,
+}
+
+/// Odmowa dostawy: strażnik czeka na następną.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DeliveryRefused {
+    /// Pakiet podpisany później niż teraz na zegarze strażnika (FW-309).
+    #[error(
+        "the package was signed at {issued_at} s, after the clock of the guard ({now} s; FW-309)"
+    )]
+    IssuedLater {
+        /// Czas podpisu, sekundy Unix.
+        issued_at: u64,
+        /// Zegar strażnika, sekundy Unix.
+        now: u64,
+    },
+    /// Pakiet nie niesie dokładnie jednego sekretu [`STATE_KEY_SECRET`] o 32 bajtach. Odmowa
+    /// podaje nazwy, nigdy wartości.
+    #[error(
+        "the package must hold exactly one secret {STATE_KEY_SECRET} of 32 bytes; it holds {names:?}"
+    )]
+    NotAStateKey {
+        /// Nazwy sekretów pakietu.
+        names: Vec<String>,
+    },
+}
+
+/// Koniec życia strażnika: awaria, po której proces kończy.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Ended {
+    /// Lekki klient aury skończył bez błędu trwałego (panika albo jego środowisko).
+    #[error("the light client of aura failed: {0}")]
+    Light(String),
+    /// Odświeżanie korzenia z aury się skończyło (panika).
+    #[error("the refresh of the root from aura ended: {0}")]
+    Refresh(String),
+}
+
+/// Lekki klient i odświeżanie korzenia, które strażnik uruchamia po przyjęciu klucza stanu.
+pub trait Start: Send + 'static {
+    /// Uruchamia lekkiego klienta aury z kluczem `key` na zegarze `clock`, z nagłówkami do
+    /// `latest`, i odświeżanie korzenia.
+    fn start(
+        self,
+        key: StateKey,
+        clock: Clock,
+        latest: watch::Sender<Result<Header, String>>,
+    ) -> Running;
+}
+
+/// Lekki klient i odświeżanie korzenia w biegu.
+pub struct Running {
+    /// Koniec lekkiego klienta: błąd trwały (`Ok`) albo awaria (`Err`).
+    pub light: Pin<Box<dyn Future<Output = Result<TrustError, String>> + Send>>,
+    /// Koniec odświeżania korzenia: zawsze awaria.
+    pub refresh: Pin<Box<dyn Future<Output = String> + Send>>,
+}
+
+impl std::fmt::Debug for Running {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("Running").finish_non_exhaustive()
+    }
+}
+
+/// Strażnik z łańcuchem z węzłów z konfiguracji.
+pub type NodeGuard = Guard<Arc<ProvenLedger<AuraNode, MirrorboardsNode>>>;
+
+/// Strażnik gotowy do obsługi i jego życie.
+pub struct Started {
+    /// Serwis strażnika: obsługuje od razu, a do [`Stage::Serving`] odmawia.
+    pub guard: NodeGuard,
+    /// Życie strażnika ([`live`]): kończy się tylko awarią.
+    pub life: Pin<Box<dyn Future<Output = Ended> + Send>>,
+}
+
+impl std::fmt::Debug for Started {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Started")
+            .field("guard", &self.guard)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Strażnik z konfiguracji `config`, który czeka na sekrety z `deliveries`. Otwiera katalog stanu
+/// z zapadką od razu: zajęty albo uszkodzony katalog to błąd przed obsługą. Wymaga środowiska
+/// tokio.
+pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Started, String> {
+    let Config {
+        guard: envelope,
+        checkpoint,
+        token_file,
+    } = config;
+    let uri = |address: SocketAddr| -> http::Uri {
+        format!("http://{address}")
+            .parse()
+            .expect("a socket address makes a URI")
+    };
+    let state = StateDir::open(&envelope.state).map_err(|error| error.to_string())?;
+    let ratchet = Arc::new(Ratchet::open(Arc::clone(&state)).map_err(|error| error.to_string())?);
+    let settings = Settings {
+        chain_id: envelope.chain_id,
+        installation: envelope.installation,
+        service_type: envelope.service_type,
+        service_identity: envelope.service_identity,
+        nonces_per_identity: nonces::PER_IDENTITY,
+        chain_timeout: envelope.chain_timeout.get(),
+        body_timeout: envelope.body_timeout.get(),
+        stream_timeout: envelope.stream_timeout.get(),
+        unary_timeout: envelope.unary_timeout.get(),
+        max_calls: usize::try_from(envelope.max_calls.get()).expect("u32 fits in usize"),
+        calls_per_identity: usize::try_from(envelope.calls_per_identity.get())
+            .expect("u32 fits in usize"),
+        body_bytes_in_flight: BODY_BYTES_IN_FLIGHT,
+        body_bytes_per_identity: BODY_BYTES_PER_IDENTITY,
+    };
+
+    let clock = GuardClock::new();
+    let (latest, latest_seen) = watch::channel(Err("no trusted aura header yet".to_owned()));
+    let ledger = Arc::new(ProvenLedger::new(
+        AuraNode::new(uri(envelope.aura), latest_seen),
+        MirrorboardsNode::new(uri(envelope.chain)),
+        Serving {
+            chain_id: settings.chain_id.clone(),
+            installation: settings.installation.clone(),
+            service_identity: settings.service_identity.clone(),
+        },
+        ratchet,
+        envelope.root_refresh.get(),
+        clock.as_clock(),
+    ));
+    let (stage, stage_seen) = watch::channel(Stage::AwaitingSecrets);
+    let nodes = Nodes {
+        rpc: envelope.aura_rpc,
+        aura: uri(envelope.aura),
+        installation: settings.installation.clone(),
+        service_identity: settings.service_identity.clone(),
+        following: Following {
+            checkpoint,
+            refresh: envelope.root_refresh.get(),
+            timeout: envelope.light_timeout.get(),
+        },
+        chain_timeout: settings.chain_timeout,
+        state,
+        ledger: Arc::clone(&ledger),
+    };
+    let guard = Guard::new(
+        settings,
+        ledger,
+        uri(envelope.service),
+        stage_seen,
+        clock.as_clock(),
+    );
+    Ok(Started {
+        guard,
+        life: Box::pin(live(deliveries, stage, clock, latest, token_file, nodes)),
+    })
+}
+
+/// Lekki klient i ledger na węzłach z konfiguracji.
+struct Nodes {
+    rpc: SocketAddr,
+    aura: http::Uri,
+    installation: String,
+    service_identity: String,
+    following: Following,
+    chain_timeout: Duration,
+    state: Arc<StateDir>,
+    ledger: Arc<ProvenLedger<AuraNode, MirrorboardsNode>>,
+}
+
+impl Start for Nodes {
+    fn start(
+        self,
+        key: StateKey,
+        clock: Clock,
+        latest: watch::Sender<Result<Header, String>>,
+    ) -> Running {
+        let Self {
+            rpc,
+            aura,
+            installation,
+            service_identity,
+            following,
+            chain_timeout,
+            state,
+            ledger,
+        } = self;
+        // Lekki klient na własnym wątku z własnym runtime'em: pobieranie i podpisy nie zabierają
+        // wątków toru wywołań. Jego koniec bez wyniku (panika) to awaria.
+        let (ended, light) = oneshot::channel::<Result<TrustError, String>>();
+        let spawned = std::thread::Builder::new()
+            .name("aura-light".to_owned())
+            .spawn(move || {
+                let result = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Err(error) => Err(format!("the runtime of the light client: {error}")),
+                    Ok(runtime) => Ok(runtime.block_on(
+                        Follower::new(
+                            HttpFetch::new(rpc, chain_timeout),
+                            ParamsNode::new(aura),
+                            installation,
+                            service_identity,
+                            following,
+                            state,
+                            key,
+                            clock,
+                            latest,
+                        )
+                        .run(),
+                    )),
+                };
+                let _sent = ended.send(result);
+            });
+        let light: Pin<Box<dyn Future<Output = Result<TrustError, String>> + Send>> = match spawned
+        {
+            Err(error) => {
+                let reason = format!("the thread of the light client: {error}");
+                Box::pin(async move { Err(reason) })
+            }
+            Ok(_) => Box::pin(async move {
+                light
+                    .await
+                    .unwrap_or_else(|_| Err("it ended without a reason".to_owned()))
+            }),
+        };
+        let refreshing = tokio::spawn(ledger.keep_fresh(chain_timeout));
+        Running {
+            light,
+            refresh: Box::pin(async move {
+                match refreshing.await {
+                    Ok(()) => "it returned".to_owned(),
+                    Err(error) => error.to_string(),
+                }
+            }),
+        }
+    }
+}
+
+/// Życie strażnika: dostawy z `deliveries`, stan do `stage`, zegar `clock`, nagłówki lekkiego
+/// klienta do `latest`, token do `token_file`, lekki klient i odświeżanie z `start`. Kończy się
+/// tylko awarią.
+pub async fn live<S: Start>(
+    mut deliveries: mpsc::Receiver<Delivery>,
+    stage: watch::Sender<Stage>,
+    clock: GuardClock,
+    latest: watch::Sender<Result<Header, String>>,
+    token_file: PathBuf,
+    start: S,
+) -> Ended {
+    stage.send_replace(Stage::AwaitingSecrets);
+    let (key, min_height) = loop {
+        let Some(Delivery { delivered, answer }) = deliveries.recv().await else {
+            stage.send_replace(Stage::Refusing {
+                reason: "the cell closed the delivery of secrets before any came".to_owned(),
+            });
+            return std::future::pending().await;
+        };
+        match accept(&delivered, &clock) {
+            Ok(key) => {
+                let _answered = answer.send(Ok(Accepted::Now));
+                break (key, delivered.min_height);
+            }
+            Err(refused) => {
+                tracing::warn!(%refused, "the guard refused a delivery of secrets");
+                let _answered = answer.send(Err(refused));
+            }
+        }
+    };
+
+    let mut gate = latest.subscribe();
+    stage.send_replace(Stage::Starting {
+        reason: "no trusted aura header yet".to_owned(),
+    });
+    let Running { light, refresh } = start.start(key, clock.as_clock(), latest);
+    let mut light = light;
+    let mut refresh = refresh;
+    let mut held = pin!(answer_held(deliveries));
+
+    let progress = pin!(async {
+        // FW-309: zaufana aura co najmniej na wysokości z pakietu. Bramka czyta ten sam kanał
+        // co ledger.
+        loop {
+            let reason = match &*gate.borrow_and_update() {
+                Ok(header) if header.height >= min_height => break,
+                Ok(header) => format!(
+                    "the trusted aura height {} is below the height {min_height} the secrets require",
+                    header.height
+                ),
+                Err(reason) => reason.clone(),
+            };
+            stage.send_replace(Stage::Starting { reason });
+            if gate.changed().await.is_err() {
+                // Lekki klient skończył: jego koniec rozstrzyga gałąź `light`.
+                return std::future::pending::<Infallible>().await;
+            }
+        }
+        // AF-Q270: tu, w S4, strażnik sprawdzi, że raport komórki wiąże jego najem i skrót jego
+        // konfiguracji, zanim przyjmie pierwsze wywołanie.
+        let token = token();
+        let path = token_file.clone();
+        let written = {
+            let token = token.clone();
+            tokio::task::spawn_blocking(move || token.write(&path)).await
+        };
+        match written {
+            Ok(Ok(())) => {
+                stage.send_replace(Stage::Serving {
+                    since: clock.now(),
+                    token,
+                });
+                tracing::info!("the guard serves");
+            }
+            Ok(Err(error)) => refuse(
+                &stage,
+                format!(
+                    "the guard could not write its token to {}: {error}",
+                    token_file.display()
+                ),
+            ),
+            Err(error) => refuse(
+                &stage,
+                format!("the guard could not write its token: {error}"),
+            ),
+        }
+        std::future::pending::<Infallible>().await
+    });
+
+    let lasting = tokio::select! {
+        never = progress => match never {},
+        never = &mut held => match never {},
+        ended = &mut light => match ended {
+            Ok(error) => error,
+            Err(reason) => return Ended::Light(reason),
+        },
+        reason = &mut refresh => return Ended::Refresh(reason),
+    };
+    refuse(&stage, lasting.to_string());
+    tokio::select! {
+        never = &mut held => match never {},
+        reason = &mut refresh => Ended::Refresh(reason),
+    }
+}
+
+/// Stan odmowy na zawsze z powodem `reason`.
+fn refuse(stage: &watch::Sender<Stage>, reason: String) {
+    tracing::error!(%reason, "the guard refuses all calls");
+    stage.send_replace(Stage::Refusing { reason });
+}
+
+/// Odpowiada „już mam klucz” na każdą dostawę po przyjęciu; po zamknięciu kanału czeka bez końca.
+async fn answer_held(mut deliveries: mpsc::Receiver<Delivery>) -> Infallible {
+    while let Some(Delivery { answer, .. }) = deliveries.recv().await {
+        let _answered = answer.send(Ok(Accepted::AlreadyHeld));
+    }
+    std::future::pending().await
+}
+
+/// Klucz stanu z pakietu `delivered`, gdy go strażnik przyjmuje; przyjęcie ustala dolną granicę
+/// zegara `clock`.
+fn accept(delivered: &Delivered, clock: &GuardClock) -> Result<StateKey, DeliveryRefused> {
+    let now = clock
+        .now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_secs();
+    if delivered.issued_at > now {
+        return Err(DeliveryRefused::IssuedLater {
+            issued_at: delivered.issued_at,
+            now,
+        });
+    }
+    let secrets = &delivered.secrets;
+    let key = (secrets.len() == 1)
+        .then(|| secrets.get(STATE_KEY_SECRET))
+        .flatten()
+        .and_then(StateKey::from_secret)
+        .ok_or_else(|| DeliveryRefused::NotAStateKey {
+            names: secrets.names().map(str::to_owned).collect(),
+        })?;
+    let issued = UNIX_EPOCH + Duration::from_secs(delivered.issued_at);
+    assert!(
+        clock.floor_at(issued),
+        "the guard takes one package in its life"
+    );
+    Ok(key)
+}
+
+/// Nowy token strażnika: 32 losowe bajty.
+fn token() -> GuardToken {
+    let mut bytes = zeroize::Zeroizing::new([0; 32]);
+    getrandom::fill(bytes.as_mut_slice()).expect("the system has randomness");
+    GuardToken::from_bytes(&bytes)
+}

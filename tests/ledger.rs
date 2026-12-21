@@ -12,10 +12,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aura_chain_sdk::mirrorlink;
 use aura_chain_sdk::{catalog, policy};
+use aura_guard::clock::{Clock, GuardClock};
 use aura_guard::gate::{GateState, Unready};
 use aura_guard::ledger::{
-    Aura, AuraNode, Clock, Expiry, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards,
-    ProvenLedger, Serving, Standing, View,
+    Aura, AuraNode, Expiry, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards, ProvenLedger,
+    Serving, Standing, View,
 };
 use aura_guard::ratchet::Ratchet;
 use aura_guard::state::StateDir;
@@ -433,7 +434,7 @@ fn setup_for(age: Duration, service: &str) -> Setup {
     let aura = FakeAura::new(clock.now() - SECOND);
     let node = FakeMirrorboards::new();
     let state = tempfile::tempdir().unwrap();
-    let ledger = ProvenLedger::with_clock(
+    let ledger = ProvenLedger::new(
         aura.clone(),
         node.clone(),
         serving(service),
@@ -788,8 +789,8 @@ async fn the_pin_must_be_of_this_chain_with_an_age_limit() {
 }
 
 #[tokio::test]
-async fn the_system_clock_is_the_default_clock() {
-    // Domyślny konstruktor bierze SystemTime::now: nagłówek z epoki jest za stary, a z roku
+async fn the_guard_clock_before_the_secrets_is_the_wall_clock() {
+    // Zegar strażnika bez dolnej granicy to zegar ścienny: nagłówek z epoki jest za stary, a z roku
     // 2200 z przyszłości, choć zegar testu na którymś z tych czasów przepuściłby go.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -808,6 +809,7 @@ async fn the_system_clock_is_the_default_clock() {
             serving(ABSENT),
             ratchet(state.path()),
             REFRESH,
+            GuardClock::new().as_clock(),
         );
         refused(ledger.refresh_now().await, part);
     }
@@ -870,7 +872,7 @@ async fn the_root_is_kept_fresh_in_the_background() {
     let clock = TestClock::at(ROOT_TIME + 5 * SECOND);
     let aura = FakeAura::new(clock.now() - SECOND);
     let state = tempfile::tempdir().unwrap();
-    let ledger = Arc::new(ProvenLedger::with_clock(
+    let ledger = Arc::new(ProvenLedger::new(
         aura.clone(),
         FakeMirrorboards::new(),
         serving(ABSENT),
@@ -1096,7 +1098,7 @@ async fn the_ratchet_holds_across_a_restart() {
     let restarted = |state: &str| {
         let aura = FakeAura::new(clock.now() - SECOND);
         aura.to(state);
-        ProvenLedger::with_clock(
+        ProvenLedger::new(
             aura,
             FakeMirrorboards::new(),
             serving(ECHO),

@@ -47,7 +47,7 @@ use tendermint_light_client_verifier::types::LightBlock;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::ledger::Clock;
+use crate::clock::Clock;
 use crate::state::{StateDir, StateError, StateKey, TAG_BYTES};
 
 /// Nazwa pliku stanu zaufania w katalogu stanu strażnika.
@@ -180,6 +180,15 @@ pub enum TrustError {
     )]
     Expired {
         /// Wysokość punktu.
+        height: u64,
+    },
+    /// Zaufanie do ostatniego zaufanego nagłówka wygasło, zanim przyszedł następny: lekki klient
+    /// nie ma od czego iść dalej (M5 przeglądu planu K17 S3).
+    #[error(
+        "the trust in the aura header {height} expired; the guard needs a fresh checkpoint above it"
+    )]
+    Lapsed {
+        /// Wysokość ostatniego zaufanego nagłówka.
         height: u64,
     },
 }
@@ -409,8 +418,9 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         }
     }
 
-    /// Wchodzi do zaufania i odświeża je, póki może; wraca tylko z błędem, po którym strażnik
-    /// kończy (stan, którego nie przyjmie, albo punkt, który przeczy znanemu łańcuchowi).
+    /// Wchodzi do zaufania i odświeża je, póki może; wraca tylko z błędem, którego sam nie
+    /// naprawi (stan, którego nie przyjmie, punkt, który przeczy znanemu łańcuchowi, albo
+    /// zaufanie, które wygasło). Strażnik odmawia wtedy na zawsze ([`crate::stage::Stage::Refusing`]).
     pub async fn run(self) -> TrustError {
         let mut wait = self.following.refresh;
         let mut current = loop {
@@ -448,11 +458,10 @@ impl<F: Fetch, P: Params> Follower<F, P> {
                     Transient::Light(LightError::Expired { height })
                     | Transient::Comet(CometError::Light(LightError::Expired { height })),
                 ) => {
-                    self.refuse(format!(
-                        "the trust in the aura header {height} expired; the guard needs a fresh checkpoint above it"
-                    ));
+                    let lapsed = TrustError::Lapsed { height };
+                    self.refuse(lapsed.to_string());
                     tracing::error!(height, "the trust in aura expired");
-                    self.following.refresh
+                    return lapsed;
                 }
                 Some(failure) => self.pause(wait, &failure, moved),
             };

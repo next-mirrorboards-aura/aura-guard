@@ -41,22 +41,29 @@
 //! niż `identity`, koperta z bitem kompresji i `application/grpc-web-text` to odmowa.
 //!
 //! Odmowę opisuje [`refusal`]: jedna tabela powodów i kodów, odpowiedź w protokole żądania.
+//!
+//! Strażnik obsługuje wywołania tylko w stanie [`stage::Stage::Serving`]: wcześniej czeka na
+//! pakiet sekretów z kluczem stanu i na zaufaną aurę ([`life`]), a po błędzie, którego sam nie
+//! naprawi, odmawia do końca procesu. Konfigurację czyta [`config`], a czas wszystkich sprawdzeń
+//! daje jeden zegar ([`clock`]).
 //! Kanał, polityka providerów, nagrywanie i umowa (FW-182, FW-185) przychodzą później.
 
 use std::time::Duration;
 
-use korea::caller::GuardToken;
-
 mod check;
+pub mod clock;
+pub mod config;
 pub mod gate;
 mod guard;
 pub mod ledger;
+pub mod life;
 pub mod nonces;
 pub mod quota;
 pub mod ratchet;
 pub mod refusal;
 mod registry;
 mod response;
+pub mod stage;
 pub mod state;
 pub mod trust;
 
@@ -132,8 +139,6 @@ pub struct Settings {
     /// Pełna nazwa tożsamości usługi za strażnikiem, np. `mania/echo`: jedyny cel, który
     /// strażnik przyjmuje.
     pub service_identity: String,
-    /// Token strażnika, który zna usługa za nim (`korea::caller`).
-    pub guard_token: GuardToken,
     /// Przydział żywych wpisów nonce na tożsamość.
     pub nonces_per_identity: usize,
     /// Najdłuższy czas na jedno pytanie łańcucha.

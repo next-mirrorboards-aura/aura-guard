@@ -21,12 +21,14 @@ use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 
 use crate::check;
+use crate::clock::Clock;
 use crate::ledger::Ledger;
 use crate::nonces::Nonces;
 use crate::quota::{Quota, QuotaError, Share};
 use crate::refusal::{Reason, Refusal};
 use crate::registry::Registry;
 use crate::response::{self, Held};
+use crate::stage::Stage;
 use crate::{
     ENVELOPE, MAX_BODY_BYTES, MAX_MESSAGE_BYTES, SERVICE_STREAM_WINDOW, Settings,
     service_connection_window,
@@ -82,6 +84,8 @@ impl<L> Clone for Guard<L> {
 
 struct Inner<L> {
     settings: Settings,
+    stage: tokio::sync::watch::Receiver<Stage>,
+    clock: Clock,
     ledger: Arc<L>,
     view: ConnectRpcService,
     nonces: Mutex<Nonces>,
@@ -93,7 +97,8 @@ struct Inner<L> {
 }
 
 impl<L: Ledger> Guard<L> {
-    /// Strażnik usługi pod adresem `service` (h2c), z łańcuchem `ledger`.
+    /// Strażnik usługi pod adresem `service` (h2c), z łańcuchem `ledger`, w stanie życia ze
+    /// `stage` i z zegarem strażnika `clock` ([`crate::clock`]).
     ///
     /// # Panics
     ///
@@ -102,7 +107,13 @@ impl<L: Ledger> Guard<L> {
     /// ciało nie mieści się w przydziale bajtów ciał tożsamości albo przydział
     /// tożsamości (wywołań albo bajtów) w limicie strażnika, i poza środowiskiem tokio: strażnik
     /// uruchamia w nim ponowną ocenę odpowiedzi w locie, która trwa, póki ledger publikuje.
-    pub fn new(settings: Settings, ledger: L, service: Uri) -> Self {
+    pub fn new(
+        settings: Settings,
+        ledger: L,
+        service: Uri,
+        stage: tokio::sync::watch::Receiver<Stage>,
+        clock: Clock,
+    ) -> Self {
         assert!(
             MAX_BODY_BYTES <= settings.body_bytes_per_identity,
             "a body must fit in the body bytes of one identity"
@@ -119,14 +130,16 @@ impl<L: Ledger> Guard<L> {
         let registry = Registry::new(ledger.published());
         tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let ledger = Arc::new(ledger);
-        let view =
-            ConnectRpcService::new(Router::new().add_service(Arc::new(View(Arc::clone(&ledger)))))
-                .with_compression(connectrpc::CompressionRegistry::new())
-                .with_limits(
-                    Limits::default()
-                        .with_max_request_body_size(VIEW_BODY_BYTES)
-                        .with_max_message_size(VIEW_BODY_BYTES),
-                );
+        let view = ConnectRpcService::new(Router::new().add_service(Arc::new(View {
+            ledger: Arc::clone(&ledger),
+            stage: stage.clone(),
+        })))
+        .with_compression(connectrpc::CompressionRegistry::new())
+        .with_limits(
+            Limits::default()
+                .with_max_request_body_size(VIEW_BODY_BYTES)
+                .with_max_message_size(VIEW_BODY_BYTES),
+        );
         Self {
             inner: Arc::new(Inner {
                 nonces: Mutex::new(Nonces::new(settings.nonces_per_identity)),
@@ -136,6 +149,8 @@ impl<L: Ledger> Guard<L> {
                     settings.body_bytes_per_identity,
                 ),
                 settings,
+                stage,
+                clock,
                 ledger,
                 view,
                 service: connection,
@@ -208,8 +223,12 @@ where
     }
 }
 
-/// Widok strażnika dla `aura.guard.v1.Guard`.
-struct View<L>(Arc<L>);
+/// Widok strażnika dla `aura.guard.v1.Guard`: poza [`Stage::Serving`] `unavailable` ze
+/// szczegółem stanu, tak jak przed pierwszym korzeniem.
+struct View<L> {
+    ledger: Arc<L>,
+    stage: tokio::sync::watch::Receiver<Stage>,
+}
 
 impl<L: Ledger> GuardService for View<L> {
     #[allow(refining_impl_trait)]
@@ -218,8 +237,11 @@ impl<L: Ledger> GuardService for View<L> {
         _: RequestContext,
         _: ServiceRequest<'_, ViewRequest>,
     ) -> ServiceResult<ViewResponse> {
+        if let Some(refusal) = self.stage.borrow().refusal() {
+            return Err(ConnectError::unavailable(refusal));
+        }
         let standing = self
-            .0
+            .ledger
             .standing()
             .map_err(|error| ConnectError::unavailable(error.to_string()))?;
         Ok(ViewResponse {
@@ -252,6 +274,16 @@ impl<L: Ledger> Inner<L> {
         B: http_body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<BoxError>,
     {
+        // Poza obsługą wywołanie nie dotyka łańcucha, ciała ani usługi.
+        let (since, token) = match &*self.stage.borrow() {
+            Stage::Serving { since, token } => (*since, token.clone()),
+            stage => {
+                return Err(Refusal::new(
+                    Reason::NotServing,
+                    stage.refusal().expect("only serving has no refusal"),
+                ));
+            }
+        };
         let (parts, body) = request.into_parts();
         // Metoda i zapytanie leżą poza podpisem (Connect GET niesie wiadomość w zapytaniu).
         if parts.method != Method::POST || parts.uri.query().is_some() {
@@ -276,6 +308,8 @@ impl<L: Ledger> Inner<L> {
 
         let pending = check::before_body(
             &self.settings,
+            &self.clock,
+            since,
             &self.ledger,
             &self.nonces,
             &parts.headers,
@@ -344,11 +378,11 @@ impl<L: Ledger> Inner<L> {
 
         let identity = pending.caller().to_owned();
         let judged = pending.judged().clone();
-        let caller = check::after_body(pending, &body, &self.nonces)?;
+        let caller = check::after_body(pending, &body, &self.clock, &self.nonces)?;
 
         let mut headers = parts.headers;
         strip(&mut headers);
-        caller.write(&mut headers, &self.settings.guard_token);
+        caller.write(&mut headers, &token);
         // Odpowiedź bez kompresji (FW-294): bez nagłówka connectrpc wziąłby kodowanie żądania,
         // a przeglądarka dopisuje swoje `Accept-Encoding` sama.
         for name in ACCEPT_ENCODINGS {

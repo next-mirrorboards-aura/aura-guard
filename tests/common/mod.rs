@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aura_guard::clock::GuardClock;
 use aura_guard::gate::{Gate, GateState, Ready};
 use aura_guard::ledger::{Expiry, Ledger, LedgerError, Published, Standing, View};
+use aura_guard::stage::Stage;
 use aura_guard::{Guard, Settings};
 use aura_policy::Policies;
 use buffa_types::google::protobuf::Timestamp;
@@ -20,7 +22,7 @@ use futures::StreamExt;
 use http::{HeaderMap, HeaderValue, Request};
 use http_body_util::BodyExt;
 use k256::ecdsa::SigningKey;
-use korea::caller::{CallerEnvelope, GuardToken};
+use korea::caller::{GuardToken, GuardTokenFile};
 use korea::envelope::{Envelope, Variables};
 use korea::server::{Server, ServerEnvelope, ServerError};
 use mirrorboards_chain_sdk::call;
@@ -498,6 +500,8 @@ pub struct Running {
     pub address: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
     served: tokio::task::JoinHandle<Result<(), ServerError>>,
+    /// Katalog plików serwera (np. tokenu strażnika), usuwany razem z nim.
+    _files: Option<tempfile::TempDir>,
 }
 
 impl Running {
@@ -524,12 +528,23 @@ async fn bound() -> Server {
     Server::bind(&envelope).await.unwrap()
 }
 
-/// Echo na wolnym porcie.
+/// Echo na wolnym porcie z tokenem [`token`] w pliku.
 pub async fn echo() -> Running {
+    let files = tempfile::tempdir().unwrap();
+    let path = files.path().join("guard-token");
+    token().write(&path).unwrap();
+    let mut running = echo_reading(path).await;
+    running._files = Some(files);
+    running
+}
+
+/// Echo na wolnym porcie, które czyta token strażnika z pliku `path`.
+pub async fn echo_reading(path: std::path::PathBuf) -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let router = xboards_echo_server::Echo::new(server.stopping(), token()).router();
+    let router =
+        xboards_echo_server::Echo::new(server.stopping(), GuardTokenFile::new(path)).router();
     let served = tokio::spawn(server.serve(router, &[ECHO], async move {
         let _ = stopped.await;
     }));
@@ -537,6 +552,7 @@ pub async fn echo() -> Running {
         address,
         stop: Some(stop),
         served,
+        _files: None,
     }
 }
 
@@ -653,6 +669,7 @@ pub async fn slow_service(slow: Slow) -> Running {
         address,
         stop: Some(stop),
         served,
+        _files: None,
     }
 }
 
@@ -668,6 +685,7 @@ pub async fn silent_service() -> Running {
         address,
         stop: Some(stop),
         served,
+        _files: None,
     }
 }
 
@@ -789,6 +807,7 @@ pub async fn bodiless_service(answer: Bodiless) -> Running {
         address,
         stop: Some(stop),
         served,
+        _files: None,
     }
 }
 
@@ -804,6 +823,7 @@ pub async fn unsized_service(answer: Unsized) -> Running {
         address,
         stop: Some(stop),
         served,
+        _files: None,
     }
 }
 
@@ -819,6 +839,7 @@ pub async fn canned_service(canned: Canned) -> Running {
         address,
         stop: Some(stop),
         served,
+        _files: None,
     }
 }
 
@@ -834,16 +855,14 @@ pub async fn headers_service() -> Running {
         address,
         stop: Some(stop),
         served,
+        _files: None,
     }
 }
 
 pub fn token() -> GuardToken {
-    CallerEnvelope::read(&Variables::from_pairs([(
-        "KOREA_CALLER_GUARD_TOKEN",
-        TOKEN,
-    )]))
-    .unwrap()
-    .guard_token
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(TOKEN, &mut bytes).unwrap();
+    GuardToken::from_bytes(&bytes)
 }
 
 pub fn settings() -> Settings {
@@ -852,7 +871,6 @@ pub fn settings() -> Settings {
         installation: INSTALLATION.to_owned(),
         service_type: ECHO.to_owned(),
         service_identity: TARGET.to_owned(),
-        guard_token: token(),
         nonces_per_identity: aura_guard::nonces::PER_IDENTITY,
         chain_timeout: aura_guard::CHAIN_TIMEOUT,
         body_timeout: aura_guard::BODY_TIMEOUT,
@@ -865,12 +883,35 @@ pub fn settings() -> Settings {
     }
 }
 
-/// Strażnik usługi `service` z łańcuchem `chain` na wolnym porcie.
+/// Strażnik usługi `service` z łańcuchem `chain` na wolnym porcie, w obsłudze od epoki Unix
+/// z tokenem [`token`], na zegarze ściennym.
 pub async fn guard(settings: Settings, chain: Arc<FakeChain>, service: http::Uri) -> Running {
+    let (_serving, stage) = tokio::sync::watch::channel(Stage::Serving {
+        since: UNIX_EPOCH,
+        token: token(),
+    });
+    staged(settings, chain, service, stage, GuardClock::new()).await
+}
+
+/// Strażnik usługi `service` z łańcuchem `chain` na wolnym porcie, w stanie ze `stage`, na
+/// zegarze `clock`.
+pub async fn staged(
+    settings: Settings,
+    chain: Arc<FakeChain>,
+    service: http::Uri,
+    stage: tokio::sync::watch::Receiver<Stage>,
+    clock: GuardClock,
+) -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let guard = Guard::new(settings, SharedChain(chain), service);
+    let guard = Guard::new(
+        settings,
+        SharedChain(chain),
+        service,
+        stage,
+        clock.as_clock(),
+    );
     let served = tokio::spawn(server.serve_http(guard, &[], async move {
         let _ = stopped.await;
     }));
@@ -878,6 +919,7 @@ pub async fn guard(settings: Settings, chain: Arc<FakeChain>, service: http::Uri
         address,
         stop: Some(stop),
         served,
+        _files: None,
     }
 }
 
