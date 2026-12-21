@@ -716,6 +716,9 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         let state = serde_json::to_vec(&state).expect("the trust state serializes");
         let tag = self.key.tag(&[TRUST_LABEL, &state]);
         let data = [TRUST_LABEL, &tag, &state].concat();
+        // Dziś nieosiągalne: największy stan przy `light::MAX_VALIDATORS` to około 6,3 MB wobec
+        // 16 MiB. Zostaje na wypadek, gdyby limity bloku kiedyś urosły: plik dłuższy niż ten, który
+        // strażnik czyta (`load`), byłby zapisany na próżno i zastąpiłby ostatni dobry.
         if data.len() as u64 > MAX_TRUST_FILE_BYTES {
             tracing::warn!(
                 bytes = data.len(),

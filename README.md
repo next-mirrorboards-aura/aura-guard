@@ -70,7 +70,7 @@ Koniec lekkiego klienta (błąd startu niżej albo panika) kończy proces straż
 aury, od którego strażnik ufa łańcuchowi. W produkcji kopertę strażnika składa `x deploy` (K18)
 i wpisuje do niej punkt z konfiguracji instalacji sprawdzonej podpisem operatora (FW-298),
 odnawiając go przy każdym renderze koperty. Na localnecie punkt bierze axmx z własnego węzła
-przy każdym `up` (najnowszy nagłówek, co najmniej wysokość 2). Strażnik nigdy nie bierze punktu
+przy każdym `up` (najnowszy nagłówek, co najmniej wysokość 3: aura nie dowodzi stanu wysokości 1). Strażnik nigdy nie bierze punktu
 od węzła sam.
 
 **Start** (FW-302):

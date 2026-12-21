@@ -234,11 +234,11 @@ async fn main() -> ExitCode {
     }
 }
 
-/// Punkt kontrolny z koperty: chain-id instalacji, wysokość od 2 do `i64::MAX` i skrót 32 bajty.
+/// Punkt kontrolny z koperty: chain-id instalacji, wysokość od 3 do `i64::MAX` i skrót 32 bajty.
 fn checkpoint(envelope: &GuardEnvelope) -> Result<Checkpoint, String> {
-    if envelope.checkpoint_height < 2 {
+    if envelope.checkpoint_height < 3 {
         return Err(format!(
-            "AURA_GUARD_CHECKPOINT_HEIGHT ({}) is below 2: the trust period is proven by the state below the checkpoint",
+            "AURA_GUARD_CHECKPOINT_HEIGHT ({}) is below 3: the trust period is proven by the state below the checkpoint, and aura proves no state of height 1",
             envelope.checkpoint_height
         ));
     }
@@ -300,7 +300,7 @@ mod tests {
         GuardEnvelope::read(&Variables::from_pairs([
             ("AURA_GUARD_AURA", "127.0.0.1:9190"),
             ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
-            ("AURA_GUARD_CHECKPOINT_HEIGHT", "2"),
+            ("AURA_GUARD_CHECKPOINT_HEIGHT", "3"),
             ("AURA_GUARD_CHECKPOINT_HASH", HASH),
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
@@ -321,7 +321,7 @@ mod tests {
     fn the_aura_rpc_is_given_explicitly() {
         let error = GuardEnvelope::read(&Variables::from_pairs([
             ("AURA_GUARD_AURA", "127.0.0.1:9190"),
-            ("AURA_GUARD_CHECKPOINT_HEIGHT", "2"),
+            ("AURA_GUARD_CHECKPOINT_HEIGHT", "3"),
             ("AURA_GUARD_CHECKPOINT_HASH", HASH),
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
@@ -346,7 +346,7 @@ mod tests {
         let error = GuardEnvelope::read(&Variables::from_pairs([
             ("AURA_GUARD_AURA", "127.0.0.1:9190"),
             ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
-            ("AURA_GUARD_CHECKPOINT_HEIGHT", "2"),
+            ("AURA_GUARD_CHECKPOINT_HEIGHT", "3"),
             ("AURA_GUARD_CHECKPOINT_HASH", HASH),
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
@@ -424,11 +424,14 @@ mod tests {
             ),
             ("aura-test", 7, HASH.to_lowercase())
         );
-        assert!(
-            checkpoint(&read("1", HASH).unwrap())
-                .unwrap_err()
-                .contains("below 2")
-        );
+        for low in ["1", "2"] {
+            assert!(
+                checkpoint(&read(low, HASH).unwrap())
+                    .unwrap_err()
+                    .contains("below 3")
+            );
+        }
+        assert_eq!(checkpoint(&read("3", HASH).unwrap()).unwrap().height, 3);
         assert!(
             checkpoint(&read(&(i64::MAX as u64 + 1).to_string(), HASH).unwrap())
                 .unwrap_err()
@@ -470,7 +473,7 @@ mod tests {
             let mut pairs = vec![
                 ("AURA_GUARD_AURA", "127.0.0.1:9190"),
                 ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
-                ("AURA_GUARD_CHECKPOINT_HEIGHT", "2"),
+                ("AURA_GUARD_CHECKPOINT_HEIGHT", "3"),
                 ("AURA_GUARD_CHECKPOINT_HASH", HASH),
                 ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
                 ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),

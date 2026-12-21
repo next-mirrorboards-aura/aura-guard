@@ -1542,9 +1542,16 @@ async fn a_clock_behind_the_saved_block_waits_for_the_clock() {
             refusal.starts_with("no trusted aura header yet"),
             "{refusal}"
         );
-        tokio::time::sleep(REFRESH * 5).await;
+        // Siedem odstępów: podwajany odstęp prób (2, 4, 8…) minąłby wtedy następną chwilę zegara.
+        tokio::time::sleep(REFRESH * 7).await;
         t.now.set(after(top, 1));
-        assert_eq!(until(&mut latest, trusted).await, Ok(t.header(top)));
+        // Cofnięty zegar strażnika to nie odmowa aury: odstęp prób się nie podwaja, więc strażnik
+        // wstaje w następnym odstępie odświeżeń.
+        let woke = tokio::time::timeout(REFRESH * 2, until(&mut latest, trusted)).await;
+        assert_eq!(
+            woke.expect("the guard tries again at its refresh interval"),
+            Ok(t.header(top))
+        );
     })
     .await;
     assert!(

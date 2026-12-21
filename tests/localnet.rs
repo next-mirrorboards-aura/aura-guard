@@ -493,6 +493,70 @@ async fn gas_price(chain: &Chain<SharedHttp2Connection>) -> GasPrice {
         .expect("the installation has a gas price")
 }
 
+/// Numer i sekwencja konta aury `address` z dowodem względem nagłówka, któremu ufa lekki klient
+/// testu (FW-296): punkt to pierwszy nagłówek węzła wyższy od najnowszego w chwili pytania, więc
+/// stan pod nim ma każdy blok, który już był.
+async fn proven_account(
+    aura: &AuraChain<SharedHttp2Connection>,
+    address: &str,
+) -> Option<aura_chain_sdk::account::Account> {
+    use aura_chain_sdk::account;
+    use aura_chain_sdk::comet::{Fetch as _, HttpFetch, Source};
+    use aura_chain_sdk::light::{Checkpoint, TrustPeriod};
+
+    let rpc = std::net::SocketAddr::from(([127, 0, 0, 1], port(4, 26757)));
+    let fetch = HttpFetch::new(rpc, Duration::from_secs(5));
+    let head = async || {
+        let answer = fetch
+            .get("/commit", 1024 * 1024)
+            .await
+            .expect("aura answers /commit");
+        let commit: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+        let signed = &commit["result"]["signed_header"];
+        let mut hash = [0; 32];
+        hex::decode_to_slice(
+            signed["commit"]["block_id"]["hash"].as_str().unwrap(),
+            &mut hash,
+        )
+        .unwrap();
+        Checkpoint {
+            chain_id: INSTALLATION.to_owned(),
+            height: signed["header"]["height"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+            hash,
+        }
+    };
+    let latest = head().await.height;
+    let point = loop {
+        let point = head().await;
+        if point.height > latest {
+            break point;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let now = tendermint::Time::from_unix_timestamp(
+        i64::try_from(since.as_secs()).unwrap(),
+        since.subsec_nanos(),
+    )
+    .unwrap();
+    let trusted = Source::new(HttpFetch::new(rpc, Duration::from_secs(5)))
+        .enter(&point, TrustPeriod::of_unbonding(Duration::MAX), now)
+        .await
+        .expect("the light client of the test trusts the latest header");
+    let below = i64::try_from(trusted.height() - 1).unwrap();
+    let proven = aura
+        .proven(account::STORE_KEY, &account::key(address).unwrap(), below)
+        .await
+        .expect("aura gives the account with its proof");
+    account::proven(trusted.app_hash(), address, &proven).expect("the proof proves the account")
+}
+
 /// Wysyła na aurę transakcję z wiadomością `message` z konta klucza `private`: symulacja, gaz
 /// według `gas`, opłata po cenie `price` płacona przez konto, podpis i blok; zwraca wysokość
 /// bloku albo odmowę łańcucha.
@@ -504,9 +568,8 @@ async fn aura_send(
     price: &GasPrice,
 ) -> Result<i64, AuraError> {
     let key = public(private);
-    let account = aura
-        .account(&aura_chain_sdk::account::of_key(&key).unwrap())
-        .await?
+    let account = proven_account(aura, &aura_chain_sdk::account::of_key(&key).unwrap())
+        .await
         .expect("the operator funded the aura account");
     let prepare = |gas_limit| {
         let amount = aura_chain_sdk::fee::price(price.atto, gas_limit).expect("the fee");

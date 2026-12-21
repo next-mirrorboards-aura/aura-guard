@@ -183,13 +183,13 @@ impl Value for StateKey {
 
     fn parse(text: &str) -> Result<Self, String> {
         let refused = || format!("expected {STATE_KEY_LENGTH} lowercase hexadecimal characters");
-        if text.len() != STATE_KEY_LENGTH
-            || !text
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        if !text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
             return Err(refused());
         }
+        // Długość sprawdza dekodowanie: 32 bajty to dokładnie 64 znaki.
         let mut key = Box::new(Zeroizing::new([0; 32]));
         hex::decode_to_slice(text, key.as_mut_slice()).map_err(|_| refused())?;
         Ok(Self(key))
