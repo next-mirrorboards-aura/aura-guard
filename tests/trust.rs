@@ -966,29 +966,33 @@ async fn a_forged_header_from_the_future_is_a_refusal() {
 /// niewygasły.
 #[tokio::test(start_paused = true)]
 async fn an_expired_saved_header_must_still_be_on_the_chain_of_the_checkpoint() {
-    let t = Test::new(chain(1..=5, &staking(DAYS_21).root), 5, DAYS_21);
-    // Blok 5 innego zbioru z parametrami 6 dni (okres 4 dni), pięć dni później: wygasł, a punkt 3
-    // (okres 14 dni) jeszcze nie.
-    let short = staking(DAYS_6);
-    let others = validators(&["x", "y", "z"]);
-    let saved = block(5, &others, &others, &others, &short.root);
-    let mut state = t.state(&saved, &elsewhere());
-    state["params"] = json!({
-        "value": hex::encode(&short.proven.value),
-        "ops": short.proven.ops.iter().map(|op| json!({
-            "kind": op.kind,
-            "key": hex::encode(&op.key),
-            "data": hex::encode(&op.data),
-        })).collect::<Vec<_>>(),
-    });
-    t.write_file(&state);
-    t.now.set(after(5, 5 * DAY));
-    let (follower, _latest) = t.follower(t.checkpoint(3));
-    let error = fatal(follower).await;
-    assert!(
-        matches!(&error, TrustError::Conflict { height: 5, reason } if reason.contains("the saved trust state")),
-        "{error}"
-    );
+    // Zapisany stan z innym punktem i z tym samym: wygasły wskazuje wysokość w obu przypadkach.
+    for same in [false, true] {
+        let t = Test::new(chain(1..=5, &staking(DAYS_21).root), 5, DAYS_21);
+        // Blok 5 innego zbioru z parametrami 6 dni (okres 4 dni), pięć dni później: wygasł, a punkt
+        // 3 (okres 14 dni) jeszcze nie.
+        let short = staking(DAYS_6);
+        let others = validators(&["x", "y", "z"]);
+        let saved = block(5, &others, &others, &others, &short.root);
+        let point = if same { t.checkpoint(3) } else { elsewhere() };
+        let mut state = t.state(&saved, &point);
+        state["params"] = json!({
+            "value": hex::encode(&short.proven.value),
+            "ops": short.proven.ops.iter().map(|op| json!({
+                "kind": op.kind,
+                "key": hex::encode(&op.key),
+                "data": hex::encode(&op.data),
+            })).collect::<Vec<_>>(),
+        });
+        t.write_file(&state);
+        t.now.set(after(5, 5 * DAY));
+        let (follower, _latest) = t.follower(t.checkpoint(3));
+        let error = fatal(follower).await;
+        assert!(
+            matches!(&error, TrustError::Conflict { height: 5, reason } if reason.contains("the saved trust state")),
+            "same checkpoint {same}: {error}"
+        );
+    }
 }
 
 /// Dziennik `tracing` testu w pamięci, bez kolorów.
