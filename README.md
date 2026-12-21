@@ -499,7 +499,9 @@ do powtórzenia. Adapter znika w S7. Na localnecie strażnika uruchamia `axmx`, 
 
 ## Testy
 
-`cargo test -p aura-guard`: prawdziwe echo i atrapa łańcucha w procesie testu. Testy
+`cargo test -p aura-guard`: prawdziwe echo i atrapa łańcucha w procesie testu. Testy adaptera
+hosta biegną z `--features localnet-host`; heavy włącza je sam (krok `features`, znacznik
+`test-features` w Cargo.toml). Testy
 `tests/ledger.rs` sprawdzają `ProvenLedger` na prawdziwych dowodach magazynu Cosmos SDK
 z wektorów `mirrorboards-chain-sdk` (`testdata/proof/vectors.json`): wpisy z dowodem, wpis,
 którego dowód nie dowodzi (zmieniona wartość, ukryte odwołanie, inny klucz, korzeń innej

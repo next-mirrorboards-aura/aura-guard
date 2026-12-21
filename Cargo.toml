@@ -17,6 +17,10 @@ required-features = ["localnet-host"]
 [features]
 localnet-host = []
 
+# heavy features: testy i clippy z adapterem hosta, którego kroki workspace'u bez cech nie budują.
+[package.metadata.mirrorboards]
+test-features = ["localnet-host"]
+
 [dependencies]
 aura-chain-sdk = { workspace = true, features = ["rpc", "secrets"] }
 aura-policy = { workspace = true }
