@@ -216,7 +216,11 @@ struct Node {
     delay: Cell<Duration>,
     /// `/header` odpowiada błędem.
     header_down: Cell<bool>,
+    /// Długość, do której węzeł dopełnia odpowiedzi `/commit` spacjami (0: bez dopełnienia).
+    pad: Cell<usize>,
     asked: RefCell<Vec<String>>,
+    /// Chwile pytań `/header`: jedno na odświeżenie.
+    refreshes: RefCell<Vec<tokio::time::Instant>>,
 }
 
 fn result(result: serde_json::Value) -> Answer {
@@ -229,6 +233,15 @@ fn result(result: serde_json::Value) -> Answer {
 impl Node {
     fn asked(&self) -> Vec<String> {
         self.asked.borrow().clone()
+    }
+
+    /// Odstępy między kolejnymi odświeżeniami w sekundach.
+    fn gaps(&self) -> Vec<u64> {
+        self.refreshes
+            .borrow()
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).as_secs())
+            .collect()
     }
 
     fn answer(&self, path: &str) -> Answer {
@@ -263,10 +276,15 @@ impl Node {
         if let Some(height) = path.strip_prefix("/commit?height=") {
             let height: u64 = height.parse().unwrap();
             return match blocks.get(&height).filter(|_| height <= top) {
-                Some(block) => result(json!({
-                    "signed_header": block.signed_header,
-                    "canonical": true,
-                })),
+                Some(block) => {
+                    let mut answer = result(json!({
+                        "signed_header": block.signed_header,
+                        "canonical": true,
+                    }));
+                    let pad = self.pad.get().saturating_sub(answer.body.len());
+                    answer.body.extend(std::iter::repeat_n(b' ', pad));
+                    answer
+                }
                 None => above(),
             };
         }
@@ -294,6 +312,11 @@ impl Node {
 impl Fetch for &Node {
     async fn get(&self, path: &str, limit: usize) -> Result<Answer, FetchError> {
         self.asked.borrow_mut().push(path.to_owned());
+        if path == "/header" {
+            self.refreshes
+                .borrow_mut()
+                .push(tokio::time::Instant::now());
+        }
         tokio::time::sleep(self.delay.get()).await;
         let answer = self.answer(path);
         if answer.body.len() > limit {
@@ -381,7 +404,9 @@ impl Test {
                 claims: Cell::new(None),
                 delay: Cell::new(Duration::ZERO),
                 header_down: Cell::new(false),
+                pad: Cell::new(0),
                 asked: RefCell::new(Vec::new()),
+                refreshes: RefCell::new(Vec::new()),
             },
             staked: Staked(Arc::new(Mutex::new(Asked {
                 proof: Ok(staking.proven),
@@ -721,8 +746,11 @@ async fn a_header_without_a_proof_of_its_trust_period_does_not_reach_the_ledger(
         tokio::time::sleep(REFRESH * 10).await;
         assert_eq!(*latest.borrow(), Ok(t.header(3)));
         t.staked.give(Ok(staking(DAYS_6).proven));
+        t.node.refreshes.borrow_mut().clear();
         tokio::time::sleep(REFRESH * 10).await;
         assert_eq!(*latest.borrow(), Ok(t.header(3)));
+        // Dowód, który się nie zgadza, to odmowa: odstęp rośnie (3, 6, 12 w 30 s).
+        assert!(t.node.gaps().len() <= 3, "{:?}", t.node.gaps());
         assert!(
             t.staked
                 .asked()
@@ -840,11 +868,14 @@ async fn a_new_validator_set_is_saved_at_once() {
     assert_eq!(t.saved(), 7);
 }
 
+/// Odmowa bez postępu podwaja odstęp odświeżeń aż do [`MAX_BACKOFF`]; aktualizacja, która poszła
+/// naprzód, i pierwsza udana wracają do odstępu odświeżeń (N3 drugiego przeglądu).
 #[tokio::test(start_paused = true)]
-async fn a_refused_block_backs_off_the_refresh() {
+async fn a_refused_block_backs_off_the_refresh_up_to_its_cap_and_back() {
     let root = staking(DAYS_21).root;
     let vals = validators(&["a", "b", "c"]);
-    let mut blocks = chain(1..=5, &root);
+    let mut blocks = chain(1..=8, &root);
+    let good = blocks[&6].clone();
     // Podpisany przez jednego z trzech: za mało mocy.
     blocks.insert(6, block(6, &vals, &vals, &vals[..1], &root));
     let t = Test::new(blocks, 3, DAYS_21);
@@ -853,20 +884,27 @@ async fn a_refused_block_backs_off_the_refresh() {
         reach(&mut latest, 3).await;
         t.node.top.set(6);
         t.now.set(after(6, 1));
-        t.node.asked.borrow_mut().clear();
-        tokio::time::sleep(Duration::from_secs(300)).await;
+        t.node.refreshes.borrow_mut().clear();
+        tokio::time::sleep(Duration::from_secs(400)).await;
         // Bisekcja przyjmuje 5 i 4 przed odmową 6.
         assert_eq!(*latest.borrow(), Ok(t.header(5)));
+        // Pierwsza odmowa przyszła z postępem (4 i 5): bez podwojenia.
+        assert_eq!(
+            t.node.gaps()[..9],
+            [3, 6, 12, 24, 48, 60, 60, 60, 60],
+            "{:?}",
+            t.node.gaps()
+        );
+        t.node.blocks.borrow_mut().insert(6, good);
+        t.node.top.set(8);
+        t.now.set(after(8, 1));
+        reach(&mut latest, 8).await;
+        let accepted = t.node.refreshes.borrow().len();
+        tokio::time::sleep(REFRESH * 3 + Duration::from_secs(1)).await;
+        let gaps = t.node.gaps();
+        assert_eq!(gaps[accepted - 1..], [3, 3, 3], "{gaps:?}");
     })
     .await;
-    // Bez odstępu ~100 odświeżeń w 300 s; z odstępem 3, 6, 12, 24, 48, 60, 60, 60.
-    let refreshes = t
-        .node
-        .asked()
-        .iter()
-        .filter(|path| *path == "/header")
-        .count();
-    assert!((5..=10).contains(&refreshes), "{refreshes} refreshes");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1085,4 +1123,107 @@ async fn the_frontier_is_kept_when_the_node_does_not_tell_its_height() {
         assert!(moved.height < 20, "{}", moved.height);
     })
     .await;
+}
+
+/// Węzeł, który podaje wysokość poniżej zaufanej (np. po przywróceniu z kopii), nie jest odmową:
+/// odświeżenie sprawdza tylko zaufany nagłówek, a odstęp się nie zmienia.
+#[tokio::test(start_paused = true)]
+async fn a_node_behind_the_trusted_header_is_not_a_refusal() {
+    let t = Test::new(chain(1..=8, &staking(DAYS_21).root), 8, DAYS_21);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, 8).await;
+        t.node.top.set(5);
+        t.node.refreshes.borrow_mut().clear();
+        tokio::time::sleep(REFRESH * 10).await;
+        assert_eq!(*latest.borrow(), Ok(t.header(8)));
+        assert!(
+            t.node.gaps().iter().all(|gap| *gap == 3),
+            "{:?}",
+            t.node.gaps()
+        );
+    })
+    .await;
+}
+
+/// Aktualizacja zatrzymana budżetem zostawia front bisekcji: to postęp, więc odstęp zostaje
+/// odstępem odświeżeń, a następna aktualizacja idzie od frontu.
+#[tokio::test(start_paused = true)]
+async fn an_update_out_of_its_budget_goes_on_from_its_frontier_at_the_refresh() {
+    let t = Test::new(rotating(20), 3, DAYS_21);
+    // Cztery odpowiedzi `/commit` wyczerpują budżet aktualizacji.
+    t.node.pad.set(aura_guard::trust::TRUST_BUDGET / 4 - 1024);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, 3).await;
+        t.node.top.set(20);
+        t.now.set(after(20, 1));
+        t.node.refreshes.borrow_mut().clear();
+        reach(&mut latest, 20).await;
+    })
+    .await;
+    let tops = t
+        .node
+        .asked()
+        .iter()
+        .filter(|path| *path == "/commit?height=20")
+        .count();
+    assert!(tops > 1, "no update ran out of its budget");
+    assert!(
+        t.node.gaps().iter().all(|gap| *gap == 3),
+        "{:?}",
+        t.node.gaps()
+    );
+}
+
+/// Droga do zapisanego nagłówka, której węzeł nie daje, czeka między próbami.
+#[tokio::test(start_paused = true)]
+async fn the_way_to_the_saved_header_waits_between_its_attempts() {
+    let t = Test::new(rotating(20), 20, DAYS_21);
+    let (follower, mut latest) = t.follower(t.checkpoint(20));
+    with(follower, async {
+        reach(&mut latest, 20).await;
+    })
+    .await;
+    assert_eq!(t.saved(), 20);
+
+    // Węzeł przywrócony z kopii do wysokości 10: zapisanej wysokości nie ma.
+    t.node.top.set(10);
+    t.node.delay.set(Duration::from_secs(1));
+    t.node.asked.borrow_mut().clear();
+    let (follower, _latest) = t.follower(t.checkpoint(3));
+    let run = pin!(follower.run());
+    let ended = tokio::time::timeout(Duration::from_secs(60), run).await;
+    assert!(ended.is_err(), "the light client ended");
+    let attempts = t
+        .node
+        .asked()
+        .iter()
+        .filter(|path| *path == "/commit?height=20")
+        .count();
+    assert!((5..=20).contains(&attempts), "{attempts} attempts in 60 s");
+}
+
+/// Zaufanie, które wygasa w drodze do zapisanego nagłówka, kończy start: potrzebny nowy punkt.
+#[tokio::test(start_paused = true)]
+async fn the_trust_that_expires_on_the_way_to_the_saved_header_stops_the_guard() {
+    let t = Test::new(rotating(20), 20, DAYS_21);
+    let (follower, mut latest) = t.follower(t.checkpoint(20));
+    with(follower, async {
+        reach(&mut latest, 20).await;
+    })
+    .await;
+
+    t.node.top.set(10);
+    t.node.delay.set(Duration::from_secs(1));
+    let (follower, _latest) = t.follower(t.checkpoint(3));
+    let (ended, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(3600), follower.run()),
+        async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            t.now.set(after(3, 15 * 24 * 3600));
+        }
+    );
+    let error = ended.expect("the light client ends");
+    assert!(matches!(error, TrustError::Expired { .. }), "{error}");
 }
