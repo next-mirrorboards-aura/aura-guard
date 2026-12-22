@@ -973,15 +973,21 @@ async fn the_guard_opens_the_service_connection_with_its_windows() {
         say_raw(&guarding, BODY, &signed(BODY)).await;
     });
 
-    let (mut socket, _) = tokio::time::timeout(PATIENCE, listener.accept())
-        .await
-        .expect("the guard connects in time")
-        .unwrap();
+    // Próby połączenia strażnika, który sprawdza, czy program słucha (K18.7 §3), zamykają się bez
+    // bajtów: połączenie HTTP/2 to pierwsze z prefacją.
     let mut preface = [0; 24];
-    tokio::time::timeout(PATIENCE, socket.read_exact(&mut preface))
-        .await
-        .expect("the preface comes in time")
-        .unwrap();
+    let mut socket = loop {
+        let (mut socket, _) = tokio::time::timeout(PATIENCE, listener.accept())
+            .await
+            .expect("the guard connects in time")
+            .unwrap();
+        let read = tokio::time::timeout(PATIENCE, socket.read_exact(&mut preface))
+            .await
+            .expect("the preface comes in time");
+        if read.is_ok() {
+            break socket;
+        }
+    };
     assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
     // Pusta ramka SETTINGS serwera.
     socket
@@ -1632,6 +1638,9 @@ async fn anyone_reads_the_view_of_the_guard() {
         chain_id: "mirrorboards-test".to_owned(),
         mirrorboards_height: 17,
         mirrorboards_time: 1_700_000_000_123_456_789,
+        service: 6,
+        pin_sequence: 4,
+        policy_ready: true,
     });
     let connection = Http2Connection::connect_plaintext(guard.uri())
         .await
@@ -1673,8 +1682,91 @@ async fn anyone_reads_the_view_of_the_guard() {
             (CATALOG_VERSION, &INSTANCE[..]),
             "{protocol:?}"
         );
+        // Usługa, najem, wiązanie obsługi i przypięcie bramki (K18.7 §3).
+        assert_eq!(
+            (
+                view.service,
+                view.service_name.as_str(),
+                view.lease.as_str(),
+                view.binding_sequence,
+                view.pin_sequence,
+                view.policy_ready,
+            ),
+            (6, TARGET, LEASE, 1, 4, true),
+            "{protocol:?}"
+        );
     }
     assert_eq!(chain.queries(), 0);
+}
+
+/// Widok podaje licznik wiązania, według którego strażnik obsługuje, i to, czy program za nim
+/// przyjmuje połączenie: strażnik sprawdza to sam co sekundę, a widok czyta ostatni wynik
+/// (K18.7 §3).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_tells_the_binding_it_serves_by_and_whether_the_program_listens() {
+    use aura_guard::ledger::Standing;
+
+    let chain = FakeChain::new();
+    chain.stand(Standing {
+        installation: INSTALLATION.to_owned(),
+        aura_height: 41,
+        chain_id: "mirrorboards-test".to_owned(),
+        mirrorboards_height: 17,
+        mirrorboards_time: 1,
+        service: 2,
+        pin_sequence: 0,
+        policy_ready: false,
+    });
+    let echo = echo().await;
+    let (_stage, stage) = tokio::sync::watch::channel(aura_guard::stage::Stage::Serving {
+        instance: INSTANCE,
+        token: token(),
+        sequence: 7,
+    });
+    let guarding = staged(
+        settings(),
+        chain,
+        echo.uri(),
+        stage,
+        aura_guard::clock::GuardClock::new(),
+    )
+    .await;
+    let client = GuardClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(guarding.uri()).with_protocol(Protocol::Connect),
+    );
+    let until = async |listens: bool| {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        loop {
+            let view = client
+                .view(ViewRequest::default())
+                .await
+                .unwrap()
+                .into_owned();
+            if view.service_listens == listens {
+                return view;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the view never says listens = {listens}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let view = until(true).await;
+    assert_eq!(
+        (
+            view.service,
+            view.binding_sequence,
+            view.pin_sequence,
+            view.policy_ready
+        ),
+        (2, 7, 0, false)
+    );
+    echo.stop().await;
+    until(false).await;
+
+    guarding.stop().await;
 }
 
 /// Pytanie o widok jest puste: dłuższe ciało strażnik odrzuca, zanim je przeczyta.

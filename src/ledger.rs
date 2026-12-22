@@ -173,6 +173,26 @@ pub struct Standing {
     pub mirrorboards_height: u64,
     /// Czas nagłówka Mirrorboards korzenia, w nanosekundach od epoki Unix.
     pub mirrorboards_time: u64,
+    /// Numer tożsamości usługi z wpisu o nazwie z koperty, przeczytany z dowodem na tym korzeniu;
+    /// 0, gdy go nie ma (K18.7 §3).
+    pub service: u64,
+    /// Licznik przypięcia, według którego działa gotowa bramka polityki; 0 bez gotowej bramki
+    /// albo bez przypięcia.
+    pub pin_sequence: u64,
+    /// Czy bramka polityki jest gotowa: przypięcie z dowodem (bramka gotowa) albo dowód, że
+    /// przypięcia nie ma ([`Unready::NotPinned`]).
+    pub policy_ready: bool,
+}
+
+/// Licznik przypięcia i gotowość bramki polityki w stanie `state` dla widoku (K18.7 §3): gotowa
+/// bramka podaje licznik swojego przypięcia, a udowodniony brak przypięcia to bramka gotowa bez
+/// przypięcia (licznik 0). Każdy inny stan to bramka niegotowa.
+pub fn policy_of(state: &GateState) -> (u64, bool) {
+    match state {
+        GateState::Ready(ready) => (ready.pin_sequence, true),
+        GateState::Unready(Unready::NotPinned) => (0, true),
+        GateState::Unready(_) => (0, false),
+    }
 }
 
 /// Odczyty stanu łańcucha na jednej wysokości.
@@ -355,6 +375,8 @@ struct Pinned {
 enum Fetched {
     Root {
         anchor: Arc<Anchor>,
+        /// Numer tożsamości usługi z tego korzenia, gdy jest.
+        service: Option<u64>,
         state: GateState,
         bound: Bound,
         /// Przypięcie, wersja i wiązanie do zapadki.
@@ -382,11 +404,13 @@ impl Fetched {
         match self {
             Self::Root {
                 anchor,
+                service,
                 state,
                 marks,
                 ..
             } => Self::Root {
                 anchor,
+                service,
                 state,
                 bound,
                 marks,
@@ -436,6 +460,8 @@ struct Marks {
 struct Snapshot {
     anchor: Arc<Anchor>,
     gate: Arc<Gate>,
+    /// Numer tożsamości usługi z tego korzenia, gdy jest.
+    service: Option<u64>,
 }
 
 /// Korzeń z aury z odczytami sprawdzonymi na nim.
@@ -621,6 +647,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             }
             Fetched::Root {
                 anchor,
+                service,
                 state,
                 bound,
                 ..
@@ -644,7 +671,11 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                     expires: anchor.expires.clone(),
                     clock: Arc::clone(&self.clock),
                 }));
-                current.snapshot = Ok(Arc::new(Snapshot { anchor, gate }));
+                current.snapshot = Ok(Arc::new(Snapshot {
+                    anchor,
+                    gate,
+                    service,
+                }));
                 Ok(())
             }
         }
@@ -751,6 +782,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             clock: Arc::clone(&self.clock),
         };
         let identity = reader.identity(&self.service_identity).await?;
+        let service = identity.as_ref().map(|identity| identity.number);
         // Wiązanie tylko z tożsamością usługi z tego samego korzenia: bez niej strażnik nie zna
         // jej numeru ani bieżącego klucza, a dawne wiązanie nie obowiązuje.
         let bound = match &identity {
@@ -763,6 +795,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         };
         Ok(Fetched::Root {
             anchor,
+            service,
             state,
             bound,
             marks: Box::new(marks),
@@ -1071,14 +1104,19 @@ impl<A: Aura, M: Mirrorboards> Ledger for ProvenLedger<A, M> {
     }
 
     fn standing(&self) -> Result<Standing, LedgerError> {
-        let snapshot = &self.snapshot()?.anchor;
+        let snapshot = self.snapshot()?;
+        let (pin_sequence, policy_ready) = policy_of(snapshot.gate.state());
+        let anchor = &snapshot.anchor;
         // Obie wysokości nagłówków są co najmniej 2 (`fetch`, `pinned`).
         Ok(Standing {
             installation: self.installation.clone(),
-            aura_height: snapshot.aura_height - 1,
+            aura_height: anchor.aura_height - 1,
             chain_id: self.chain_id.clone(),
-            mirrorboards_height: snapshot.height - 1,
-            mirrorboards_time: snapshot.time,
+            mirrorboards_height: anchor.height - 1,
+            mirrorboards_time: anchor.time,
+            service: snapshot.service.unwrap_or(0),
+            pin_sequence,
+            policy_ready,
         })
     }
 

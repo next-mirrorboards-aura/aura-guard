@@ -802,6 +802,9 @@ async fn the_standing_tells_the_heights_of_the_last_root() {
             chain_id: CHAIN_ID.to_owned(),
             mirrorboards_height: HEIGHT - 1,
             mirrorboards_time: u64::try_from(ROOT_TIME).unwrap(),
+            service: 0,
+            pin_sequence: 0,
+            policy_ready: false,
         }
     );
     // Jedno pytanie aury o nagłówek i jedno węzła Mirrorboards: nazwa usługi dla bramki.
@@ -1648,4 +1651,37 @@ async fn a_closing_gate_with_a_new_binding_enters_without_the_ratchet() {
     permissions(0o700);
     s.refresh().await.unwrap();
     assert_eq!(bound_of(&s).await.0, Bound::Ours { sequence: 7 });
+}
+
+/// Usługa, przypięcie i gotowość bramki polityki dla widoku (K18.7 §3): numer tożsamości usługi
+/// z tego korzenia, licznik przypięcia gotowej bramki, a udowodniony brak przypięcia to bramka
+/// gotowa z licznikiem 0. Odpięcie i każdy inny stan niegotowy to bramka niegotowa.
+#[tokio::test]
+async fn the_standing_tells_the_service_and_its_pin() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    let facts = |s: &Setup| {
+        let standing = s.ledger.standing().unwrap();
+        (
+            standing.service,
+            standing.pin_sequence,
+            standing.policy_ready,
+        )
+    };
+    s.refresh().await.unwrap();
+    assert_eq!(facts(&s), (7, 0, true));
+    s.aura.to("pinned");
+    s.refresh().await.unwrap();
+    assert_eq!(facts(&s), (7, 1, true));
+    s.aura.to("repinned");
+    s.refresh().await.unwrap();
+    let repinned = ready(&gate_of(&s).await.0).pin_sequence;
+    assert!(repinned > 1);
+    assert_eq!(facts(&s), (7, repinned, true));
+    s.aura.to("unpinned");
+    s.refresh().await.unwrap();
+    assert_eq!(facts(&s), (7, 0, false));
+
+    let absent = setup(Duration::from_secs(5));
+    absent.refresh().await.unwrap();
+    assert_eq!(facts(&absent), (0, 0, false));
 }

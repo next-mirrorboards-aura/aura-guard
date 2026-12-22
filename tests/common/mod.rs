@@ -988,7 +988,13 @@ async fn on_clock(
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let guard = Guard::new(settings, SharedChain(chain), service, stage, clock);
+    let upstream = service
+        .authority()
+        .expect("the service has an address")
+        .as_str()
+        .parse()
+        .expect("the service is at a socket address");
+    let guard = Guard::new(settings, SharedChain(chain), upstream, stage, clock);
     let served = tokio::spawn(server.serve_http(guard, &[], async move {
         let _ = stopped.await;
     }));

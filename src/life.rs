@@ -323,7 +323,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
     let guard = Guard::new(
         settings,
         ledger,
-        uri(envelope.upstream),
+        envelope.upstream,
         stage_seen.clone(),
         clock.as_clock(),
     );

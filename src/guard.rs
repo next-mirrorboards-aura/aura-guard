@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -97,8 +98,9 @@ struct Inner<L> {
 }
 
 impl<L: Ledger> Guard<L> {
-    /// Strażnik usługi pod adresem `service` (h2c), z łańcuchem `ledger`, w stanie życia ze
-    /// `stage` i z zegarem strażnika `clock` ([`crate::clock`]).
+    /// Strażnik programu pod adresem `upstream` (h2c), z łańcuchem `ledger`, w stanie życia ze
+    /// `stage` i z zegarem strażnika `clock` ([`crate::clock`]). Sam sprawdza co sekundę, czy
+    /// program przyjmuje połączenie ([`crate::listens`]), dla widoku.
     ///
     /// # Panics
     ///
@@ -110,10 +112,13 @@ impl<L: Ledger> Guard<L> {
     pub fn new(
         settings: Settings,
         ledger: L,
-        service: Uri,
+        upstream: SocketAddr,
         stage: tokio::sync::watch::Receiver<Stage>,
         clock: Clock,
     ) -> Self {
+        let service: Uri = format!("http://{upstream}")
+            .parse()
+            .expect("a socket address makes a URI");
         assert!(
             MAX_BODY_BYTES <= settings.body_bytes_per_identity,
             "a body must fit in the body bytes of one identity"
@@ -134,6 +139,9 @@ impl<L: Ledger> Guard<L> {
             ledger: Arc::clone(&ledger),
             stage: stage.clone(),
             catalog_version: settings.catalog_version,
+            service_name: settings.service_identity.clone(),
+            lease: settings.lease.clone(),
+            listens: crate::listens::follow(upstream),
         })))
         .with_compression(connectrpc::CompressionRegistry::new())
         .with_limits(
@@ -226,12 +234,20 @@ where
 
 /// Widok strażnika dla `aura.guard.v1.Guard`: poza [`Stage::Serving`] (także bez wiązania,
 /// [`Stage::Unbound`]) `unavailable` ze szczegółem stanu, tak jak przed pierwszym korzeniem.
-/// W obsłudze podaje instancję bieżącego wiązania.
+/// W obsłudze podaje instancję i licznik bieżącego wiązania, usługę, najem, przypięcie bramki
+/// i to, czy program słucha (K18.7 §3). Widok nie jest uwierzytelniony: dzwoniący bierze z niego
+/// tylko to, na co czeka.
 struct View<L> {
     ledger: Arc<L>,
     stage: tokio::sync::watch::Receiver<Stage>,
     /// Wersja wpisu katalogu, którą strażnik obsługuje (FW-311).
     catalog_version: u64,
+    /// Pełna nazwa tożsamości usługi z koperty.
+    service_name: String,
+    /// Najem komórki w jedynej formie (`AURA_CELL_LEASE`).
+    lease: String,
+    /// Wynik ostatniej próby połączenia z programem ([`crate::listens::follow`]).
+    listens: tokio::sync::watch::Receiver<bool>,
 }
 
 impl<L: Ledger> GuardService for View<L> {
@@ -241,8 +257,10 @@ impl<L: Ledger> GuardService for View<L> {
         _: RequestContext,
         _: ServiceRequest<'_, ViewRequest>,
     ) -> ServiceResult<ViewResponse> {
-        let instance = match &*self.stage.borrow() {
-            Stage::Serving { instance, .. } => *instance,
+        let (instance, binding_sequence) = match &*self.stage.borrow() {
+            Stage::Serving {
+                instance, sequence, ..
+            } => (*instance, *sequence),
             stage => {
                 return Err(ConnectError::unavailable(
                     stage.refusal().expect("only serving has no refusal"),
@@ -261,6 +279,13 @@ impl<L: Ledger> GuardService for View<L> {
             mirrorboards_time: standing.mirrorboards_time,
             catalog_version: self.catalog_version,
             guard_instance: instance.to_vec(),
+            service: standing.service,
+            service_name: self.service_name.clone(),
+            lease: self.lease.clone(),
+            binding_sequence,
+            pin_sequence: standing.pin_sequence,
+            service_listens: *self.listens.borrow(),
+            policy_ready: standing.policy_ready,
             ..Default::default()
         }
         .into())

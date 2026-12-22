@@ -347,6 +347,13 @@ Pod swoim adresem strażnik odpowiada sam na `aura.guard.v1.Guard/View` (`aura-c
 protokole, bez podpisu i bez przydziałów: chain-id aury i Mirrorboards, wysokość stanu aury, z którego
 ma bieżący korzeń, wysokość stanu Mirrorboards, który tym korzeniem czyta, i czas nagłówka tego
 korzenia. To jawne wysokości bez treści stanu, z pamięci strażnika: pytanie nie idzie do węzłów.
+Od K18.7 (§3) widok podaje też usługę (numer tożsamości z wpisu o nazwie z koperty, przeczytany
+z dowodem na tym korzeniu, i jej nazwę), najem (`AURA_CELL_LEASE`), licznik wiązania, według
+którego strażnik obsługuje, licznik przypięcia gotowej bramki polityki z `policy_ready` (gotowa
+bramka albo dowód, że przypięcia nie ma; wtedy licznik 0) i `service_listens`: czy program pod
+`AURA_GUARD_UPSTREAM` przyjął połączenie przy ostatniej próbie. Strażnik próbuje sam co sekundę
+(`src/listens.rs`), nigdy na żądanie widoku. Widok nie jest uwierzytelniony: dzwoniący decyduje
+z niego tylko o czekaniu.
 Poza obsługą i bez żywego korzenia odpowiedź to Unavailable z powodem. Ciało pytania ma najwyżej
 64 bajty.
 `x` czeka na ten widok po zapisie wpisu, zamiast zgadywać opóźnienie strażnika. Usługa za
