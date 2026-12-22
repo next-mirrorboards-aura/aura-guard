@@ -10,9 +10,12 @@
 //!
 //! Razem z korzeniem, z tych samych wysokości, strażnik liczy bramkę polityki usługi
 //! ([`crate::gate`]): tożsamość usługi z dowodem z Mirrorboards, jej przypięcie oraz głowę
-//! i treść przypiętej polityki z dowodem z aury na L−1. Migawka i bramka są publikowane naraz;
-//! błąd węzła albo dowodu odrzuca całe odświeżenie, a fakt udowodniony daje bramkę niegotową od
-//! razu. Zapadka trwała ([`Ratchet`]) dostaje to, co odświeżenie przyjęło, przed publikacją.
+//! i treść przypiętej polityki z dowodem z aury na L−1, a obok wiązanie usługi z najmem
+//! ([`Bound`], FW-316, K18.6) z tej samej wysokości aury, sprawdzone bieżącym kluczem usługi
+//! z tego samego korzenia. Migawka, bramka i wiązanie są publikowane naraz; błąd węzła albo
+//! dowodu odrzuca całe odświeżenie, a fakt udowodniony daje bramkę niegotową albo wiązanie, które
+//! nie wskazuje tego strażnika, od razu. Zapadka trwała ([`Ratchet`]) dostaje to, co odświeżenie
+//! przyjęło, przed publikacją.
 //!
 //! Wszystkie odczyty jednego wywołania idą przez jeden [`View`], czyli na jednej wysokości.
 //! Korzeń pobiera tylko [`ProvenLedger::keep_fresh`] w tle co [`ProvenLedger::refresh`], nigdy
@@ -36,6 +39,7 @@ use aura_chain_sdk::mirrorlink::{self, Aged, CurrentRootError};
 
 use crate::clock::Clock;
 use crate::trust::{Header, Latest};
+use aura_chain_sdk::binding::{self, BindingError, Target};
 use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
 use aura_chain_sdk::{catalog, policy};
 use aura_policy::Policies;
@@ -48,10 +52,11 @@ use mirrorboards_chain_sdk::identity::{
 };
 use mirrorboards_chain_sdk::proof::{self, Proven};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use crate::gate::{self, Gate, GateState, Ready, Service, Unready};
-use crate::ratchet::{PinMark, Ratchet, VersionMark};
+use crate::gate::{self, Bound, Gate, GateState, Ready, Service, Unready};
+use crate::ratchet::{BindingMark, PinMark, Raised, Ratchet, VersionMark};
 
 /// Domyślny odstęp pobrań korzenia z aury w tle: odstęp kroków updatera kopii na localnecie.
 pub const ROOT_REFRESH: Duration = Duration::from_secs(3);
@@ -292,6 +297,9 @@ pub struct Serving {
     pub service_type: String,
     /// Wersja wpisu katalogu typu, którą strażnik obsługuje (FW-311).
     pub catalog_version: u64,
+    /// Najem komórki, usługa jej manifestu i skrót konfiguracji strażnika: cel wiązania, które
+    /// wskazuje ten strażnik (FW-316).
+    pub target: Target,
 }
 
 /// Stan łańcucha z kopii nagłówków w aurze i wpisów z dowodem z węzła Mirrorboards.
@@ -303,6 +311,7 @@ pub struct ProvenLedger<A, M> {
     service_identity: String,
     service_type: String,
     catalog_version: u64,
+    target: Target,
     /// Czy katalog aury miał już wpis typu w wersji strażnika: wpis nie znika ani się nie
     /// zmienia, więc po pierwszym dowodzie bramka go nie czyta.
     cataloged: AtomicBool,
@@ -347,8 +356,9 @@ enum Fetched {
     Root {
         anchor: Arc<Anchor>,
         state: GateState,
-        /// Przypięcie i wersja do zapadki.
-        marks: Marks,
+        bound: Bound,
+        /// Przypięcie, wersja i wiązanie do zapadki.
+        marks: Box<Marks>,
     },
     /// Aura dowodzi stanu, z którego korzeń nie służy (klient nieaktywny albo przypięcie, które
     /// strażnik odrzuca): ostatni korzeń przestaje służyć od razu, a nie z limitem wieku.
@@ -385,11 +395,12 @@ struct ReadContent {
     read: Result<Arc<Policies>, Unready>,
 }
 
-/// Przypięcie i wersja polityki, które odświeżenie udowodniło, do zapadki.
+/// Przypięcie, wersja polityki i wiązanie, które odświeżenie udowodniło, do zapadki.
 #[derive(Default)]
 struct Marks {
     pin: Option<(u64, PinMark)>,
     version: Option<VersionMark>,
+    binding: Option<(u64, BindingMark)>,
 }
 
 /// Migawka: korzeń z aury i bramka z tych samych wysokości, publikowane naraz.
@@ -433,6 +444,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             service_identity,
             service_type,
             catalog_version,
+            target,
         } = serving;
         // Wysokość nagłówka aury nie cofa się także po restarcie.
         let aura_height = ratchet.aura_height(&installation);
@@ -444,6 +456,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             service_identity,
             service_type,
             catalog_version,
+            target,
             cataloged: AtomicBool::new(false),
             ratchet,
             refresh,
@@ -497,35 +510,53 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         // Bieżący stan zmienia tylko to odświeżanie, a odświeżanie idzie jedno naraz: sprawdzenie
         // tutaj, zapis zapadki poza blokadą i publikacja niżej widzą ten sam stan.
         self.monotonic(&fetched)?;
-        let (pin, version) = match &fetched {
-            Fetched::Root { marks, .. } => (marks.pin.clone(), marks.version.clone()),
-            Fetched::Gone { .. } => (None, None),
+        let raised = match &fetched {
+            Fetched::Root { marks, .. } => Raised {
+                aura_height: fetched.aura_height(),
+                pin: marks.pin.clone(),
+                version: marks.version.clone(),
+                binding: marks.binding.clone(),
+            },
+            Fetched::Gone { aura_height, .. } => Raised {
+                aura_height: *aura_height,
+                ..Raised::default()
+            },
         };
+        let closes = self.closes(&fetched);
         let ratchet = Arc::clone(&self.ratchet);
         let installation = self.installation.clone();
-        let aura_height = fetched.aura_height();
-        let saved = tokio::task::spawn_blocking(move || {
-            ratchet.save(&installation, aura_height, pin, version)
-        })
-        .await
-        .map_err(|_| error("the write of the ratchet stopped"))
-        .and_then(|saved| saved.map_err(|failure| error(failure.to_string())));
+        let saved = tokio::task::spawn_blocking(move || ratchet.save(&installation, raised))
+            .await
+            .map_err(|_| error("the write of the ratchet stopped"))
+            .and_then(|saved| saved.map_err(|failure| error(failure.to_string())));
         if let Err(failure) = saved {
-            // Błąd zapisu tylko zamyka: udowodniony stan bez korzenia albo bramka niegotowa
-            // wchodzą i bez zapadki, a stan, który otwiera, czeka na zapis.
-            if matches!(
-                &fetched,
-                Fetched::Gone { .. }
-                    | Fetched::Root {
-                        state: GateState::Unready(_),
-                        ..
-                    }
-            ) {
+            // Błąd zapisu tylko zamyka: stan, który niczego nie otwiera, wchodzi i bez zapadki,
+            // a stan, który otwiera, czeka na zapis.
+            if closes {
                 let _ = self.publish(fetched);
             }
             return Err(failure);
         }
         self.publish(fetched)
+    }
+
+    /// Czy `fetched` tylko zamyka, więc wchodzi także bez zapisu zapadki: udowodniony stan bez
+    /// korzenia albo migawka, w której nic nie otwiera się na nowo. Otwiera bramka gotowa
+    /// i wiązanie z tym strażnikiem o liczniku innym niż w bieżącej migawce (nowa instancja
+    /// strażnika, FW-321), więc obie czekają na zapis (przegląd zagrożeń K18.6, 2).
+    fn closes(&self, fetched: &Fetched) -> bool {
+        let (state, bound) = match fetched {
+            Fetched::Gone { .. } => return true,
+            Fetched::Root { state, bound, .. } => (state, bound),
+        };
+        let current = self.current.lock().expect("the root lock is not poisoned");
+        let shown = current
+            .snapshot
+            .as_ref()
+            .ok()
+            .and_then(|snapshot| snapshot.gate.bound().ours());
+        let rebinds = bound.ours().is_some_and(|sequence| shown != Some(sequence));
+        !rebinds && (matches!(state, GateState::Unready(_)) || bound.ours().is_none())
     }
 
     /// Publikuje to, co odświeżenie przyjęło: migawkę z bramką albo stan bez korzenia.
@@ -542,18 +573,26 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 self.published.send_replace(None);
                 Err(error(reason))
             }
-            Fetched::Root { anchor, state, .. } => {
-                // Pierwsza migawka po okresie bez żywej migawki to zawsze zmiana.
+            Fetched::Root {
+                anchor,
+                state,
+                bound,
+                ..
+            } => {
+                // Pierwsza migawka po okresie bez żywej migawki to zawsze zmiana, a zmiana
+                // wiązania też (przegląd zagrożeń K18.6, 1).
                 let now = self.now();
                 let changed = current.snapshot.as_ref().map_or(true, |snapshot| {
-                    snapshot.anchor.expires.passed(now) || *snapshot.gate.state() != state
+                    snapshot.anchor.expires.passed(now)
+                        || *snapshot.gate.state() != state
+                        || snapshot.gate.bound() != bound
                 });
                 if changed {
                     current.epoch += 1;
                 }
                 current.aura_height = aura_height;
                 current.last_root = Some((anchor.client_id.clone(), anchor.height));
-                let gate = Arc::new(Gate::new(current.epoch, state));
+                let gate = Arc::new(Gate::new(current.epoch, state, bound));
                 self.published.send_replace(Some(Published {
                     gate: Arc::clone(&gate),
                     expires: anchor.expires.clone(),
@@ -660,25 +699,104 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         };
         let anchor = Arc::new(self.fresh(&header, pinned)?);
         let mut marks = Marks::default();
-        let state = match self.gate(&header, &anchor, &mut marks).await? {
+        let reader = Reader {
+            anchor: Arc::clone(&anchor),
+            mirrorboards: Arc::clone(&self.mirrorboards),
+            clock: Arc::clone(&self.clock),
+        };
+        let identity = reader.identity(&self.service_identity).await?;
+        // Wiązanie tylko z tożsamością usługi z tego samego korzenia: bez niej strażnik nie zna
+        // jej numeru ani bieżącego klucza, a dawne wiązanie nie obowiązuje.
+        let bound = match &identity {
+            Some(identity) => self.bound(&header, identity, &mut marks).await?,
+            None => Bound::Unchecked,
+        };
+        let state = match self.gate(&header, &anchor, identity, &mut marks).await? {
             Ok(ready) => GateState::Ready(ready),
             Err(unready) => GateState::Unready(unready),
         };
         Ok(Fetched::Root {
             anchor,
             state,
-            marks,
+            bound,
+            marks: Box::new(marks),
         })
     }
 
-    /// Bramka polityki usługi na korzeniu `anchor` z nagłówka aury `header`: tożsamość usługi
-    /// z Mirrorboards, przypięcie, głowa i treść z aury, zapadka. Zewnętrzny błąd to błąd węzła
-    /// albo dowodu; wewnętrzny to fakt udowodniony. `marks` dostaje to, co trzeba zapisać
-    /// w zapadce, także przy fakcie, który bramki nie otwiera.
+    /// Wiązanie usługi `identity` z najmem z dowodem z L−1 względem AppHash nagłówka aury
+    /// `header` (FW-316): sprawdzone zapadką, łańcuchem i bieżącym kluczem usługi, a potem
+    /// porównane z celem tego strażnika. Błąd to błąd węzła albo dowodu; każdy fakt udowodniony,
+    /// także wiązanie gdzie indziej albo jego brak, to [`Bound`]. `marks` dostaje wiązanie do
+    /// zapadki, gdy zapadka je przyjmuje.
+    async fn bound(
+        &self,
+        header: &Header,
+        identity: &Identity,
+        marks: &mut Marks,
+    ) -> Result<Bound, LedgerError> {
+        let height = below(header)?;
+        let service = identity.number;
+        let proven = self
+            .aura
+            .proven(catalog::STORE_KEY, &binding::key(service), height)
+            .await?;
+        let digest: [u8; 32] = Sha256::digest(&proven.value).into();
+        let app_hash = header.app_hash.clone();
+        let read =
+            tokio::task::spawn_blocking(move || binding::proven(&app_hash, service, &proven))
+                .await
+                .map_err(|_| error("the check of a proof stopped"))?;
+        let read = match read {
+            Ok(read) => read,
+            Err(BindingError::Proof(invalid)) => {
+                tracing::warn!(%invalid, height, "the aura node gave a binding its proof does not prove");
+                return Err(error(format!(
+                    "the aura node gave an invalid proof of the binding: {invalid}"
+                )));
+            }
+            Err(BindingError::Undecodable) => return Ok(Bound::Unreadable),
+        };
+        let mark = read.as_ref().map(|read| BindingMark {
+            sequence: read.sequence(),
+            digest,
+        });
+        if let Err(older) = self
+            .ratchet
+            .check_binding(&self.installation, service, mark.as_ref())
+        {
+            return Ok(older);
+        }
+        let (Some(read), Some(mark)) = (read, mark) else {
+            return Ok(Bound::Never);
+        };
+        let sequence = mark.sequence;
+        marks.binding = Some((service, mark));
+        let serving = match read.serving(&self.chain_id, &identity.key) {
+            Ok(serving) => serving,
+            Err(why) => return Ok(Bound::NotServing { sequence, why }),
+        };
+        let target = serving.target();
+        let what = if target.lease != self.target.lease {
+            "lease"
+        } else if target.manifest_service != self.target.manifest_service {
+            "manifest service"
+        } else if target.guard_config_hash != self.target.guard_config_hash {
+            "guard configuration"
+        } else {
+            return Ok(Bound::Ours { sequence });
+        };
+        Ok(Bound::Elsewhere { sequence, what })
+    }
+
+    /// Bramka polityki usługi `identity` (z tego samego korzenia; `None`, gdy jej nie ma) na
+    /// korzeniu `anchor` z nagłówka aury `header`: wpis katalogu, przypięcie, głowa i treść z aury, zapadka.
+    /// Zewnętrzny błąd to błąd węzła albo dowodu; wewnętrzny to fakt udowodniony. `marks` dostaje
+    /// to, co trzeba zapisać w zapadce, także przy fakcie, który bramki nie otwiera.
     async fn gate(
         &self,
         header: &Header,
-        anchor: &Arc<Anchor>,
+        anchor: &Anchor,
+        identity: Option<Identity>,
         marks: &mut Marks,
     ) -> Result<Result<Ready, Unready>, LedgerError> {
         // Wpis katalogu wersji, którą strażnik obsługuje (FW-311): bez niego nikt nie wie, co
@@ -697,12 +815,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 Err(unready) => return Ok(Err(unready)),
             }
         }
-        let reader = Reader {
-            anchor: Arc::clone(anchor),
-            mirrorboards: Arc::clone(&self.mirrorboards),
-            clock: Arc::clone(&self.clock),
-        };
-        let Some(identity) = reader.identity(&self.service_identity).await? else {
+        let Some(identity) = identity else {
             return Ok(Err(Unready::ServiceUnknown));
         };
         let service = Service {

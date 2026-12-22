@@ -1,19 +1,26 @@
-//! Stan łańcucha z bieżącego korzenia w aurze (FW-11, KP3) na prawdziwych dowodach magazynów
-//! Cosmos SDK: atrapa aury daje nagłówki i rekordy bieżącego korzenia ze stanów
-//! `aura-chain-sdk` (`testdata/mirrorlink/readers.json`), których korzeniem jest korzeń wektorów
-//! tożsamości `mirrorboards-chain-sdk` (`testdata/proof/vectors.json`), a atrapa węzła
-//! Mirrorboards wpisy z dowodami tych wektorów. Stany aury mają obok rekordu wpisy bramki polityki
-//! usługi `mania/echo` (7) z dowodami z tej samej wysokości.
+//! Stan łańcucha z bieżącego korzenia w aurze (FW-11, KP3) na dowodach w kształcie magazynów
+//! Cosmos SDK: atrapa aury bierze rekordy bieżącego korzenia i wpisy bramki polityki usługi
+//! `mania/echo` (7) ze stanów `aura-chain-sdk` (`testdata/mirrorlink/readers.json`), których
+//! korzeniem jest korzeń wektorów tożsamości `mirrorboards-chain-sdk`
+//! (`testdata/proof/vectors.json`), a atrapa węzła Mirrorboards daje wpisy z dowodami tych
+//! wektorów. Stany Go nie mają wiązań usług (K18.6), więc atrapa aury układa każdy stan od nowa
+//! w magazynach `aura_chain_testing::stores` z tymi samymi bajtami wpisów i wiązaniem, które
+//! ustawia test, i dowodzi ich względem korzenia tych magazynów w nagłówku; zgodność dowodów
+//! z węzłem trzymają wektory Go w `aura-chain-sdk`.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aura_chain_sdk::binding::{self, ManifestService, NotServing, Target};
+use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::mirrorlink;
+use aura_chain_sdk::proto::aura::catalog::v1::Binding;
 use aura_chain_sdk::{catalog, policy};
+use aura_chain_testing::stores::Stores;
 use aura_guard::clock::{Clock, GuardClock};
-use aura_guard::gate::{GateState, Unready};
+use aura_guard::gate::{Bound, GateState, Unready};
 use aura_guard::ledger::{
     Aura, AuraNode, Expiry, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards, ProvenLedger,
     Serving, Standing, View,
@@ -21,10 +28,12 @@ use aura_guard::ledger::{
 use aura_guard::ratchet::Ratchet;
 use aura_guard::state::StateDir;
 use aura_guard::trust::Header;
+use buffa::Message as _;
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{REVOCATIONS_PREFIX, identity_key, name_key, numbers_key};
 use mirrorboards_chain_sdk::proof::Op;
 use mirrorboards_chain_sdk::proof::Proven;
+use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
 use serde::Deserialize;
 
 const CHAIN_ID: &str = "mirrorboards-test";
@@ -84,25 +93,22 @@ fn case(name: &str) -> Case {
         .unwrap_or_else(|| panic!("no vector {name:?}"))
 }
 
-/// Stan aury: rekord bieżącego korzenia (albo jego brak) zatwierdzony na wysokości `height`,
-/// z dowodem; `app_hash` to AppHash nagłówka `height + 1`.
+/// Stan aury: rekord bieżącego korzenia (albo jego brak) zatwierdzony na wysokości `height`
+/// i wpisy bramki; dowody Go stanu atrapa układa od nowa ([`FakeAura::stores`]).
 #[derive(Deserialize, Clone)]
 struct State {
     name: String,
     height: i64,
-    app_hash: String,
     value: Option<String>,
-    ops: Vec<VectorOp>,
     entries: Vec<GateEntry>,
 }
 
-/// Wpis bramki stanu aury z dowodem.
+/// Wpis bramki stanu aury.
 #[derive(Deserialize, Clone)]
 struct GateEntry {
     store: String,
     key: String,
     value: Option<String>,
-    ops: Vec<VectorOp>,
 }
 
 #[derive(Deserialize)]
@@ -178,14 +184,72 @@ impl TestClock {
     }
 }
 
-/// Atrapa węzła aury: nagłówek `height + 1` stanu, który test wybiera, i wpis stanu z dowodem,
-/// tylko na wysokości stanu; liczy pytania o nagłówek, zapisuje pytania o wpisy i może
-/// odpowiadać z opóźnieniem.
+/// Najem komórki strażnika w testach.
+const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
+/// Usługa manifestu komórki strażnika w testach.
+const MANIFEST_SERVICE: &str = "echo";
+/// Skrót konfiguracji strażnika w testach.
+const CONFIG_HASH: [u8; 32] = [4; 32];
+
+/// Nazwa „magazynu” dla [`FakeAura::corrupt`]: sam wpis wiązania usługi 7.
+const BINDING: &str = "binding";
+
+/// Cel wiązania, które wskazuje strażnika testów.
+fn target() -> Target {
+    Target {
+        lease: Lease::parse(LEASE).unwrap(),
+        manifest_service: ManifestService::parse(MANIFEST_SERVICE).unwrap(),
+        guard_config_hash: CONFIG_HASH,
+    }
+}
+
+/// Klucz tożsamości `mania/echo` (7) z wektorów Mirrorboards.
+fn echo_key() -> Vec<u8> {
+    let value = proven(&case("identity by number")).value;
+    Identity::decode_from_slice(&value).unwrap().key
+}
+
+/// Bajty wpisu wiązania usługi 7 z licznikiem `sequence`, wskazującego `target` (`None` to
+/// odwołanie), podpisanego kluczem `key` z łańcucha `chain_id`.
+fn binding_of(sequence: u64, target: Option<&Target>, chain_id: &str, key: &[u8]) -> Vec<u8> {
+    let (lease, manifest_service, guard_config_hash) = target
+        .map(|target| {
+            (
+                target.lease.to_string(),
+                target.manifest_service.as_str().to_owned(),
+                target.guard_config_hash.to_vec(),
+            )
+        })
+        .unwrap_or_default();
+    Binding {
+        lease,
+        manifest_service,
+        guard_config_hash,
+        sequence,
+        mirrorboards_chain_id: chain_id.to_owned(),
+        client_id: "07-tendermint-0".to_owned(),
+        key: key.to_vec(),
+        min_identity_height: 1,
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+/// Wiązanie usługi 7 z licznikiem `sequence`, które wskazuje strażnika testów.
+fn ours(sequence: u64) -> Vec<u8> {
+    binding_of(sequence, Some(&target()), CHAIN_ID, &echo_key())
+}
+
+/// Atrapa węzła aury: nagłówek `height + 1` stanu, który test wybiera, z korzeniem magazynów
+/// stanu i wiązania testu, i wpis stanu z dowodem, tylko na wysokości stanu; liczy pytania
+/// o nagłówek, zapisuje pytania o wpisy i może odpowiadać z opóźnieniem.
 #[derive(Clone)]
 struct FakeAura(Arc<AuraState>);
 
 struct AuraState {
     state: Mutex<State>,
+    /// Bajty wpisu wiązania usługi 7 w każdym stanie; bez nich stan dowodzi braku wiązania.
+    binding: Mutex<Option<Vec<u8>>>,
     /// AppHash nagłówka, gdy test go podmienia.
     app_hash: Mutex<Option<Vec<u8>>>,
     /// Wysokość nagłówka, gdy test ją podmienia.
@@ -206,6 +270,7 @@ impl FakeAura {
     fn new(time: i64) -> Self {
         Self(Arc::new(AuraState {
             state: Mutex::new(state("current")),
+            binding: Mutex::new(None),
             app_hash: Mutex::new(None),
             height: Mutex::new(None),
             chain_id: Mutex::new(INSTALLATION.to_owned()),
@@ -221,6 +286,35 @@ impl FakeAura {
     /// Aura przechodzi do stanu `name`.
     fn to(&self, name: &str) {
         *self.0.state.lock().unwrap() = state(name);
+    }
+
+    /// Każdy stan aury ma pod kluczem wiązania usługi 7 bajty `binding` (`None`: brak wpisu).
+    fn bind(&self, binding: Option<Vec<u8>>) {
+        *self.0.binding.lock().unwrap() = binding;
+    }
+
+    /// Magazyny bieżącego stanu: rekord korzenia, wpisy bramki i wiązanie.
+    fn stores(&self) -> (State, Stores) {
+        let state = self.0.state.lock().unwrap().clone();
+        let mut stores = Stores::of([mirrorlink::STORE_KEY, catalog::STORE_KEY, policy::STORE_KEY]);
+        if let Some(value) = &state.value {
+            stores
+                .store(mirrorlink::STORE_KEY)
+                .insert(mirrorlink::current_root_key().to_vec(), unhex(value));
+        }
+        for entry in &state.entries {
+            if let Some(value) = &entry.value {
+                stores
+                    .store(&entry.store)
+                    .insert(unhex(&entry.key), unhex(value));
+            }
+        }
+        if let Some(value) = self.0.binding.lock().unwrap().clone() {
+            stores
+                .store(catalog::STORE_KEY)
+                .insert(binding::key(7).to_vec(), value);
+        }
+        (state, stores)
     }
 
     fn time(&self, time: i64) {
@@ -256,7 +350,7 @@ impl FakeAura {
     }
 
     /// Węzeł daje wpisy bramki magazynu `store` (albo, przy `None`, prawdziwe) z wartością,
-    /// której dowód nie dowodzi.
+    /// której dowód nie dowodzi; [`BINDING`] to sam wpis wiązania.
     fn corrupt(&self, store: Option<&str>) {
         *self.0.corrupt.lock().unwrap() = store.map(str::to_owned);
     }
@@ -267,7 +361,7 @@ impl Aura for FakeAura {
         self.0.headers.fetch_add(1, Ordering::SeqCst);
         let delay = *self.0.delay.lock().unwrap();
         tokio::time::sleep(delay).await;
-        let state = self.0.state.lock().unwrap().clone();
+        let (state, stores) = self.stores();
         Ok(Header {
             chain_id: self.0.chain_id.lock().unwrap().clone(),
             height: self
@@ -283,7 +377,7 @@ impl Aura for FakeAura {
                 .lock()
                 .unwrap()
                 .clone()
-                .unwrap_or_else(|| unhex(&state.app_hash)),
+                .unwrap_or_else(|| stores.root()),
         })
     }
 
@@ -293,34 +387,28 @@ impl Aura for FakeAura {
             .lock()
             .unwrap()
             .push((store.to_owned(), key.to_vec(), height));
-        let state = self.0.state.lock().unwrap().clone();
+        let (state, stores) = self.stores();
         // Węzeł zna tylko stan na wysokości stanu: zapytanie na innej nie ma odpowiedzi.
         if height != state.height {
             return Err(LedgerError(format!(
                 "the test aura has no state at height {height}"
             )));
         }
-        if store == mirrorlink::STORE_KEY && key == mirrorlink::current_root_key() {
-            return Ok(Proven {
-                value: state.value.as_deref().map(unhex).unwrap_or_default(),
-                ops: ops(&state.ops),
-            });
+        let mut proven = stores.proven(store, key);
+        let bound = store == catalog::STORE_KEY && key == binding::key(7);
+        let corrupt = match self.0.corrupt.lock().unwrap().as_deref() {
+            Some(BINDING) => bound,
+            Some(corrupt) => {
+                corrupt == store
+                    && !bound
+                    && !(store == mirrorlink::STORE_KEY && key == mirrorlink::current_root_key())
+            }
+            None => false,
+        };
+        if corrupt {
+            proven.value.push(0);
         }
-        state
-            .entries
-            .iter()
-            .find(|entry| entry.store == store && unhex(&entry.key) == key)
-            .map(|entry| {
-                let mut value = entry.value.as_deref().map(unhex).unwrap_or_default();
-                if self.0.corrupt.lock().unwrap().as_deref() == Some(store) {
-                    value.push(0);
-                }
-                Proven {
-                    value,
-                    ops: ops(&entry.ops),
-                }
-            })
-            .ok_or_else(|| LedgerError("the test aura has no such entry".to_owned()))
+        Ok(proven)
     }
 
     async fn policy_content(&self, id: u64, height: i64) -> Result<Proven, LedgerError> {
@@ -410,6 +498,7 @@ fn serving(service: &str) -> Serving {
         service_identity: service.to_owned(),
         service_type: "xboards.echo.v1.Echo".to_owned(),
         catalog_version: 1,
+        target: target(),
     }
 }
 
@@ -574,7 +663,9 @@ async fn an_entry_its_proof_does_not_prove_is_refused() {
 async fn a_current_root_its_aura_header_does_not_prove_is_refused() {
     // AppHash nagłówka innego stanu: dowód rekordu go nie dowodzi.
     let s = setup(Duration::from_secs(5));
-    s.aura.app_hash(unhex(&state("higher").app_hash));
+    let higher = FakeAura::new(0);
+    higher.to("higher");
+    s.aura.app_hash(higher.stores().1.root());
     refused(s.refresh().await, "invalid proof of the current root");
     refused(s.ledger.view().await, "no root from aura yet");
 
@@ -1246,6 +1337,7 @@ async fn a_ratchet_that_cannot_be_written_only_closes_the_gate() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.bind(Some(ours(1)));
     s.aura.to("pinned");
     s.refresh().await.unwrap();
     let pinned = gate_of(&s).await;
@@ -1286,4 +1378,245 @@ async fn the_ledger_publishes_each_snapshot_and_its_absence() {
     refused(s.refresh().await, "no active Mirrorboards client");
     assert!(published.has_changed().unwrap());
     assert!(published.borrow_and_update().is_none());
+}
+
+/// Wiązanie ostatniej migawki i epoka jej bramki.
+async fn bound_of(s: &Setup) -> (Bound, u64) {
+    let gate = s.ledger.view().await.unwrap().gate();
+    (gate.bound(), gate.epoch())
+}
+
+/// Wiązanie usługi z dowodem z wysokości korzenia (K18.6, FW-316): każdy fakt udowodniony daje
+/// [`Bound`] od razu, a zmiana wiązania podbija epokę bramki. Wiązanie wskazuje tego strażnika
+/// tylko z jego najmem, usługą manifestu i skrótem konfiguracji, z łańcucha strażnika i podpisane
+/// bieżącym kluczem usługi.
+#[tokio::test]
+async fn the_binding_of_the_service_is_read_with_its_proof() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("pinned");
+    s.refresh().await.unwrap();
+    assert_eq!(bound_of(&s).await, (Bound::Never, 1));
+    // Wiązanie czyta się z dowodem z wysokości stanu aury, jak przypięcie.
+    let height = state("pinned").height;
+    assert!(s.aura.asked().contains(&(
+        catalog::STORE_KEY.to_owned(),
+        binding::key(7).to_vec(),
+        height
+    )));
+
+    let key = echo_key();
+    let other = |change: fn(&mut Target)| {
+        let mut target = target();
+        change(&mut target);
+        target
+    };
+    let other_lease =
+        other(|target| target.lease = Lease::parse(&LEASE.replace("/1/1/1/", "/2/1/1/")).unwrap());
+    let other_service =
+        other(|target| target.manifest_service = ManifestService::parse("other").unwrap());
+    let other_config = other(|target| target.guard_config_hash = [5; 32]);
+    let mut other_key = key.clone();
+    other_key[1] ^= 1;
+    let cases = [
+        (ours(1), Bound::Ours { sequence: 1 }),
+        (
+            binding_of(2, Some(&other_lease), CHAIN_ID, &key),
+            Bound::Elsewhere {
+                sequence: 2,
+                what: "lease",
+            },
+        ),
+        (
+            binding_of(3, Some(&other_service), CHAIN_ID, &key),
+            Bound::Elsewhere {
+                sequence: 3,
+                what: "manifest service",
+            },
+        ),
+        (
+            binding_of(4, Some(&other_config), CHAIN_ID, &key),
+            Bound::Elsewhere {
+                sequence: 4,
+                what: "guard configuration",
+            },
+        ),
+        (
+            binding_of(5, None, CHAIN_ID, &key),
+            Bound::NotServing {
+                sequence: 5,
+                why: NotServing::Revoked,
+            },
+        ),
+        (
+            binding_of(6, Some(&target()), CHAIN_ID, &other_key),
+            Bound::NotServing {
+                sequence: 6,
+                why: NotServing::AnotherKey,
+            },
+        ),
+        (
+            binding_of(7, Some(&target()), "mirrorboards-other", &key),
+            Bound::NotServing {
+                sequence: 7,
+                why: NotServing::AnotherChain,
+            },
+        ),
+        (ours(8), Bound::Ours { sequence: 8 }),
+        (vec![0xff, 0xff], Bound::Unreadable),
+    ];
+    for (epoch, (value, bound)) in (2..).zip(cases) {
+        s.aura.bind(Some(value));
+        s.refresh().await.unwrap();
+        assert_eq!(bound_of(&s).await, (bound, epoch), "{bound}");
+        // Bramka polityki idzie obok, bez zmian.
+        ready(&gate_of(&s).await.0);
+    }
+
+    // Zapadka: niższy licznik, dowód braku i inna treść tego samego licznika po widzianym
+    // wiązaniu 8 to nie wiązanie gdzie indziej.
+    let mut conflicting = Binding::decode_from_slice(&ours(8)).unwrap();
+    conflicting.min_identity_height = 2;
+    for (value, bound) in [
+        (Some(ours(7)), Bound::Older { sequence: 7 }),
+        (None, Bound::Older { sequence: 0 }),
+        (
+            Some(conflicting.encode_to_vec()),
+            Bound::Conflicting { sequence: 8 },
+        ),
+        (Some(ours(8)), Bound::Ours { sequence: 8 }),
+    ] {
+        s.aura.bind(value);
+        s.refresh().await.unwrap();
+        assert_eq!(bound_of(&s).await.0, bound, "{bound}");
+    }
+}
+
+/// Bez tożsamości usługi strażnik nie ocenia wiązania i nie pyta o nie aury: dawne wiązanie nie
+/// obowiązuje (przegląd zagrożeń K18.6, 2).
+#[tokio::test]
+async fn without_the_identity_of_the_service_no_binding_is_checked() {
+    let s = setup(Duration::from_secs(5));
+    s.aura.bind(Some(ours(1)));
+    s.refresh().await.unwrap();
+    assert_eq!(bound_of(&s).await.0, Bound::Unchecked);
+    assert!(
+        s.aura
+            .asked()
+            .iter()
+            .all(|(_, key, _)| *key != binding::key(7)),
+        "{:?}",
+        s.aura.asked()
+    );
+}
+
+/// Wiązanie, którego dowód nie dowodzi, to błąd węzła, nie fakt: odświeżenie nie przechodzi,
+/// a ostatnia migawka żyje dalej do swojego końca.
+#[tokio::test]
+async fn a_binding_its_proof_does_not_prove_keeps_the_last_snapshot() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("pinned");
+    s.aura.bind(Some(ours(1)));
+    s.refresh().await.unwrap();
+    let last = bound_of(&s).await;
+
+    s.aura.bind(Some(ours(2)));
+    s.aura.corrupt(Some(BINDING));
+    refused(s.refresh().await, "invalid proof of the binding");
+    assert_eq!(bound_of(&s).await, last);
+    // Dowód obecności zamiast dowodu braku też.
+    s.aura.bind(None);
+    refused(s.refresh().await, "invalid proof of the binding");
+    assert_eq!(bound_of(&s).await, last);
+
+    s.aura.corrupt(None);
+    s.aura.bind(Some(ours(2)));
+    s.refresh().await.unwrap();
+    assert_eq!(bound_of(&s).await.0, Bound::Ours { sequence: 2 });
+}
+
+/// Zapadka wiązania trwa po restarcie: nowy strażnik na tym samym katalogu stanu nie przyjmuje
+/// niższego licznika.
+#[tokio::test]
+async fn the_binding_ratchet_holds_across_a_restart() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("pinned");
+    s.aura.bind(Some(ours(5)));
+    s.refresh().await.unwrap();
+    assert_eq!(bound_of(&s).await.0, Bound::Ours { sequence: 5 });
+    let Setup {
+        ledger,
+        clock,
+        state: dir,
+        ..
+    } = s;
+    drop(ledger);
+
+    let aura = FakeAura::new(clock.now() - SECOND);
+    aura.to("pinned version 2");
+    aura.bind(Some(ours(4)));
+    let restarted = ProvenLedger::new(
+        aura,
+        FakeMirrorboards::new(),
+        serving(ECHO),
+        ratchet(dir.path()),
+        REFRESH,
+        clock.clock(),
+    );
+    restarted.refresh_now().await.unwrap();
+    assert_eq!(
+        restarted.view().await.unwrap().gate().bound(),
+        Bound::Older { sequence: 4 }
+    );
+}
+
+/// Zapadka, której nie da się zapisać, nie wstrzymuje wiązania, które zamyka: wiązanie gdzie
+/// indziej wchodzi od razu, a nowe wiązanie z tym strażnikiem (nowa instancja) czeka na zapis
+/// (przegląd zagrożeń K18.6, 2).
+#[tokio::test]
+async fn a_ratchet_that_cannot_be_written_holds_back_only_a_new_binding_of_this_guard() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("pinned");
+    s.aura.bind(Some(ours(1)));
+    s.refresh().await.unwrap();
+    let first = bound_of(&s).await;
+    assert_eq!(first.0, Bound::Ours { sequence: 1 });
+
+    let permissions = |mode: u32| {
+        std::fs::set_permissions(s.state.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    permissions(0o500);
+    s.aura.bind(Some(ours(2)));
+    refused(s.refresh().await, "the ratchet");
+    assert_eq!(bound_of(&s).await, first);
+
+    let elsewhere = binding_of(
+        3,
+        Some(&Target {
+            lease: Lease::parse(&LEASE.replace("/1/1/1/", "/2/1/1/")).unwrap(),
+            ..target()
+        }),
+        CHAIN_ID,
+        &echo_key(),
+    );
+    s.aura.bind(Some(elsewhere));
+    refused(s.refresh().await, "the ratchet");
+    assert_eq!(
+        bound_of(&s).await.0,
+        Bound::Elsewhere {
+            sequence: 3,
+            what: "lease"
+        }
+    );
+    s.aura.bind(None);
+    refused(s.refresh().await, "the ratchet");
+    assert_eq!(bound_of(&s).await.0, Bound::Older { sequence: 0 });
+
+    s.aura.bind(Some(ours(4)));
+    refused(s.refresh().await, "the ratchet");
+    assert_eq!(bound_of(&s).await.0, Bound::Older { sequence: 0 });
+    permissions(0o700);
+    s.refresh().await.unwrap();
+    assert_eq!(bound_of(&s).await.0, Bound::Ours { sequence: 4 });
 }

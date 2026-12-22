@@ -29,6 +29,7 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use aura_chain_sdk::binding::Target;
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::HPKE_KEY_BYTES;
 use aura_chain_sdk::comet::HttpFetch;
@@ -236,8 +237,9 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         checkpoint,
         token_file,
         lease,
+        manifest_service,
         sender: _,
-        config_hash: _,
+        config_hash,
     } = config;
     let uri = |address: SocketAddr| -> http::Uri {
         format!("http://{address}")
@@ -277,6 +279,11 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
             service_identity: settings.service_identity.clone(),
             service_type: settings.service_type.clone(),
             catalog_version: settings.catalog_version,
+            target: Target {
+                lease: lease.clone(),
+                manifest_service,
+                guard_config_hash: config_hash,
+            },
         },
         ratchet,
         envelope.root_refresh.get(),

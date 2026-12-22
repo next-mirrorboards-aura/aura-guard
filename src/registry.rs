@@ -370,7 +370,7 @@ pub(crate) mod tests {
     use aura_policy::Policies;
 
     use super::*;
-    use crate::gate::{Gate, Ready, Unready};
+    use crate::gate::{Bound, Gate, Ready, Unready};
     use crate::ledger::Expiry;
 
     /// Kanoniczna polityka 1 przestrzeni 1 w wersji 1 z jedną regułą `rule`.
@@ -420,7 +420,7 @@ pub(crate) mod tests {
         .unwrap();
         let life = i128::try_from(life.as_nanos()).unwrap();
         Some(Published {
-            gate: Arc::new(Gate::new(epoch, state)),
+            gate: Arc::new(Gate::new(epoch, state, Bound::Ours { sequence: 1 })),
             expires: Expiry::new(now + life, now),
             clock: Arc::new(SystemTime::now),
         })

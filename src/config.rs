@@ -2,14 +2,17 @@
 //! obok koperty `korea_server`, którą czyta serwer. Kopert nie wolno uzupełniać zmiennymi, których
 //! strażnik nie zna: skrót podanych zmiennych wiąże pakiet sekretów
 //! (`aura_chain_sdk::cell::guard_config`), więc nieznana zmienna z przedrostkiem strażnika to
-//! odmowa startu (M3 przeglądu planu K17 S3). Najem komórki strażnik czyta z tej samej zmiennej
-//! co komórka (`AURA_CELL_LEASE`, koperta [`CellEnvelope`]), której nie obejmuje skrót: najem
-//! wiąże raport komórki i pakiet.
+//! odmowa startu (M3 przeglądu planu K17 S3). Najem komórki i usługę jej manifestu strażnik czyta
+//! z tych samych zmiennych co komórka (`AURA_CELL_LEASE` i `AURA_CELL_MANIFEST_SERVICE`, koperta
+//! [`CellEnvelope`]), których nie obejmuje skrót: najem wiąże raport komórki i pakiet, a oba
+//! porównuje strażnik z wiązaniem usługi na łańcuchu (FW-316, K18.6). Usługę manifestu wystawia
+//! operator z etykiety poda; strażnik ufa jej tak samo jak najmowi.
 
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 
+use aura_chain_sdk::binding::ManifestService;
 use aura_chain_sdk::cell::guard_config::{GUARD_CONFIG_PREFIXES, GuardConfig};
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::light::Checkpoint;
@@ -32,6 +35,8 @@ pub struct Config {
     pub token_file: PathBuf,
     /// Najem komórki strażnika.
     pub lease: Lease,
+    /// Usługa manifestu najmu, w której żyje komórka strażnika.
+    pub manifest_service: ManifestService,
     /// Jedyny nadawca sekretów, którego pakiet komórka przyjmuje.
     pub sender: SenderKey,
     /// Skrót jawnej konfiguracji strażnika (FW-306): podane zmienne kopert strażnika.
@@ -65,6 +70,8 @@ impl Config {
         let checkpoint = checkpoint(&guard)?;
         let lease =
             Lease::parse(&cell.lease).map_err(|error| format!("AURA_CELL_LEASE: {error}"))?;
+        let manifest_service = ManifestService::parse(&cell.manifest_service)
+            .map_err(|error| format!("AURA_CELL_MANIFEST_SERVICE: {error}"))?;
         let sender = sender(&guard)?;
         let config_hash = config_hash(variables)?;
         Ok(Self {
@@ -72,6 +79,7 @@ impl Config {
             checkpoint,
             token_file: caller.guard_token_file,
             lease,
+            manifest_service,
             sender,
             config_hash,
         })
@@ -148,12 +156,15 @@ pub struct GuardEnvelope {
     pub calls_per_identity: NonZeroU32,
 }
 
-/// Koperta komórki, z której strażnik bierze tylko najem.
+/// Koperta komórki, z której strażnik bierze tylko najem i usługę manifestu.
 #[derive(Debug, Clone, PartialEq, Eq, korea::Envelope)]
 #[envelope(kind = "aura_cell")]
 pub struct CellEnvelope {
     /// Najem komórki w formie `owner/dseq/gseq/oseq/provider`.
     pub lease: String,
+    /// Usługa manifestu najmu, w której żyje komórka (etykieta poda
+    /// `akash.network/manifest-service`); bez wartości domyślnej.
+    pub manifest_service: String,
 }
 
 /// Klucz nadawcy z koperty: 32 bajty szesnastkowo, punkt spoza małego podgrupowania.
@@ -494,6 +505,7 @@ mod tests {
             ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/aura-guard/token"),
             ("KOREA_SERVER_LISTEN", "127.0.0.1:8791"),
             ("AURA_CELL_LEASE", LEASE),
+            ("AURA_CELL_MANIFEST_SERVICE", "echo"),
             ("PATH", "/bin"),
         ]
     }
@@ -521,6 +533,7 @@ mod tests {
         assert_eq!(config.guard.service_identity, "mania/echo");
         assert_eq!(config.guard.epoch, 1);
         assert_eq!(config.lease.to_string(), LEASE);
+        assert_eq!(config.manifest_service.as_str(), "echo");
         assert_eq!(hex::encode(config.sender.to_bytes()), SENDER);
     }
 
@@ -533,6 +546,12 @@ mod tests {
         assert_eq!(hash, GuardConfig::from_pairs(pairs()).hash());
         assert_eq!(
             Config::read(&with("AURA_CELL_LEASE", OTHER_LEASE))
+                .unwrap()
+                .config_hash,
+            hash
+        );
+        assert_eq!(
+            Config::read(&with("AURA_CELL_MANIFEST_SERVICE", "other"))
                 .unwrap()
                 .config_hash,
             hash
@@ -571,6 +590,30 @@ mod tests {
         assert_eq!(Config::read(&with_raw("FOO")).unwrap().config_hash, hash);
         let error = Config::read(&with_raw("AURA_GUARD_CHAIN_TIMEOUT")).unwrap_err();
         assert!(error.contains("AURA_GUARD_CHAIN_TIMEOUT"), "{error}");
+    }
+
+    /// Usługa manifestu jest wymagana, bez wartości domyślnej, i ma kształt nazwy usługi manifestu
+    /// (`ManifestService::parse`); błąd nazywa zmienną.
+    #[test]
+    fn the_manifest_service_is_required_and_checked() {
+        let without = Variables::from_pairs(
+            pairs()
+                .into_iter()
+                .filter(|(name, _)| *name != "AURA_CELL_MANIFEST_SERVICE"),
+        );
+        let error = Config::read(&without).unwrap_err();
+        assert!(error.contains("AURA_CELL_MANIFEST_SERVICE"), "{error}");
+        for bad in ["", "Echo", "echo-", "1echo", "echo_service"] {
+            let error = Config::read(&with("AURA_CELL_MANIFEST_SERVICE", bad)).unwrap_err();
+            assert!(
+                error.contains("AURA_CELL_MANIFEST_SERVICE"),
+                "{bad:?}: {error}"
+            );
+        }
+        let long: &'static str = "e".repeat(64).leak();
+        assert!(Config::read(&with("AURA_CELL_MANIFEST_SERVICE", long)).is_err());
+        let longest: &'static str = "e".repeat(63).leak();
+        assert!(Config::read(&with("AURA_CELL_MANIFEST_SERVICE", longest)).is_ok());
     }
 
     /// Najem jest wymagany i ma kształt najmu; klucz nadawcy to 32 bajty szesnastkowo spoza

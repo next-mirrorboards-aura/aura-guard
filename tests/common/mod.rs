@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aura_guard::clock::GuardClock;
-use aura_guard::gate::{Gate, GateState, Ready};
+use aura_guard::gate::{Bound, Gate, GateState, Ready};
 use aura_guard::ledger::{Expiry, Ledger, LedgerError, Published, Standing, View};
 use aura_guard::stage::Stage;
 use aura_guard::{Guard, Settings};
@@ -96,6 +96,8 @@ pub struct FakeChain {
     root_expires: Mutex<Option<i128>>,
     standing: Mutex<Option<Standing>>,
     gate: Mutex<Option<GateState>>,
+    /// Wiązanie usługi, gdy test je ustawia; bez tego [`Bound::Ours`] z licznikiem 1.
+    bound: Mutex<Option<Bound>>,
     /// Zmiany bramki: epoka to 1 + ich liczba.
     changes: AtomicU64,
     published: tokio::sync::watch::Sender<Option<Published>>,
@@ -209,6 +211,13 @@ impl FakeChain {
         self.publish();
     }
 
+    /// Wiązanie usługi w migawkach jest `bound`, w nowej epoce.
+    pub fn bind(&self, bound: Bound) {
+        *self.bound.lock().unwrap() = Some(bound);
+        self.changes.fetch_add(1, Ordering::SeqCst);
+        self.publish();
+    }
+
     /// Migawki nie ma: aura udowodniła stan bez korzenia.
     pub fn gone(&self) {
         self.published.send_replace(None);
@@ -221,7 +230,16 @@ impl FakeChain {
             .unwrap()
             .clone()
             .unwrap_or_else(|| ready(2, ALLOW_ANYONE));
-        Arc::new(Gate::new(1 + self.changes.load(Ordering::SeqCst), state))
+        let bound = self
+            .bound
+            .lock()
+            .unwrap()
+            .unwrap_or(Bound::Ours { sequence: 1 });
+        Arc::new(Gate::new(
+            1 + self.changes.load(Ordering::SeqCst),
+            state,
+            bound,
+        ))
     }
 
     fn expiry(&self) -> Expiry {

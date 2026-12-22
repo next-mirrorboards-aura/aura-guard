@@ -606,6 +606,7 @@ async fn start_opens_the_state_directory_before_serving() {
             ("AURA_GUARD_SENDER", SENDER),
             ("AURA_GUARD_EPOCH", "1"),
             ("AURA_CELL_LEASE", LEASE),
+            ("AURA_CELL_MANIFEST_SERVICE", "echo"),
             (
                 "KOREA_CALLER_GUARD_TOKEN_FILE",
                 token_file.to_str().unwrap(),
