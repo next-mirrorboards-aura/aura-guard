@@ -80,8 +80,9 @@ pub enum Reason {
     /// Katalog aury nie ma wpisu typu usługi w wersji, którą strażnik obsługuje (FW-311).
     NoCatalogEntry,
     /// Wiązanie usługi nie wskazuje tego strażnika (FW-316, K18.6): strażnik odmawia przed
-    /// usługą, więc wywołanie się nie wykonało. Odmowa podaje licznik wiązania, które strażnik
-    /// widzi ([`BINDING_SEQUENCE_HEADER`]); dzwoniący nie ponawia sam.
+    /// usługą. Odmowa podaje licznik wiązania, które strażnik widzi ([`BINDING_SEQUENCE_HEADER`]).
+    /// TLS kończy się u providera, który mógłby podrobić tę odmowę po wykonaniu (FW-321), więc
+    /// dzwoniący nie bierze jej za dowód, że wywołanie się nie wykonało, i nie ponawia sam.
     Unbound,
     /// Strumień otwarty przed utratą wiązania albo przed zmianą instancji strażnika (K18.6):
     /// mógł już zrobić swoje, więc dzwoniący go nie powtarza w ciemno.
@@ -169,8 +170,8 @@ pub const CATALOG_VERSION_HEADER: &str = "aura-catalog-version";
 
 /// Nagłówek odmowy [`Reason::Unbound`]: licznik wiązania usługi, które strażnik widzi,
 /// dziesiętnie; 0, gdy nie widzi żadnego. Strażnik zdejmuje każdy nagłówek `aura-*` z odpowiedzi
-/// usługi, więc dzwoniący wierzy w „nie wykonało się” tylko z nim (jak przy
-/// [`CATALOG_VERSION_HEADER`]).
+/// usługi, więc sama usługa go nie poda; dzwoniący mówi z nim, czemu odmowa, ale skutek wywołania
+/// zostaje dla niego nieznany (jak przy [`CATALOG_VERSION_HEADER`]).
 pub const BINDING_SEQUENCE_HEADER: &str = "aura-binding-sequence";
 
 /// Nagłówek odmowy [`Reason::TimeOutsideWindow`]: czas strażnika w milisekundach od epoki Unix,
