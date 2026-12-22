@@ -246,6 +246,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
     };
     let state = StateDir::open(&envelope.state).map_err(|error| error.to_string())?;
     token_dir(&token_file, &envelope.state)?;
+    forget_token(&token_file)?;
     let ratchet = Arc::new(Ratchet::open(Arc::clone(&state)).map_err(|error| error.to_string())?);
     let settings = Settings {
         chain_id: envelope.chain_id,
@@ -587,6 +588,20 @@ fn token_dir(token_file: &Path, state: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Usuwa token `token_file` poprzedniego procesu strażnika, zanim ten zacznie czekać na sekrety.
+/// Restart samego strażnika nie przechodzi przez nadzorcę aura-cell, który czyści katalog przy
+/// starcie kontenera, a token, który wyciekł, działałby u usługi, dopóki nowy strażnik nie zapisze
+/// swojego. Plik tymczasowy zapisu usuwa sam zapis.
+fn forget_token(token_file: &Path) -> Result<(), String> {
+    match std::fs::remove_file(token_file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(format!(
+            "the token file {} of a former guard: {error}",
+            token_file.display()
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Stan odmowy na zawsze z powodem `reason`.
 fn refuse(stage: &watch::Sender<Stage>, reason: String) {
     // Powód zostaje w dzienniku i w stanie; dzwoniący dostaje tylko nazwę stanu (N2).
@@ -668,7 +683,24 @@ fn token() -> GuardToken {
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
-    use super::token_dir;
+    use super::{forget_token, token_dir};
+
+    #[test]
+    fn the_token_of_a_former_guard_is_gone_before_the_guard_awaits_its_secrets() {
+        let root = tempfile::tempdir().unwrap();
+        let token = root.path().join("token");
+        std::fs::write(&token, "a token that leaked").unwrap();
+        forget_token(&token).unwrap();
+        assert!(!token.exists());
+
+        // Bez tokenu nie ma czego usuwać.
+        forget_token(&token).unwrap();
+
+        // Katalog w miejscu tokenu to błąd, a nie cisza.
+        std::fs::create_dir(&token).unwrap();
+        let error = forget_token(&token).unwrap_err();
+        assert!(error.contains("former guard"), "{error}");
+    }
 
     #[test]
     fn the_token_lies_outside_the_state_in_a_directory_only_the_guard_writes() {
