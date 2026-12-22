@@ -309,7 +309,7 @@ i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
    do końca życia procesu; każde inne wiązanie to stan **bez wiązania** (`Unbound`, z licznikiem
    wiązania, które strażnik widzi). Bez wiązania strażnik odmawia wywołań `unbound`
    (`failed_precondition`, z licznikiem w nagłówku `aura-binding-sequence`, 0 bez wiązania;
-   wywołanie się nie wykonało), widok jest `unavailable`, sonda zdrowia nie jest gotowa, a dostawa
+   wywołanie się nie wykonało), widok odpowiada z licznikiem wiązania 0, sonda zdrowia nie jest gotowa, a dostawa
    dostaje `KeyHeld` bez dowodu trzymania klucza. Proces, klucz stanu, pamięć nonce, token i jego
    plik zostają; wiązanie z tym strażnikiem wraca do obsługi. Migawka bez życia nie zmienia stanu
    (odmawia ledger). Przy pierwszej obsłudze strażnik losuje 32-bajtowy token, zapisuje go
@@ -354,7 +354,9 @@ bramka albo dowód, że przypięcia nie ma; wtedy licznik 0) i `service_listens`
 `AURA_GUARD_UPSTREAM` przyjął połączenie przy ostatniej próbie. Strażnik próbuje sam co sekundę
 (`src/listens.rs`), nigdy na żądanie widoku. Widok nie jest uwierzytelniony: dzwoniący decyduje
 z niego tylko o czekaniu.
-Poza obsługą i bez żywego korzenia odpowiedź to Unavailable z powodem. Ciało pytania ma najwyżej
+Widok odpowiada w każdym stanie, gdy strażnik ma żywy korzeń; instancję i licznik wiązania podaje
+tylko w obsłudze, poza nią pustą instancję i licznik 0. Bez żywego korzenia odpowiedź to
+Unavailable z powodem. Ciało pytania ma najwyżej
 64 bajty.
 `x` czeka na ten widok po zapisie wpisu, zamiast zgadywać opóźnienie strażnika. Usługa za
 strażnikiem nie może mieć typu `aura.guard.v1.Guard`: koperta z takim typem nie wstaje.

@@ -98,6 +98,11 @@ struct Inner<L> {
 }
 
 impl<L: Ledger> Guard<L> {
+    /// Ustawienia, z którymi strażnik sprawdza wywołania.
+    pub fn settings(&self) -> &Settings {
+        &self.inner.settings
+    }
+
     /// Strażnik programu pod adresem `upstream` (h2c), z łańcuchem `ledger`, w stanie życia ze
     /// `stage` i z zegarem strażnika `clock` ([`crate::clock`]). Sam sprawdza co sekundę, czy
     /// program przyjmuje połączenie ([`crate::listens`]), dla widoku.
@@ -232,11 +237,11 @@ where
     }
 }
 
-/// Widok strażnika dla `aura.guard.v1.Guard`: poza [`Stage::Serving`] (także bez wiązania,
-/// [`Stage::Unbound`]) `unavailable` ze szczegółem stanu, tak jak przed pierwszym korzeniem.
-/// W obsłudze podaje instancję i licznik bieżącego wiązania, usługę, najem, przypięcie bramki
-/// i to, czy program słucha (K18.7 §3). Widok nie jest uwierzytelniony: dzwoniący bierze z niego
-/// tylko to, na co czeka.
+/// Widok strażnika dla `aura.guard.v1.Guard`: odpowiada zawsze, gdy strażnik ma żywy korzeń,
+/// w każdym stanie (także bez wiązania, [`Stage::Unbound`]); bez korzenia `unavailable` z powodem
+/// (K18.7 §3, kontrakt `ViewResponse`). Podaje usługę, najem, przypięcie bramki i to, czy program
+/// słucha; instancję i licznik wiązania tylko w [`Stage::Serving`], poza nim pustą instancję
+/// i licznik 0. Widok nie jest uwierzytelniony: dzwoniący bierze z niego tylko to, na co czeka.
 struct View<L> {
     ledger: Arc<L>,
     stage: tokio::sync::watch::Receiver<Stage>,
@@ -260,12 +265,8 @@ impl<L: Ledger> GuardService for View<L> {
         let (instance, binding_sequence) = match &*self.stage.borrow() {
             Stage::Serving {
                 instance, sequence, ..
-            } => (*instance, *sequence),
-            stage => {
-                return Err(ConnectError::unavailable(
-                    stage.refusal().expect("only serving has no refusal"),
-                ));
-            }
+            } => (instance.to_vec(), *sequence),
+            _ => (Vec::new(), 0),
         };
         let standing = self
             .ledger
@@ -278,7 +279,7 @@ impl<L: Ledger> GuardService for View<L> {
             mirrorboards_height: standing.mirrorboards_height,
             mirrorboards_time: standing.mirrorboards_time,
             catalog_version: self.catalog_version,
-            guard_instance: instance.to_vec(),
+            guard_instance: instance,
             service: standing.service,
             service_name: self.service_name.clone(),
             lease: self.lease.clone(),

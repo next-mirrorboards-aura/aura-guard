@@ -2268,10 +2268,11 @@ async fn a_snapshot_without_the_binding_of_the_call_refuses_before_the_stage_fol
     echo.stop().await;
 }
 
-/// Bez wiązania strażnik odmawia wywołań `unbound` z licznikiem wiązania, a widok jest
-/// `unavailable` z tym samym szczegółem, bez danych najmu (K18.6).
+/// Bez wiązania strażnik odmawia wywołań `unbound` z licznikiem wiązania (K18.6), a widok
+/// odpowiada, gdy strażnik ma korzeń: z najmem, usługą i przypięciem, ale bez instancji
+/// i z licznikiem wiązania 0 (K18.7 §3). Bez korzenia widok jest `unavailable`.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unbound_guard_refuses_calls_and_its_view() {
+async fn an_unbound_guard_refuses_calls_and_answers_its_view() {
     let chain = FakeChain::new();
     let echo = echo().await;
     let (_unbound, stage) = tokio::sync::watch::channel(aura_guard::stage::Stage::Unbound {
@@ -2304,11 +2305,39 @@ async fn an_unbound_guard_refuses_calls_and_its_view() {
     .await;
     let (code, message) = answer.connect_error();
     assert_eq!(code, "unavailable", "{message}");
-    assert!(
-        message.contains("the service is bound to another lease"),
-        "{message}"
+    assert!(message.contains("the test chain has no root"), "{message}");
+
+    chain.stand(Standing {
+        installation: INSTALLATION.to_owned(),
+        aura_height: 41,
+        chain_id: "mirrorboards-test".to_owned(),
+        mirrorboards_height: 17,
+        mirrorboards_time: 1,
+        service: 2,
+        pin_sequence: 3,
+        policy_ready: true,
+    });
+    let view = GuardClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(guarding.uri()).with_protocol(Protocol::Connect),
+    )
+    .view(ViewRequest::default())
+    .await
+    .unwrap()
+    .into_owned();
+    assert_eq!(
+        (
+            view.binding_sequence,
+            view.guard_instance.len(),
+            view.lease.as_str(),
+            view.service,
+            view.service_name.as_str(),
+            view.pin_sequence,
+            view.policy_ready,
+            view.mirrorboards_height,
+        ),
+        (0, 0, LEASE, 2, TARGET, 3, true, 17)
     );
-    assert!(!message.contains("binding 4"), "{message}");
     assert_eq!(chain.queries(), 0);
 
     guarding.stop().await;

@@ -3,7 +3,8 @@
 //!
 //! Wywołanie poza [`Stage::Serving`] nie dotyka usługi: w [`Stage::Unbound`] dostaje odmowę
 //! [`Reason::Unbound`] z licznikiem wiązania, a w każdym innym stanie
-//! [`Reason::NotServing`]; pytanie o widok strażnika dostaje `unavailable` z tym samym szczegółem.
+//! [`Reason::NotServing`]. Widok strażnika odpowiada w każdym stanie, gdy strażnik ma korzeń,
+//! z instancją i licznikiem wiązania tylko w [`Stage::Serving`] (K18.7 §3).
 //! Szczegół mówi tylko, który to stan ([`Stage::refusal`]): powód ([`Stage::reason`], np. ścieżki,
 //! błędy lekkiego klienta) idzie do dziennika i do komórki, nie do nieuwierzytelnionych dzwoniących.
 //! W [`Stage::Unbound`] i ten powód jest ogólny, bo komórka podaje go nadawcy sekretów

@@ -650,6 +650,8 @@ async fn start_opens_the_state_directory_before_serving() {
     let (_deliver, deliveries) = mpsc::channel(1);
     let started = life::start(config(&tokens.path().join("token")), deliveries).unwrap();
     assert!(matches!(*started.stage.borrow(), Stage::AwaitingSecrets));
+    // Strażnik sprawdza podpis wywołania najmem z `AURA_CELL_LEASE` (K18.7 §5).
+    assert_eq!(started.guard.settings().lease, LEASE);
     assert_eq!(
         (
             started.addressee.lease.to_string(),
