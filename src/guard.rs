@@ -884,6 +884,15 @@ mod tests {
             "application/grpc+proto",
             "application/grpc-web",
             "application/grpc-web+proto",
+            // Parametry po `;` nie robią z gRPC wywołania unarnego (przegląd kodu K18.6).
+            "application/grpc; charset=utf-8",
+            "application/grpc-web+proto; a=b",
+            "application/connect+json;charset=utf-8",
+            // Typ, którego strażnik nie zna, też.
+            "application/connect",
+            "application/grpcx",
+            "application/proto+x",
+            "",
         ] {
             assert!(
                 response::streams(&headers(&[("content-type", stream)])),
@@ -893,15 +902,15 @@ mod tests {
         for unary in [
             "application/proto",
             "application/json",
-            "application/connect",
-            "application/grpcx",
-            "",
+            "Application/JSON",
+            "application/json; charset=utf-8",
+            "application/proto ; a=b",
         ] {
             assert!(
                 !response::streams(&headers(&[("content-type", unary)])),
                 "{unary}"
             );
         }
-        assert!(!response::streams(&headers(&[])));
+        assert!(response::streams(&headers(&[])));
     }
 }

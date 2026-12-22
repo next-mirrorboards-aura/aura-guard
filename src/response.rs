@@ -47,14 +47,19 @@ pub(crate) enum Family {
     GrpcWeb,
 }
 
-/// Rodzina strumienia typu treści z `headers`; `None`, gdy to nie strumień, który strażnik umie
-/// zakończyć (wywołanie Connect bez strumienia, `application/grpc-web-text`, inny typ).
+/// Typ treści z `headers` bez parametrów (po `;`) i spacji, małymi literami, tak jak go widzi
+/// connectrpc; `None` bez nagłówka albo z nagłówkiem spoza ASCII.
+fn media_type(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let base = value.split(';').next().unwrap_or_default();
+    Some(base.trim().to_ascii_lowercase())
+}
+
+/// Rodzina strumienia typu treści z `headers` (bez parametrów, [`media_type`]); `None`, gdy to
+/// nie strumień, który strażnik umie zakończyć (wywołanie Connect bez strumienia,
+/// `application/grpc-web-text`, inny typ).
 pub(crate) fn family(headers: &HeaderMap) -> Option<Family> {
-    let value = headers
-        .get(header::CONTENT_TYPE)?
-        .to_str()
-        .ok()?
-        .to_ascii_lowercase();
+    let value = media_type(headers)?;
     let is = |base: &str| {
         value
             .strip_prefix(base)
@@ -72,15 +77,19 @@ pub(crate) fn family(headers: &HeaderMap) -> Option<Family> {
     }
 }
 
-/// Czy wywołanie o nagłówkach `headers` to strumień: każde, którego koniec strażnik umie
-/// rozpoznać z kopert ([`family`]), czyli strumień Connect, gRPC i gRPC-Web. W gRPC i gRPC-Web
-/// nagłówki nie mówią, czy metoda jest strumieniem, a strażnik nie czyta deskryptora usługi, więc
-/// unarne jest tylko wywołanie Connect bez strumienia (przegląd zagrożeń K18.6, 4). Ta sama
+/// Czy wywołanie o nagłówkach `headers` to strumień: każde poza wywołaniem Connect bez strumienia,
+/// czyli poza typem treści (bez parametrów, [`media_type`]) dokładnie `application/proto` albo
+/// `application/json`. W gRPC i gRPC-Web nagłówki nie mówią, czy metoda jest strumieniem,
+/// a strażnik nie czyta deskryptora usługi, więc unarne jest tylko to, co na pewno unarne
+/// (przegląd zagrożeń K18.6, 4); typ, którego strażnik nie zna, też jest strumieniem. Ta sama
 /// klasyfikacja wybiera limit otwarcia ([`crate::Settings::stream_timeout`]) albo całej akcji
 /// ([`crate::Settings::unary_timeout`]) i decyduje, co dzieje się z wywołaniem w toku przy utracie
 /// wiązania ([`crate::registry`]).
 pub(crate) fn streams(headers: &HeaderMap) -> bool {
-    family(headers).is_some()
+    !matches!(
+        media_type(headers).as_deref(),
+        Some("application/proto" | "application/json")
+    )
 }
 
 /// Jak strażnik zakończy odpowiedź o statusie `status` i nagłówkach `response` na wywołanie
@@ -654,6 +663,16 @@ mod tests {
             ("application/connect+json", Some(Family::Connect)),
             ("application/proto", None),
             ("application/json", None),
+            // Parametry po `;` odcina connectrpc, więc strażnik też (przegląd kodu K18.6).
+            ("application/grpc; charset=utf-8", Some(Family::Grpc)),
+            ("application/grpc+proto ;a=b", Some(Family::Grpc)),
+            ("application/grpc-web+proto; a=b", Some(Family::GrpcWeb)),
+            (
+                "application/connect+json; charset=utf-8",
+                Some(Family::Connect),
+            ),
+            ("application/grpc-web-text; a=b", None),
+            ("application/json; charset=utf-8", None),
         ] {
             assert_eq!(family(&content_type(value)), expected, "{value}");
         }
