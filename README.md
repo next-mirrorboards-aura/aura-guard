@@ -353,7 +353,11 @@ którego strażnik obsługuje, licznik przypięcia gotowej bramki polityki z `po
 bramka; odpięcie z dowodem, bo wpis zostaje z `policy` 0, wtedy licznik odpięcia; albo dowód, że
 wpisu nigdy nie było, wtedy licznik 0) i `service_listens`: czy program pod
 `AURA_GUARD_UPSTREAM` przyjął połączenie przy ostatniej próbie. Strażnik próbuje sam co sekundę
-(`src/listens.rs`), nigdy na żądanie widoku. Widok nie jest uwierzytelniony: dzwoniący decyduje
+(`src/listens.rs`), nigdy na żądanie widoku. Próba otwiera połączenie TCP i zamyka je bez
+prefacji HTTP/2. Program na serwerze korea (`connectrpc::axum::serve` w connectrpc 0.10) zapisuje
+takie zamknięcie tylko na poziomie `trace` („Connection ended with error”), więc przy zwykłym
+`KOREA_SERVER_LOG` (np. `info`) sonda nie pisze do dziennika usługi; widać ją dopiero przy `trace`,
+raz na sekundę. Widok nie jest uwierzytelniony: dzwoniący decyduje
 z niego tylko o czekaniu.
 Widok odpowiada w każdym stanie, gdy strażnik ma żywy korzeń; instancję i licznik wiązania podaje
 tylko w obsłudze i tylko wtedy, gdy ta sama migawka, która wpuszcza wywołania, wiąże usługę
