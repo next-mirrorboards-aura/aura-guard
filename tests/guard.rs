@@ -2147,7 +2147,7 @@ async fn a_gate_that_changes_while_the_service_thinks_ends_the_call_at_once() {
         let chain = chain.clone();
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            chain.gate(GateState::Unready(Unready::Unpinned));
+            chain.gate(GateState::Unready(Unready::Unpinned { sequence: 2 }));
         })
     };
     let started = std::time::Instant::now();
@@ -2173,7 +2173,7 @@ async fn an_open_stream_ends_when_the_gate_stops_letting_the_caller_in() {
     for (protocol, gate, code, reason) in [
         (
             Protocol::Connect,
-            GateState::Unready(Unready::Unpinned),
+            GateState::Unready(Unready::Unpinned { sequence: 2 }),
             ErrorCode::FailedPrecondition,
             "policy_unavailable",
         ),

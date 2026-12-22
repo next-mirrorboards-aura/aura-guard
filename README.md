@@ -350,7 +350,8 @@ korzenia. To jawne wysokości bez treści stanu, z pamięci strażnika: pytanie 
 Od K18.7 (§3) widok podaje też usługę (numer tożsamości z wpisu o nazwie z koperty, przeczytany
 z dowodem na tym korzeniu, i jej nazwę), najem (`AURA_CELL_LEASE`), licznik wiązania, według
 którego strażnik obsługuje, licznik przypięcia gotowej bramki polityki z `policy_ready` (gotowa
-bramka albo dowód, że przypięcia nie ma; wtedy licznik 0) i `service_listens`: czy program pod
+bramka; odpięcie z dowodem, bo wpis zostaje z `policy` 0, wtedy licznik odpięcia; albo dowód, że
+wpisu nigdy nie było, wtedy licznik 0) i `service_listens`: czy program pod
 `AURA_GUARD_UPSTREAM` przyjął połączenie przy ostatniej próbie. Strażnik próbuje sam co sekundę
 (`src/listens.rs`), nigdy na żądanie widoku. Widok nie jest uwierzytelniony: dzwoniący decyduje
 z niego tylko o czekaniu.

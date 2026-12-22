@@ -923,8 +923,11 @@ mod tests {
     impl Answer {
         /// Bramka przestaje wpuszczać: odpięcie i ponowna ocena.
         fn unpin(&self) {
-            self.published
-                .send_replace(published(2, GateState::Unready(Unready::Unpinned), LONG));
+            self.published.send_replace(published(
+                2,
+                GateState::Unready(Unready::Unpinned { sequence: 2 }),
+                LONG,
+            ));
             self.registry.review();
         }
 
@@ -955,7 +958,7 @@ mod tests {
     fn connect_end() -> Bytes {
         crate::refusal::Refusal::new(
             crate::refusal::Reason::PolicyUnavailable,
-            Unready::Unpinned.to_string(),
+            Unready::Unpinned { sequence: 2 }.to_string(),
         )
         .connect_end()
     }
@@ -1168,7 +1171,11 @@ mod tests {
     }
 
     fn unpinned() -> Option<Published> {
-        published(2, GateState::Unready(Unready::Unpinned), LONG)
+        published(
+            2,
+            GateState::Unready(Unready::Unpinned { sequence: 2 }),
+            LONG,
+        )
     }
 
     /// Po werdykcie strażnik kończy bieżącą wiadomość, nie przekazuje następnej i dopisuje koniec;
@@ -1363,7 +1370,11 @@ mod tests {
         let header = held.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(header, Bytes::from_static(&[0, 0, 0, 0, 3]));
 
-        published_sender.send_replace(published(2, GateState::Unready(Unready::Unpinned), LONG));
+        published_sender.send_replace(published(
+            2,
+            GateState::Unready(Unready::Unpinned { sequence: 2 }),
+            LONG,
+        ));
         registry.review();
         tokio::time::sleep(DRAIN_TIME / 2).await;
         assert!(quota.take(7, 1).is_err(), "the drain is still open");
@@ -1453,7 +1464,7 @@ mod tests {
                 during: Some(Box::new(move || {
                     published_sender.send_replace(published(
                         2,
-                        GateState::Unready(Unready::Unpinned),
+                        GateState::Unready(Unready::Unpinned { sequence: 2 }),
                         LONG,
                     ));
                     reviewed.review();

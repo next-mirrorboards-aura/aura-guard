@@ -1007,7 +1007,9 @@ async fn an_unbound_guard_never_refuses_for_good() {
     world
         .until(|stage| matches!(stage, Stage::Unbound { sequence: 0, .. }))
         .await;
-    world.chain.gate(GateState::Unready(Unready::Unpinned));
+    world
+        .chain
+        .gate(GateState::Unready(Unready::Unpinned { sequence: 2 }));
     unbound(&world, instance, 0).await;
     assert!(!matches!(*world.stage.borrow(), Stage::Refusing { .. }));
 }

@@ -185,11 +185,13 @@ pub struct Standing {
 }
 
 /// Licznik przypięcia i gotowość bramki polityki w stanie `state` dla widoku (K18.7 §3): gotowa
-/// bramka podaje licznik swojego przypięcia, a udowodniony brak przypięcia to bramka gotowa bez
-/// przypięcia (licznik 0). Każdy inny stan to bramka niegotowa.
+/// bramka podaje licznik swojego przypięcia, odpięcie z dowodem to bramka gotowa z licznikiem
+/// odpięcia (wpis zostaje z `policy` 0), a udowodniony brak wpisu to bramka gotowa z licznikiem 0.
+/// Każdy inny stan to bramka niegotowa.
 pub fn policy_of(state: &GateState) -> (u64, bool) {
     match state {
         GateState::Ready(ready) => (ready.pin_sequence, true),
+        GateState::Unready(Unready::Unpinned { sequence }) => (*sequence, true),
         GateState::Unready(Unready::NotPinned) => (0, true),
         GateState::Unready(_) => (0, false),
     }

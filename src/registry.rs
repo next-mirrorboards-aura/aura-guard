@@ -564,7 +564,11 @@ pub(crate) mod tests {
         other.service = 6;
         assert_eq!(refused(other), Reason::ChainUnavailable);
 
-        sender.send_replace(published(4, GateState::Unready(Unready::Unpinned), LONG));
+        sender.send_replace(published(
+            4,
+            GateState::Unready(Unready::Unpinned { sequence: 2 }),
+            LONG,
+        ));
         assert_eq!(refused(judged(3, 100, 99)), Reason::PolicyUnavailable);
         sender.send_replace(published(4, ready(ALLOW_ANYONE), Duration::ZERO));
         assert_eq!(refused(judged(4, 7, 5)), Reason::ChainUnavailable);
@@ -597,7 +601,11 @@ pub(crate) mod tests {
         registry.review();
         assert_eq!(verdict(&late), None);
         // ...a nowa już tak; werdykt raz dany się nie zmienia.
-        sender.send_replace(published(3, GateState::Unready(Unready::Unpinned), LONG));
+        sender.send_replace(published(
+            3,
+            GateState::Unready(Unready::Unpinned { sequence: 2 }),
+            LONG,
+        ));
         registry.review();
         assert_eq!(
             (verdict(&member), verdict(&other), verdict(&late)),
@@ -637,7 +645,11 @@ pub(crate) mod tests {
             "no verdict, nothing released"
         );
 
-        sender.send_replace(published(2, GateState::Unready(Unready::Unpinned), LONG));
+        sender.send_replace(published(
+            2,
+            GateState::Unready(Unready::Unpinned { sequence: 2 }),
+            LONG,
+        ));
         registry.review();
         tokio::time::sleep(after / 2).await;
         assert_eq!(reaped.load(Ordering::SeqCst), 0, "not before its time");

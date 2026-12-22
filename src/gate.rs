@@ -93,9 +93,13 @@ pub enum Unready {
     /// Usługa nigdy nie przypięła polityki.
     #[error("the service pins no policy")]
     NotPinned,
-    /// Usługa odpięła politykę.
+    /// Usługa odpięła politykę: wpis przypięcia z `policy` 0 zostaje, a jego licznik przypięć
+    /// i odpięć (`sequence`, od 1) to licznik odpięcia.
     #[error("the service unpinned its policy")]
-    Unpinned,
+    Unpinned {
+        /// `sequence` wpisu przypięcia z odpięciem.
+        sequence: u64,
+    },
     /// Udowodnione bajty przypięcia nie są przypięciem.
     #[error("aura holds a pin of the service that does not decode")]
     UnreadablePin,
@@ -296,7 +300,9 @@ pub(crate) fn pinned_policy(
         return Err(Unready::PinOfAnotherKey);
     }
     if pin.policy == 0 {
-        return Err(Unready::Unpinned);
+        return Err(Unready::Unpinned {
+            sequence: pin.sequence,
+        });
     }
     Ok(pin.policy)
 }
@@ -497,7 +503,7 @@ mod tests {
             |pin: &Pin, chain: &str, client: &str| pinned_policy(pin, &service(), chain, client);
         assert_eq!(
             at(&pin(0, 2), "mirrorboards-test", "07-tendermint-0"),
-            Err(Unready::Unpinned)
+            Err(Unready::Unpinned { sequence: 2 })
         );
         assert_eq!(
             at(&pin(4, 1), "mirrorboards-other", "07-tendermint-0"),

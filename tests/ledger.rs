@@ -1163,7 +1163,7 @@ async fn the_gate_follows_the_pin_head_and_content_of_the_service() {
     );
 
     for (name, unready, epoch) in [
-        ("unpinned", Unready::Unpinned, 5),
+        ("unpinned", Unready::Unpinned { sequence: 3 }, 5),
         ("pinned with another key", Unready::PinOfAnotherKey, 6),
         ("older pin", Unready::OlderPin, 7),
         ("content of another hash", Unready::ContentOfAnotherHash, 8),
@@ -1357,7 +1357,10 @@ async fn a_ratchet_that_cannot_be_written_only_closes_the_gate() {
     // Odpięcie zamyka: wchodzi bez zapisu.
     s.aura.to("unpinned");
     refused(s.refresh().await, "the ratchet");
-    assert_eq!(gate_of(&s).await.0, GateState::Unready(Unready::Unpinned));
+    assert_eq!(
+        gate_of(&s).await.0,
+        GateState::Unready(Unready::Unpinned { sequence: 3 })
+    );
     permissions(0o700);
 }
 
@@ -1645,7 +1648,10 @@ async fn a_closing_gate_with_a_new_binding_enters_without_the_ratchet() {
     s.aura.bind(Some(ours(7)));
     s.aura.to("unpinned");
     refused(s.refresh().await, "the ratchet");
-    assert_eq!(gate_of(&s).await.0, GateState::Unready(Unready::Unpinned));
+    assert_eq!(
+        gate_of(&s).await.0,
+        GateState::Unready(Unready::Unpinned { sequence: 3 })
+    );
     assert_eq!(bound_of(&s).await.0, Bound::Ours { sequence: 5 });
 
     permissions(0o700);
@@ -1654,8 +1660,9 @@ async fn a_closing_gate_with_a_new_binding_enters_without_the_ratchet() {
 }
 
 /// Usługa, przypięcie i gotowość bramki polityki dla widoku (K18.7 §3): numer tożsamości usługi
-/// z tego korzenia, licznik przypięcia gotowej bramki, a udowodniony brak przypięcia to bramka
-/// gotowa z licznikiem 0. Odpięcie i każdy inny stan niegotowy to bramka niegotowa.
+/// z tego korzenia, licznik przypięcia gotowej bramki, odpięcie z dowodem to bramka gotowa
+/// z licznikiem odpięcia, a udowodniony brak wpisu to bramka gotowa z licznikiem 0. Każdy inny
+/// stan niegotowy to bramka niegotowa.
 #[tokio::test]
 async fn the_standing_tells_the_service_and_its_pin() {
     let s = setup_for(Duration::from_secs(5), ECHO);
@@ -1677,9 +1684,12 @@ async fn the_standing_tells_the_service_and_its_pin() {
     let repinned = ready(&gate_of(&s).await.0).pin_sequence;
     assert!(repinned > 1);
     assert_eq!(facts(&s), (7, repinned, true));
+    // Odpięcie zostawia wpis z `policy` 0 i podbitym licznikiem: bramka jest gotowa z licznikiem
+    // odpięcia, nie jak brak wpisu.
     s.aura.to("unpinned");
     s.refresh().await.unwrap();
-    assert_eq!(facts(&s), (7, 0, false));
+    assert_eq!(facts(&s), (7, 3, true));
+    assert!(3 > repinned);
 
     let absent = setup(Duration::from_secs(5));
     absent.refresh().await.unwrap();
