@@ -137,6 +137,14 @@ pub enum Unready {
         "the content of the pinned policy names another policy, owner or version than its entry"
     )]
     ContentOfAnotherEntry,
+    /// Katalog aury nie ma wpisu typu usługi w wersji, którą strażnik obsługuje (FW-311).
+    #[error("the catalog of aura has no entry of the type and version the guard serves")]
+    NoCatalogEntry,
+    /// Udowodnione bajty spod klucza wpisu katalogu nie są wpisem tego typu i tej wersji.
+    #[error(
+        "aura holds a catalog entry of the type and version the guard serves that does not decode"
+    )]
+    UnreadableCatalogEntry,
 }
 
 /// Fakty o tożsamości usługi z łańcucha, których potrzebuje bramka.
@@ -158,6 +166,15 @@ impl Service<'_> {
             owner => Ok(owner),
         }
     }
+}
+
+/// Wpis katalogu typu `type` w wersji `version` z udowodnionych bajtów: `None` to dowiedziony
+/// brak wpisu.
+pub(crate) fn read_entry(bytes: Option<&[u8]>, r#type: &str, version: u64) -> Result<(), Unready> {
+    let bytes = bytes.ok_or(Unready::NoCatalogEntry)?;
+    aura_chain_sdk::catalog::decode_entry(bytes, r#type, version)
+        .map(drop)
+        .ok_or(Unready::UnreadableCatalogEntry)
 }
 
 /// Przypięcie z udowodnionych bajtów: `None` to dowiedziony brak wpisu.

@@ -5,7 +5,8 @@
 //! przydział żywych wpisów; pełny odmawia tylko jej, zamiast zapominać jej żywe wpisy (fail
 //! closed), a inne tożsamości tego nie odczuwają. Wpisy po terminie wypadają po drodze: każdy
 //! zapis zdejmuje z kolejki wygasania tylko to, co już wygasło, więc żaden zapis nie przegląda
-//! całej pamięci. Restart strażnika zapomina wszystko; powtórkę ogranicza wtedy samo okno.
+//! całej pamięci. Restart strażnika zapomina wszystko; powtórki nie przepuszcza wtedy instancja
+//! strażnika w podpisie (FW-321): nowy proces ma nową.
 //! Wzorzec: aura-kbs 4cb6c93 `crates/aura-kbs-service/src/replay.rs`, napisany od nowa.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -35,7 +36,7 @@ pub struct Nonces {
     per_identity: usize,
     live: HashMap<u64, HashSet<Nonce>>,
     /// Kolejka wygasania: (koniec okna, tożsamość, nonce), od najwcześniejszego.
-    expiry: BTreeSet<(i128, u64, Nonce)>,
+    expiry: BTreeSet<(u64, u64, Nonce)>,
 }
 
 impl Nonces {
@@ -48,14 +49,15 @@ impl Nonces {
         }
     }
 
-    /// Zapisuje nonce tożsamości `identity` do chwili `expires` włącznie (nanosekundy od
-    /// epoki), w chwili `now`.
+    /// Zapisuje nonce tożsamości `identity` do chwili `expires` włącznie, w chwili `now`; obie
+    /// w milisekundach od epoki Unix, w tej samej jednostce co czas podpisu wywołania (M3
+    /// przeglądu planu dodatku 2).
     pub fn remember(
         &mut self,
         identity: u64,
         nonce: &Nonce,
-        expires: i128,
-        now: i128,
+        expires: u64,
+        now: u64,
     ) -> Result<(), NonceError> {
         self.forget_expired(now);
 
@@ -76,7 +78,7 @@ impl Nonces {
     }
 
     /// Czy tożsamość `identity` użyła nonce w żywym oknie w chwili `now`; niczego nie zapisuje.
-    pub fn used(&mut self, identity: u64, nonce: &Nonce, now: i128) -> bool {
+    pub fn used(&mut self, identity: u64, nonce: &Nonce, now: u64) -> bool {
         self.forget_expired(now);
         self.live
             .get(&identity)
@@ -84,7 +86,7 @@ impl Nonces {
     }
 
     /// Zapomina wpisy, których okno skończyło się przed `now`.
-    fn forget_expired(&mut self, now: i128) {
+    fn forget_expired(&mut self, now: u64) {
         while let Some(&(until, identity, nonce)) = self.expiry.first() {
             if until >= now {
                 break;

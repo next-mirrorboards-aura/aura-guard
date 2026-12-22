@@ -449,14 +449,14 @@ async fn the_call_signature_must_cover_this_call() {
         ),
         (
             Signature {
-                time: at(now().seconds - call::WINDOW_SECONDS - 5),
+                time_ms: now_ms() - call::PAST_MS - 5_000,
                 ..Signature::new()
             },
             "time_outside_window",
         ),
         (
             Signature {
-                time: at(now().seconds + call::WINDOW_SECONDS + 5),
+                time_ms: now_ms() + call::FUTURE_MS + 5_000,
                 ..Signature::new()
             },
             "time_outside_window",
@@ -762,7 +762,7 @@ async fn the_guard_refuses_before_it_reads_the_body_or_asks_the_chain() {
         ),
         (
             Signature {
-                time: at(now().seconds - call::WINDOW_SECONDS - 5),
+                time_ms: now_ms() - call::PAST_MS - 5_000,
                 ..Signature::new()
             }
             .header(SAY, &delegation, BODY),
@@ -832,17 +832,8 @@ async fn a_call_whose_window_ends_while_its_body_arrives_is_refused() {
     let delegation = delegation();
 
     // Podpis z chwili, w której do końca okna zostaje 300 ms; ciało dochodzi po 800 ms.
-    let since = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap();
-    let signed_at = since - std::time::Duration::from_secs(call::WINDOW_SECONDS as u64)
-        + std::time::Duration::from_millis(300);
     let signature = Signature {
-        time: buffa_types::google::protobuf::Timestamp {
-            seconds: signed_at.as_secs() as i64,
-            nanos: signed_at.subsec_nanos() as i32,
-            ..Default::default()
-        },
+        time_ms: now_ms() - call::PAST_MS + 300,
         ..Signature::new()
     };
     let headers = vec![
@@ -859,6 +850,98 @@ async fn a_call_whose_window_ends_while_its_body_arrives_is_refused() {
     )
     .await;
     refused(&answer, "unauthenticated", "time_outside_window");
+    // Odmowa czasu podaje czas strażnika w milisekundach: dzwoniący wie, o ile rozjechał się
+    // jego zegar.
+    let guard_time: u64 = answer.headers["aura-guard-time"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(guard_time >= signature.time_ms + call::PAST_MS);
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
+/// Wywołanie podpisane dla innej instancji strażnika albo innej wersji katalogu odpada przed
+/// łańcuchem jedną odmową `other_guard` z wersją, którą strażnik obsługuje (FW-311, FW-321);
+/// podpisane dla innego typu usługi to inny cel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_signed_for_another_run_of_the_guard_is_refused_before_the_chain() {
+    let (chain, echo, guard) = pair().await;
+    let delegation = delegation();
+    let header = ("aura-delegation", call::encode_header(&delegation));
+    for signature in [
+        Signature {
+            instance: [0; call::INSTANCE_LENGTH],
+            ..Signature::new()
+        },
+        Signature {
+            instance: [0xa6; call::INSTANCE_LENGTH],
+            ..Signature::new()
+        },
+        Signature {
+            catalog_version: CATALOG_VERSION + 1,
+            ..Signature::new()
+        },
+    ] {
+        let answer = say_raw(
+            &guard,
+            BODY,
+            &[
+                header.clone(),
+                ("aura-signature", signature.header(SAY, &delegation, BODY)),
+            ],
+        )
+        .await;
+        refused(&answer, "failed_precondition", "other_guard");
+        assert!(
+            answer
+                .connect_error()
+                .1
+                .contains("serves version 1 of xboards.echo.v1.Echo"),
+            "{}",
+            answer.connect_error().1
+        );
+        assert_eq!(answer.headers["aura-catalog-version"], "1");
+        assert_eq!(answer.headers.get("aura-guard-instance"), None);
+    }
+    let other_type = Signature {
+        service_type: "xboards.echo.v1.Other".to_owned(),
+        method: Some("/xboards.echo.v1.Other/Say".to_owned()),
+        ..Signature::new()
+    };
+    let answer = say_raw(
+        &guard,
+        BODY,
+        &[
+            header.clone(),
+            ("aura-signature", other_type.header(SAY, &delegation, BODY)),
+        ],
+    )
+    .await;
+    refused(&answer, "permission_denied", "target_not_here");
+    assert_eq!(chain.queries(), 0);
+
+    // Ta sama instancja i wersja: wywołanie przechodzi.
+    let answer = say_raw(
+        &guard,
+        BODY,
+        &[
+            header,
+            (
+                "aura-signature",
+                Signature::new().header(SAY, &delegation, BODY),
+            ),
+        ],
+    )
+    .await;
+    assert_eq!(
+        answer.status,
+        http::StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
 
     guard.stop().await;
     echo.stop().await;

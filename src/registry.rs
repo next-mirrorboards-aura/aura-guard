@@ -442,7 +442,7 @@ pub(crate) mod tests {
     /// Stan obsługi strażnika, bez nadawcy.
     pub(crate) fn serving() -> watch::Receiver<Stage> {
         watch::channel(Stage::Serving {
-            since: SystemTime::UNIX_EPOCH,
+            instance: [0; 16],
             token: korea::caller::GuardToken::from_bytes(&[7; 32]),
         })
         .1
@@ -627,7 +627,7 @@ pub(crate) mod tests {
         assert_eq!(refused.reason(), Reason::NotServing);
 
         stage.send_replace(Stage::Serving {
-            since: SystemTime::UNIX_EPOCH,
+            instance: [0; 16],
             token: korea::caller::GuardToken::from_bytes(&[7; 32]),
         });
         let reviewing = tokio::spawn(Arc::clone(&registry).keep_reviewing());

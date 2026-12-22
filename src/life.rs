@@ -32,6 +32,7 @@ use aura_chain_sdk::cell::report_data::HPKE_KEY_BYTES;
 use aura_chain_sdk::comet::HttpFetch;
 use aura_chain_sdk::secrets::{DeliveredKey, SenderKey};
 use korea::caller::GuardToken;
+use mirrorboards_chain_sdk::call::INSTANCE_LENGTH;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::clock::{Clock, GuardClock};
@@ -248,6 +249,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         chain_id: envelope.chain_id,
         installation: envelope.installation,
         service_type: envelope.service_type,
+        catalog_version: envelope.catalog_version,
         service_identity: envelope.service_identity,
         nonces_per_identity: nonces::PER_IDENTITY,
         chain_timeout: envelope.chain_timeout.get(),
@@ -270,6 +272,8 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
             chain_id: settings.chain_id.clone(),
             installation: settings.installation.clone(),
             service_identity: settings.service_identity.clone(),
+            service_type: settings.service_type.clone(),
+            catalog_version: settings.catalog_version,
         },
         ratchet,
         envelope.root_refresh.get(),
@@ -498,7 +502,7 @@ pub async fn live<S: Start>(
         match written {
             Ok(Ok(())) => {
                 stage.send_replace(Stage::Serving {
-                    since: clock.now(),
+                    instance: instance(),
                     token,
                 });
                 tracing::info!("the guard serves");
@@ -635,6 +639,13 @@ fn accept(
         StateKey::from_array(&delivered.key),
         StateKey::from_array(&delivered.key),
     ))
+}
+
+/// Nowa instancja strażnika (FW-321): 16 losowych bajtów.
+fn instance() -> [u8; INSTANCE_LENGTH] {
+    let mut bytes = [0; INSTANCE_LENGTH];
+    getrandom::fill(&mut bytes).expect("the system has randomness");
+    bytes
 }
 
 /// Nowy token strażnika: 32 losowe bajty.

@@ -133,6 +133,7 @@ impl<L: Ledger> Guard<L> {
         let view = ConnectRpcService::new(Router::new().add_service(Arc::new(View {
             ledger: Arc::clone(&ledger),
             stage: stage.clone(),
+            catalog_version: settings.catalog_version,
         })))
         .with_compression(connectrpc::CompressionRegistry::new())
         .with_limits(
@@ -228,6 +229,8 @@ where
 struct View<L> {
     ledger: Arc<L>,
     stage: tokio::sync::watch::Receiver<Stage>,
+    /// Wersja wpisu katalogu, którą strażnik obsługuje (FW-311).
+    catalog_version: u64,
 }
 
 impl<L: Ledger> GuardService for View<L> {
@@ -237,9 +240,14 @@ impl<L: Ledger> GuardService for View<L> {
         _: RequestContext,
         _: ServiceRequest<'_, ViewRequest>,
     ) -> ServiceResult<ViewResponse> {
-        if let Some(refusal) = self.stage.borrow().refusal() {
-            return Err(ConnectError::unavailable(refusal));
-        }
+        let instance = match &*self.stage.borrow() {
+            Stage::Serving { instance, .. } => *instance,
+            stage => {
+                return Err(ConnectError::unavailable(
+                    stage.refusal().expect("only serving has no refusal"),
+                ));
+            }
+        };
         let standing = self
             .ledger
             .standing()
@@ -250,6 +258,8 @@ impl<L: Ledger> GuardService for View<L> {
             mirrorboards_chain_id: standing.chain_id,
             mirrorboards_height: standing.mirrorboards_height,
             mirrorboards_time: standing.mirrorboards_time,
+            catalog_version: self.catalog_version,
+            guard_instance: instance.to_vec(),
             ..Default::default()
         }
         .into())
@@ -275,8 +285,8 @@ impl<L: Ledger> Inner<L> {
         B::Error: Into<BoxError>,
     {
         // Poza obsługą wywołanie nie dotyka łańcucha, ciała ani usługi.
-        let (since, token) = match &*self.stage.borrow() {
-            Stage::Serving { since, token } => (*since, token.clone()),
+        let (instance, token) = match &*self.stage.borrow() {
+            Stage::Serving { instance, token } => (*instance, token.clone()),
             stage => {
                 return Err(Refusal::new(
                     Reason::NotServing,
@@ -309,7 +319,7 @@ impl<L: Ledger> Inner<L> {
         let pending = check::before_body(
             &self.settings,
             &self.clock,
-            since,
+            instance,
             &self.ledger,
             &self.nonces,
             &parts.headers,
@@ -378,7 +388,7 @@ impl<L: Ledger> Inner<L> {
 
         let identity = pending.caller().to_owned();
         let judged = pending.judged().clone();
-        let caller = check::after_body(pending, &body, &self.clock, &self.nonces)?;
+        let caller = check::after_body(pending, &body, &self.settings, &self.clock, &self.nonces)?;
 
         let mut headers = parts.headers;
         strip(&mut headers);

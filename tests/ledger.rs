@@ -408,6 +408,8 @@ fn serving(service: &str) -> Serving {
         chain_id: CHAIN_ID.to_owned(),
         installation: INSTALLATION.to_owned(),
         service_identity: service.to_owned(),
+        service_type: "xboards.echo.v1.Echo".to_owned(),
+        catalog_version: 1,
     }
 }
 
@@ -501,15 +503,23 @@ async fn proven_entries_give_the_identity_its_name_and_its_revocations() {
     assert!(!asked.is_empty());
     assert!(asked.iter().all(|(_, height)| *height == 9), "{asked:?}");
 
-    // Rekord korzenia z magazynu mirrorlink, z wysokości o jeden niższej niż nagłówek aury.
+    // Rekord korzenia z magazynu mirrorlink i wpis katalogu wersji strażnika (bramka widoku), z
+    // wysokości o jeden niższej niż nagłówek aury.
     let current = state("current");
     assert_eq!(
         s.aura.asked(),
-        vec![(
-            mirrorlink::STORE_KEY.to_owned(),
-            mirrorlink::current_root_key().to_vec(),
-            current.height
-        )]
+        vec![
+            (
+                mirrorlink::STORE_KEY.to_owned(),
+                mirrorlink::current_root_key().to_vec(),
+                current.height
+            ),
+            (
+                catalog::STORE_KEY.to_owned(),
+                catalog::entry_key("xboards.echo.v1.Echo", 1),
+                current.height
+            )
+        ]
     );
 }
 
@@ -1119,6 +1129,50 @@ async fn the_ratchet_holds_across_a_restart() {
         *older.view().await.unwrap().gate().state(),
         GateState::Unready(Unready::OlderPin)
     );
+}
+
+/// Bez wpisu katalogu wersji, którą strażnik obsługuje, bramka jest niegotowa z tym powodem, a nie
+/// z powodem polityki (FW-311); strażnik pyta o wpis przy każdym nagłówku, dopóki go nie ma.
+#[tokio::test]
+async fn without_the_catalog_entry_of_its_version_the_gate_is_not_ready() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("no catalog entry");
+    let entry = catalog::entry_key("xboards.echo.v1.Echo", 1);
+    for asked in 1..=2 {
+        s.refresh().await.unwrap();
+        assert_eq!(
+            gate_of(&s).await.0,
+            GateState::Unready(Unready::NoCatalogEntry)
+        );
+        let reads = s
+            .aura
+            .asked()
+            .into_iter()
+            .filter(|(store, key, _)| store == catalog::STORE_KEY && *key == entry)
+            .count();
+        assert_eq!(reads, asked);
+    }
+}
+
+/// Wpis katalogu raz dowiedziony zostaje: wpis nie znika ani się nie zmienia, więc strażnik nie
+/// pyta o niego więcej, a stan bez niego nie zamyka bramki.
+#[tokio::test]
+async fn a_proven_catalog_entry_is_read_once() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("pinned");
+    s.refresh().await.unwrap();
+    ready(&gate_of(&s).await.0);
+    s.aura.to("no catalog entry");
+    s.refresh().await.unwrap();
+    assert_eq!(ready(&gate_of(&s).await.0).version, 4);
+    let entry = catalog::entry_key("xboards.echo.v1.Echo", 1);
+    let reads = s
+        .aura
+        .asked()
+        .into_iter()
+        .filter(|(store, key, _)| store == catalog::STORE_KEY && *key == entry)
+        .count();
+    assert_eq!(reads, 1);
 }
 
 /// Wpis bramki, którego dowód nie dowodzi, to błąd węzła, nie fakt: odświeżenie nie przechodzi,

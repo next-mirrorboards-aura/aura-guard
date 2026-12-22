@@ -3,7 +3,8 @@
 //! wywołania kluczem z niej, odwołanie, usługa strażnika na łańcuchu i bramka jej polityki,
 //! wszystko z jednego widoku ([`crate::ledger::View`]), czyli z jednej migawki. [`after_body`]: skrót
 //! ciała, okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce. Zegar to zegar
-//! strażnika ([`crate::clock`]).
+//! strażnika ([`crate::clock`]); czas wywołania, jego okno i pamięć nonce liczą się w
+//! milisekundach, jak czas podpisu (FW-311).
 
 use std::future::Future;
 use std::sync::Mutex;
@@ -13,7 +14,7 @@ use buffa_types::google::protobuf::Timestamp;
 use http::HeaderMap;
 use korea::caller::{Caller, Delegation};
 use mirrorboards_chain_sdk::call::{
-    self, CallError, DELEGATION_HEADER, SIGNATURE_HEADER, VerifiedCall,
+    self, CallError, DELEGATION_HEADER, INSTANCE_LENGTH, SIGNATURE_HEADER, VerifiedCall,
 };
 use mirrorboards_chain_sdk::delegation::{self, DelegationError, Issuer};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
@@ -21,10 +22,11 @@ use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::DelegationKind;
 
 use crate::Settings;
 use crate::clock::Clock;
+use crate::gate::Unready;
 use crate::gate::{self, GateState};
 use crate::ledger::{Expiry, Ledger, LedgerError, View};
 use crate::nonces::{NonceError, Nonces};
-use crate::refusal::{Reason, Refusal};
+use crate::refusal::{CATALOG_VERSION_HEADER, GUARD_TIME_HEADER, Reason, Refusal};
 use crate::registry::Judged;
 
 /// Wywołanie sprawdzone bez ciała.
@@ -56,12 +58,12 @@ impl Pending {
     }
 }
 
-/// Sprawdza wywołanie `path` o nagłówkach `headers` bez ciała na zegarze `clock`; strażnik
-/// obsługuje od chwili `since`.
+/// Sprawdza wywołanie `path` o nagłówkach `headers` bez ciała na zegarze `clock`, dla instancji
+/// strażnika `instance`.
 pub(crate) async fn before_body<L: Ledger>(
     settings: &Settings,
     clock: &Clock,
-    since: SystemTime,
+    instance: [u8; INSTANCE_LENGTH],
     ledger: &L,
     nonces: &Mutex<Nonces>,
     headers: &HeaderMap,
@@ -72,13 +74,21 @@ pub(crate) async fn before_body<L: Ledger>(
     let request = call::Request {
         chain_id: &settings.chain_id,
         target: &settings.service_identity,
+        service_type: &settings.service_type,
+        guard: call::Guard {
+            catalog_version: settings.catalog_version,
+            instance,
+        },
         method: path,
         delegation: &delegation,
     };
 
-    // Treść podpisu bez łańcucha i bez kryptografii: zły cel, łańcuch, metoda, delegacja albo
-    // czas nie kosztują pytania łańcucha ani sprawdzenia podpisu.
-    let screened = call::screen(&signature, &request, &now(clock)).map_err(call_refusal)?;
+    // Treść podpisu bez łańcucha i bez kryptografii: zły cel, łańcuch, typ, wersja i instancja
+    // strażnika, metoda, delegacja albo czas nie kosztują pytania łańcucha ani sprawdzenia
+    // podpisu. Wywołanie podpisane dla innego uruchomienia strażnika odpada tu (FW-321), także
+    // po restarcie z pustą pamięcią nonce.
+    let screened = call::screen(&signature, &request, millis(clock()))
+        .map_err(|error| call_refusal(error, settings, clock))?;
 
     // Numer z delegacji jest niezaufany: mówi tylko, o którą tożsamość zapytać łańcuch.
     let number = delegation::claimed_identity(&delegation).map_err(delegation_refusal)?;
@@ -88,7 +98,7 @@ pub(crate) async fn before_body<L: Ledger>(
     let used = nonces.lock().expect("the nonce lock is not poisoned").used(
         number,
         screened.nonce(),
-        instant(&now(clock)),
+        millis(clock()),
     );
     if used {
         return Err(nonce_used());
@@ -115,35 +125,20 @@ pub(crate) async fn before_body<L: Ledger>(
             identity: issuer.number,
             key: &issuer.key,
         },
-        &now(clock),
+        &timestamp(clock()),
     )
     .map_err(delegation_refusal)?;
     // Podpis wywołania zaraz po delegacji: zły nie kosztuje pytania o odwołanie.
-    let call =
-        call::verify(&signature, verified.key(), &request, &now(clock)).map_err(call_refusal)?;
-    // Po restarcie pamięć nonce jest pusta: wywołanie podpisane przed wejściem w obsługę mogło
-    // przejść przez poprzedni proces, więc strażnik go nie przyjmuje (M2 przeglądu planu K17 S3).
-    // Podpis jest już sprawdzony: odmowa nie mówi nic o wywołaniu, którego nikt nie podpisał.
-    // Dzwoniący podpisuje czas w pełnych sekundach, więc strażnik porównuje pełne sekundy:
-    // wywołanie z sekundy wejścia w obsługę przechodzi. Zostaje okno: okno czasu wywołania sięga
-    // 60 s naprzód (`call::check_content`), więc poprzedni proces mógł przyjąć wywołanie z czasem
-    // podpisu po swoim końcu, a to wywołanie przechodzi tu jeszcze raz (M1 przeglądu kodu S3).
-    // Zamyka je cięcie AF-Q281: czas podpisu w milisekundach, okno 5 s naprzód, obsługa dopiero
-    // 5 s po starcie i porównanie ścisłe.
-    if call.time().seconds < timestamp(since).seconds {
-        return Err(Refusal::new(
-            Reason::SignedBeforeServing,
-            "the call was signed before the guard started serving; sign it again",
-        ));
-    }
+    let call = call::verify(&signature, verified.key(), &request, millis(clock()))
+        .map_err(|error| call_refusal(error, settings, clock))?;
     let revocation = ask(settings, view.revocation(issuer.number, verified.key())).await?;
 
     // Zegar po pytaniu łańcucha: odpowiedź mogła przyjść pod koniec okna albo delegacji.
-    let now = now(clock);
+    let at = clock();
     let authorized = verified
-        .unrevoked(revocation, &now)
+        .unrevoked(revocation, &timestamp(at))
         .map_err(delegation_refusal)?;
-    in_window(&call, &now)?;
+    in_window(&call, millis(at))?;
 
     let service = ask(settings, view.identity(&settings.service_identity))
         .await?
@@ -178,6 +173,16 @@ pub(crate) async fn before_body<L: Ledger>(
     let gate = view.gate();
     let ready = match gate.state() {
         GateState::Ready(ready) => ready,
+        // Brak wpisu katalogu to nie błąd polityki: właściciel szukałby go w polityce.
+        GateState::Unready(Unready::NoCatalogEntry) => {
+            return Err(Refusal::new(
+                Reason::NoCatalogEntry,
+                format!(
+                    "the catalog of aura has no entry of {} in version {}",
+                    settings.service_type, settings.catalog_version
+                ),
+            ));
+        }
         GateState::Unready(unready) => {
             return Err(Refusal::new(Reason::PolicyUnavailable, unready.to_string()));
         }
@@ -226,14 +231,19 @@ pub(crate) async fn before_body<L: Ledger>(
 pub(crate) fn after_body(
     pending: Pending,
     body: &[u8],
+    settings: &Settings,
     clock: &Clock,
     nonces: &Mutex<Nonces>,
 ) -> Result<Caller, Refusal> {
-    pending.call.check_body(body).map_err(call_refusal)?;
+    pending
+        .call
+        .check_body(body)
+        .map_err(|error| call_refusal(error, settings, clock))?;
 
-    let now = now(clock);
-    in_window(&pending.call, &now)?;
+    let at = clock();
+    in_window(&pending.call, millis(at))?;
     // Okres delegacji jest prawostronnie otwarty: `[not_before, not_after)`.
+    let now = timestamp(at);
     if instant(&now) >= instant(&pending.delegation_ends) {
         return Err(Refusal::new(
             Reason::DelegationExpired,
@@ -255,8 +265,8 @@ pub(crate) fn after_body(
         .remember(
             pending.identity,
             pending.call.nonce(),
-            instant(&pending.call.expires()),
-            instant(&now),
+            pending.call.expires_ms(),
+            millis(at),
         )
         .map_err(|error| match error {
             NonceError::Used => nonce_used(),
@@ -269,13 +279,14 @@ pub(crate) fn after_body(
     Ok(pending.caller)
 }
 
-/// Okno wywołania trwa jeszcze w chwili `now` (włącznie z jego końcem).
-fn in_window(call: &VerifiedCall, now: &Timestamp) -> Result<(), Refusal> {
-    if instant(&call.expires()) < instant(now) {
+/// Okno wywołania trwa jeszcze w chwili `now_ms` (włącznie z jego końcem).
+fn in_window(call: &VerifiedCall, now_ms: u64) -> Result<(), Refusal> {
+    if call.expires_ms() < now_ms {
         return Err(Refusal::new(
             Reason::TimeOutsideWindow,
             "the window of the call ended during the checks",
-        ));
+        )
+        .with_header(GUARD_TIME_HEADER, now_ms));
     }
     Ok(())
 }
@@ -339,10 +350,25 @@ fn delegation_refusal(error: DelegationError) -> Refusal {
     Refusal::new(reason, error.to_string())
 }
 
-fn call_refusal(error: CallError) -> Refusal {
+/// Odmowa błędu podpisu wywołania. Czas poza oknem podaje czas strażnika, a wywołanie innego
+/// uruchomienia strażnika wersję, którą ten obsługuje (FW-311).
+fn call_refusal(error: CallError, settings: &Settings, clock: &Clock) -> Refusal {
     let reason = match error {
-        CallError::Time => Reason::TimeOutsideWindow,
-        CallError::Target => Reason::TargetNotHere,
+        CallError::Time => {
+            return Refusal::new(Reason::TimeOutsideWindow, error.to_string())
+                .with_header(GUARD_TIME_HEADER, millis(clock()));
+        }
+        CallError::Guard => {
+            return Refusal::new(
+                Reason::OtherGuard,
+                format!(
+                    "{error}; this guard serves version {} of {}",
+                    settings.catalog_version, settings.service_type
+                ),
+            )
+            .with_header(CATALOG_VERSION_HEADER, settings.catalog_version);
+        }
+        CallError::Target | CallError::ServiceType => Reason::TargetNotHere,
         CallError::Signature
         | CallError::Decode
         | CallError::ChainId
@@ -369,9 +395,12 @@ fn chain_refusal(error: LedgerError) -> Refusal {
     )
 }
 
-/// Bieżący czas na zegarze strażnika `clock`.
-fn now(clock: &Clock) -> Timestamp {
-    timestamp(clock())
+/// Chwila `time` w milisekundach od epoki Unix, obcięta.
+fn millis(time: SystemTime) -> u64 {
+    let since = time
+        .duration_since(UNIX_EPOCH)
+        .expect("the clock is after 1970");
+    u64::try_from(since.as_millis()).expect("the clock fits in u64 milliseconds")
 }
 
 /// Chwila `time` jako `Timestamp`.

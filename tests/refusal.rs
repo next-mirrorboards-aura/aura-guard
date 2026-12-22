@@ -54,7 +54,8 @@ fn every_reason_has_its_code() {
         (AnswerTooLarge, ResourceExhausted),
         (AnswerNotSupported, Internal),
         (NotServing, Unavailable),
-        (SignedBeforeServing, Unavailable),
+        (OtherGuard, FailedPrecondition),
+        (NoCatalogEntry, FailedPrecondition),
     ] {
         assert_eq!(reason.code(), code, "{}", reason.as_str());
     }
@@ -93,4 +94,36 @@ fn a_refusal_names_its_content_type_from_a_fixed_set() {
             "{request_type}"
         );
     }
+}
+
+/// Nagłówki odmowy (wersja strażnika, czas strażnika) są w każdej postaci odpowiedzi: Connect
+/// unarnym, strumieniu Connect, gRPC i gRPC-Web.
+#[test]
+fn the_headers_of_a_refusal_come_in_every_protocol() {
+    let refusal = Refusal::new(Reason::OtherGuard, "x")
+        .with_header("aura-catalog-version", 3)
+        .with_header("aura-guard-time", 1_800_000_000_123);
+    assert_eq!(refusal.header("aura-catalog-version"), Some(3));
+    assert_eq!(refusal.header("aura-guard-instance"), None);
+    for request_type in [
+        "application/json",
+        "application/connect+proto",
+        "application/grpc",
+        "application/grpc-web",
+        "application/grpc-web-text",
+    ] {
+        let response = refusal.response(&request(request_type));
+        assert_eq!(
+            response.headers()["aura-catalog-version"],
+            "3",
+            "{request_type}"
+        );
+        assert_eq!(
+            response.headers()["aura-guard-time"],
+            "1800000000123",
+            "{request_type}"
+        );
+    }
+    let bare = Refusal::new(Reason::HeaderMissing, "x").response(&request("application/json"));
+    assert_eq!(bare.headers().get("aura-catalog-version"), None);
 }

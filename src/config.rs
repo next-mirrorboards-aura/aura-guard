@@ -101,6 +101,10 @@ pub struct GuardEnvelope {
     pub service: SocketAddr,
     /// Typ usługi za strażnikiem, np. `xboards.echo.v1.Echo`.
     pub service_type: String,
+    /// Wersja wpisu katalogu typu usługi, którą strażnik obsługuje (FW-311): podaje ją w widoku,
+    /// przyjmuje tylko wywołania podpisane dla niej i bez jej wpisu w katalogu aury odmawia.
+    /// Większa od zera.
+    pub catalog_version: u64,
     /// Pełna nazwa tożsamości usługi za strażnikiem, np. `mania/echo`.
     pub service_identity: String,
     /// Klucz podpisu jedynego nadawcy sekretów, którego pakiet komórka przyjmuje (Ed25519,
@@ -210,6 +214,9 @@ fn limits(envelope: &GuardEnvelope) -> Result<(), String> {
             "AURA_GUARD_SERVICE_TYPE is {GUARD_SERVICE_NAME}, the service of the guard itself"
         ));
     }
+    if envelope.catalog_version == 0 {
+        return Err("AURA_GUARD_CATALOG_VERSION is 0: catalog versions start from 1".to_owned());
+    }
     if envelope.calls_per_identity > envelope.max_calls {
         return Err(format!(
             "AURA_GUARD_CALLS_PER_IDENTITY ({}) is greater than AURA_GUARD_MAX_CALLS ({})",
@@ -255,6 +262,7 @@ mod tests {
             ("AURA_GUARD_INSTALLATION", "aura-test"),
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", service_type),
+            ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
             ("AURA_GUARD_SENDER", SENDER),
             ("AURA_GUARD_EPOCH", "1"),
@@ -277,6 +285,7 @@ mod tests {
             ("AURA_GUARD_INSTALLATION", "aura-test"),
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+            ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
             ("AURA_GUARD_SENDER", SENDER),
             ("AURA_GUARD_EPOCH", "1"),
@@ -303,6 +312,7 @@ mod tests {
             ("AURA_GUARD_INSTALLATION", "aura-test"),
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+            ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
             ("AURA_GUARD_SENDER", SENDER),
             ("AURA_GUARD_EPOCH", "1"),
@@ -349,6 +359,27 @@ mod tests {
         );
     }
 
+    /// Wersje katalogu zaczynają się od 1 (FW-311): wersja 0 to brak wersji.
+    #[test]
+    fn the_catalog_version_is_above_zero() {
+        assert_eq!(envelope("32", "32").catalog_version, 3);
+        let zero = GuardEnvelope {
+            catalog_version: 0,
+            ..envelope("32", "32")
+        };
+        assert_eq!(
+            limits(&zero),
+            Err("AURA_GUARD_CATALOG_VERSION is 0: catalog versions start from 1".to_owned())
+        );
+        assert_eq!(
+            limits(&GuardEnvelope {
+                catalog_version: 1,
+                ..zero
+            }),
+            Ok(())
+        );
+    }
+
     #[test]
     fn the_checkpoint_is_of_the_installation_above_height_1_with_a_hash_of_32_bytes() {
         let read = |height: &str, hash: &str| {
@@ -362,6 +393,7 @@ mod tests {
                 ("AURA_GUARD_INSTALLATION", "aura-test"),
                 ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
                 ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+                ("AURA_GUARD_CATALOG_VERSION", "3"),
                 ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
                 ("AURA_GUARD_SENDER", SENDER),
                 ("AURA_GUARD_EPOCH", "1"),
@@ -407,6 +439,7 @@ mod tests {
             ("AURA_GUARD_INSTALLATION", "aura-test"),
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+            ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
             ("AURA_GUARD_SENDER", SENDER),
             ("AURA_GUARD_EPOCH", "1"),
@@ -436,6 +469,7 @@ mod tests {
             ("AURA_GUARD_INSTALLATION", "aura-test"),
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+            ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
             ("AURA_GUARD_SENDER", SENDER),
             ("AURA_GUARD_EPOCH", "1"),

@@ -73,10 +73,12 @@ pub enum Reason {
     /// Strażnik jeszcze nie obsługuje wywołań (czeka na sekrety albo na zaufaną aurę) albo już
     /// tylko odmawia ([`crate::stage::Stage`]); szczegół mówi, który stan.
     NotServing,
-    /// Wywołanie podpisane przed chwilą, od której strażnik obsługuje (M2 przeglądu planu K17
-    /// S3): po restarcie pamięć nonce jest pusta, więc takie wywołanie mogłoby być powtórką.
-    /// Dzwoniący podpisuje je jeszcze raz.
-    SignedBeforeServing,
+    /// Wywołanie podpisane dla innej wersji katalogu albo innej instancji strażnika (FW-311,
+    /// FW-321): podpisane dla innego uruchomienia, które mogło je wykonać, więc dzwoniący nie
+    /// ponawia go sam. Odmowa podaje wersję, którą strażnik obsługuje.
+    OtherGuard,
+    /// Katalog aury nie ma wpisu typu usługi w wersji, którą strażnik obsługuje (FW-311).
+    NoCatalogEntry,
 }
 
 impl Reason {
@@ -111,7 +113,8 @@ impl Reason {
             Self::AnswerTooLarge => "answer_too_large",
             Self::AnswerNotSupported => "answer_not_supported",
             Self::NotServing => "not_serving",
-            Self::SignedBeforeServing => "signed_before_serving",
+            Self::OtherGuard => "other_guard",
+            Self::NoCatalogEntry => "no_catalog_entry",
         }
     }
 
@@ -132,7 +135,9 @@ impl Reason {
             Self::TargetUnknown | Self::TargetNotHere | Self::PolicyDenied => {
                 ErrorCode::PermissionDenied
             }
-            Self::PolicyUnavailable => ErrorCode::FailedPrecondition,
+            Self::PolicyUnavailable | Self::OtherGuard | Self::NoCatalogEntry => {
+                ErrorCode::FailedPrecondition
+            }
             Self::ServiceNotHere | Self::RequestNotSupported => ErrorCode::Unimplemented,
             Self::NonceMemoryFull
             | Self::CallsExhausted
@@ -142,19 +147,26 @@ impl Reason {
             Self::AnswerNotSupported => ErrorCode::Internal,
             Self::BodyUnreadable => ErrorCode::InvalidArgument,
             Self::BodyTooSlow => ErrorCode::DeadlineExceeded,
-            Self::ChainUnavailable
-            | Self::ServiceUnavailable
-            | Self::NotServing
-            | Self::SignedBeforeServing => ErrorCode::Unavailable,
+            Self::ChainUnavailable | Self::ServiceUnavailable | Self::NotServing => {
+                ErrorCode::Unavailable
+            }
         }
     }
 }
 
-/// Odmowa: powód i szczegół bez wartości z żądania.
+/// Nagłówek odmowy [`Reason::OtherGuard`]: wersja katalogu, którą strażnik obsługuje, dziesiętnie.
+pub const CATALOG_VERSION_HEADER: &str = "aura-catalog-version";
+
+/// Nagłówek odmowy [`Reason::TimeOutsideWindow`]: czas strażnika w milisekundach od epoki Unix,
+/// dziesiętnie, żeby dzwoniący wiedział, o ile rozjechał się jego zegar.
+pub const GUARD_TIME_HEADER: &str = "aura-guard-time";
+
+/// Odmowa: powód, szczegół bez wartości z żądania i nagłówki z faktami strażnika.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     reason: Reason,
     detail: String,
+    headers: Vec<(&'static str, u64)>,
 }
 
 impl Refusal {
@@ -163,7 +175,22 @@ impl Refusal {
         Self {
             reason,
             detail: detail.into(),
+            headers: Vec::new(),
         }
+    }
+
+    /// Ta odmowa z nagłówkiem `name` o liczbie `value` w każdej postaci odpowiedzi.
+    pub fn with_header(mut self, name: &'static str, value: u64) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
+    /// Liczba z nagłówka `name` tej odmowy.
+    pub fn header(&self, name: &str) -> Option<u64> {
+        self.headers
+            .iter()
+            .find(|(header, _)| *header == name)
+            .map(|(_, value)| *value)
     }
 
     /// Powód.
@@ -207,8 +234,18 @@ impl Refusal {
         ConnectError::new(self.reason.code(), self.message())
     }
 
-    /// Odpowiedź w protokole żądania o nagłówkach `request`.
+    /// Odpowiedź w protokole żądania o nagłówkach `request`, z nagłówkami odmowy.
     pub fn response(&self, request: &HeaderMap) -> Response<Full<Bytes>> {
+        let mut response = self.bare_response(request);
+        for (name, value) in &self.headers {
+            response
+                .headers_mut()
+                .insert(*name, HeaderValue::from(*value));
+        }
+        response
+    }
+
+    fn bare_response(&self, request: &HeaderMap) -> Response<Full<Bytes>> {
         let error = self.error();
         let content_type = request
             .get(header::CONTENT_TYPE)

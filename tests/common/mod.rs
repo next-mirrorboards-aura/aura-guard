@@ -38,6 +38,10 @@ pub const INSTALLATION: &str = "aura-test";
 pub const ECHO: &str = "xboards.echo.v1.Echo";
 pub const SAY: &str = "/xboards.echo.v1.Echo/Say";
 pub const TARGET: &str = "mania/echo";
+/// Wersja wpisu katalogu echo, którą obsługuje strażnik testów.
+pub const CATALOG_VERSION: u64 = 1;
+/// Instancja strażnika testów (FW-321).
+pub const INSTANCE: [u8; call::INSTANCE_LENGTH] = [0xa5; call::INSTANCE_LENGTH];
 /// Token strażnika tylko do testów.
 pub const TOKEN: &str = "9c3e5a7b1d2f4e6a8b0c1d3e5f7a9b2c4d6e8f0a1b3c5d7e9f2a4b6c8d0e1f3a";
 
@@ -59,6 +63,12 @@ pub fn public(private: &[u8; 32]) -> Vec<u8> {
 pub fn now() -> Timestamp {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     at(i64::try_from(since.as_secs()).unwrap())
+}
+
+/// Bieżąca chwila w milisekundach od epoki Unix: czas podpisu wywołania.
+pub fn now_ms() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    u64::try_from(since.as_millis()).unwrap()
 }
 
 pub fn at(seconds: i64) -> Timestamp {
@@ -393,10 +403,14 @@ pub fn random_nonce() -> [u8; call::NONCE_LENGTH] {
 pub struct Signature {
     pub chain_id: String,
     pub target: String,
+    pub service_type: String,
+    pub catalog_version: u64,
+    pub instance: [u8; call::INSTANCE_LENGTH],
     pub method: Option<String>,
     pub delegation: Option<Vec<u8>>,
     pub body: Option<Vec<u8>>,
-    pub time: Timestamp,
+    /// Czas podpisu w milisekundach od epoki Unix.
+    pub time_ms: u64,
     pub nonce: [u8; call::NONCE_LENGTH],
     pub key: [u8; 32],
 }
@@ -406,10 +420,13 @@ impl Signature {
         Self {
             chain_id: CHAIN_ID.to_owned(),
             target: TARGET.to_owned(),
+            service_type: ECHO.to_owned(),
+            catalog_version: CATALOG_VERSION,
+            instance: INSTANCE,
             method: None,
             delegation: None,
             body: None,
-            time: now(),
+            time_ms: now_ms(),
             nonce: random_nonce(),
             key: DEVICE,
         }
@@ -418,13 +435,21 @@ impl Signature {
     /// Wartość nagłówka `Aura-Signature` dla ścieżki `method`, delegacji `delegation` i ciała
     /// `body` (o ile podpis nie podaje innych).
     pub fn header(&self, method: &str, delegation: &[u8], body: &[u8]) -> String {
+        let request = call::Request {
+            chain_id: &self.chain_id,
+            target: &self.target,
+            service_type: &self.service_type,
+            guard: call::Guard {
+                catalog_version: self.catalog_version,
+                instance: self.instance,
+            },
+            method: self.method.as_deref().unwrap_or(method),
+            delegation: self.delegation.as_deref().unwrap_or(delegation),
+        };
         let content = call::content(
-            &self.chain_id,
-            &self.target,
-            self.method.as_deref().unwrap_or(method),
-            self.delegation.as_deref().unwrap_or(delegation),
+            &request,
             self.body.as_deref().unwrap_or(body),
-            &self.time,
+            self.time_ms,
             &self.nonce,
         );
         call::encode_header(&call::sign(&content, &self.key).unwrap())
@@ -439,6 +464,8 @@ pub struct Signing<T> {
     pub delegation: Vec<u8>,
     pub chain_id: String,
     pub target: String,
+    pub catalog_version: u64,
+    pub instance: [u8; call::INSTANCE_LENGTH],
     pub key: [u8; 32],
     pub extra: HeaderMap,
 }
@@ -451,6 +478,8 @@ impl<T> Signing<T> {
             delegation,
             chain_id: CHAIN_ID.to_owned(),
             target: TARGET.to_owned(),
+            catalog_version: CATALOG_VERSION,
+            instance: INSTANCE,
             key: DEVICE,
             extra: HeaderMap::new(),
         }
@@ -471,6 +500,8 @@ impl<T: ClientTransport> ClientTransport for Signing<T> {
         let signature = Signature {
             chain_id: self.chain_id.clone(),
             target: self.target.clone(),
+            catalog_version: self.catalog_version,
+            instance: self.instance,
             key: self.key,
             ..Signature::new()
         };
@@ -870,6 +901,7 @@ pub fn settings() -> Settings {
         chain_id: CHAIN_ID.to_owned(),
         installation: INSTALLATION.to_owned(),
         service_type: ECHO.to_owned(),
+        catalog_version: CATALOG_VERSION,
         service_identity: TARGET.to_owned(),
         nonces_per_identity: aura_guard::nonces::PER_IDENTITY,
         chain_timeout: aura_guard::CHAIN_TIMEOUT,
@@ -887,7 +919,7 @@ pub fn settings() -> Settings {
 /// z tokenem [`token`], na zegarze ściennym.
 pub async fn guard(settings: Settings, chain: Arc<FakeChain>, service: http::Uri) -> Running {
     let (_serving, stage) = tokio::sync::watch::channel(Stage::Serving {
-        since: UNIX_EPOCH,
+        instance: INSTANCE,
         token: token(),
     });
     staged(settings, chain, service, stage, GuardClock::new()).await

@@ -6,9 +6,8 @@
 //! Szczegół mówi tylko, który to stan ([`Stage::refusal`]): powód ([`Stage::reason`], np. ścieżki,
 //! błędy lekkiego klienta) idzie do dziennika i do komórki, nie do nieuwierzytelnionych dzwoniących.
 
-use std::time::SystemTime;
-
 use korea::caller::GuardToken;
+use mirrorboards_chain_sdk::call::INSTANCE_LENGTH;
 
 /// Stan życia strażnika.
 #[derive(Debug, Clone)]
@@ -21,11 +20,13 @@ pub enum Stage {
         /// Czego brakuje.
         reason: String,
     },
-    /// Obsługuje wywołania od chwili `since` na zegarze strażnika; token `token` zna usługa.
+    /// Obsługuje wywołania podpisane dla instancji `instance`; token `token` zna usługa.
     Serving {
-        /// Chwila wejścia w obsługę: wywołania podpisane przed nią dostają odmowę
-        /// [`crate::refusal::Reason::SignedBeforeServing`].
-        since: SystemTime,
+        /// Instancja strażnika (FW-321): losowana przy wejściu w obsługę, więc każde
+        /// uruchomienie ma inną. Widok ją podaje, podpis wywołania ją obejmuje, a wywołanie
+        /// podpisane dla innej dostaje odmowę [`crate::refusal::Reason::OtherGuard`]: pusta
+        /// pamięć nonce po restarcie nie przepuści wywołania, które przyjął poprzedni proces.
+        instance: [u8; INSTANCE_LENGTH],
         /// Token strażnika, który usługa czyta z pliku (`korea::caller::GuardTokenFile`).
         token: GuardToken,
     },

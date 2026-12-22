@@ -288,6 +288,10 @@ pub struct Serving {
     pub installation: String,
     /// Pełna nazwa tożsamości usługi za strażnikiem.
     pub service_identity: String,
+    /// Typ usługi za strażnikiem.
+    pub service_type: String,
+    /// Wersja wpisu katalogu typu, którą strażnik obsługuje (FW-311).
+    pub catalog_version: u64,
 }
 
 /// Stan łańcucha z kopii nagłówków w aurze i wpisów z dowodem z węzła Mirrorboards.
@@ -297,6 +301,11 @@ pub struct ProvenLedger<A, M> {
     chain_id: String,
     installation: String,
     service_identity: String,
+    service_type: String,
+    catalog_version: u64,
+    /// Czy katalog aury miał już wpis typu w wersji strażnika: wpis nie znika ani się nie
+    /// zmienia, więc po pierwszym dowodzie bramka go nie czyta.
+    cataloged: AtomicBool,
     ratchet: Arc<Ratchet>,
     refresh: Duration,
     clock: Clock,
@@ -422,6 +431,8 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             chain_id,
             installation,
             service_identity,
+            service_type,
+            catalog_version,
         } = serving;
         // Wysokość nagłówka aury nie cofa się także po restarcie.
         let aura_height = ratchet.aura_height(&installation);
@@ -431,6 +442,9 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             chain_id,
             installation,
             service_identity,
+            service_type,
+            catalog_version,
+            cataloged: AtomicBool::new(false),
             ratchet,
             refresh,
             clock,
@@ -667,6 +681,22 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         anchor: &Arc<Anchor>,
         marks: &mut Marks,
     ) -> Result<Result<Ready, Unready>, LedgerError> {
+        // Wpis katalogu wersji, którą strażnik obsługuje (FW-311): bez niego nikt nie wie, co
+        // znaczą metody, więc bramka jest niegotowa. Sprawdzany przy każdym nagłówku, dopóki
+        // aura go nie dowiedzie: wpis może wejść chwilę po komórce.
+        if !self.cataloged.load(Ordering::Acquire) {
+            let entry = self
+                .aura_entry(
+                    header,
+                    catalog::STORE_KEY,
+                    &catalog::entry_key(&self.service_type, self.catalog_version),
+                )
+                .await?;
+            match gate::read_entry(entry.as_deref(), &self.service_type, self.catalog_version) {
+                Ok(()) => self.cataloged.store(true, Ordering::Release),
+                Err(unready) => return Ok(Err(unready)),
+            }
+        }
         let reader = Reader {
             anchor: Arc::clone(anchor),
             mirrorboards: Arc::clone(&self.mirrorboards),

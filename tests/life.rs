@@ -191,20 +191,20 @@ impl World {
     }
 
     /// Przyjęty klucz i aura zaufana na wysokości `height`: strażnik w obsłudze.
-    async fn serving(&mut self, height: u64) -> (Handed, SystemTime) {
+    async fn serving(&mut self, height: u64) -> (Handed, [u8; call::INSTANCE_LENGTH]) {
         assert_eq!(
             self.deliver(delivered(KEY, ago(10), height)).await,
             Ok(now())
         );
         let handed = self.handed().await;
         let _previous = handed.latest.send_replace(Ok(header(height)));
-        let Stage::Serving { since, .. } = self
+        let Stage::Serving { instance, .. } = self
             .until(|stage| matches!(stage, Stage::Serving { .. }))
             .await
         else {
             unreachable!()
         };
-        (handed, since)
+        (handed, instance)
     }
 }
 
@@ -292,14 +292,15 @@ fn refused(answer: &Answer, code: &str, reason: &str) -> String {
 }
 
 /// Wywołanie podpisane w sekundzie Unix `seconds`.
-fn signed_at(seconds: i64) -> Vec<(&'static str, String)> {
+/// Nagłówki poprawnego wywołania `Say` podpisanego dla instancji strażnika `instance`.
+fn signed_for(instance: [u8; call::INSTANCE_LENGTH]) -> Vec<(&'static str, String)> {
     let delegation = delegation();
     vec![
         ("aura-delegation", call::encode_header(&delegation)),
         (
             "aura-signature",
             Signature {
-                time: at(seconds),
+                instance,
                 ..Signature::new()
             }
             .header(SAY, &delegation, BODY),
@@ -402,9 +403,12 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
     assert!(!message.contains("height"), "{message}");
 
     let _previous = handed.latest.send_replace(Ok(header(5)));
-    world
+    let Stage::Serving { instance, .. } = world
         .until(|stage| matches!(stage, Stage::Serving { .. }))
-        .await;
+        .await
+    else {
+        unreachable!()
+    };
     // Token w pliku: 64 małe litery szesnastkowe; że to token strażnika, mówi echo, które przyjmuje
     // wywołanie tylko z tym samym tokenem w nagłówku.
     let written = std::fs::read_to_string(&world.token_file).unwrap();
@@ -423,7 +427,7 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
             & 0o777,
         0o444
     );
-    let answer = say_raw(&world.guard, BODY, &signed(BODY)).await;
+    let answer = say_raw(&world.guard, BODY, &signed_for(instance)).await;
     assert_eq!(
         answer.status,
         http::StatusCode::OK,
@@ -462,22 +466,31 @@ async fn a_package_signed_a_little_after_the_guard_clock_lifts_it() {
     );
 }
 
-/// Zegar strażnika od przyjęcia nie schodzi poniżej czasu podpisu pakietu (M1), a wywołanie
-/// podpisane przed sekundą wejścia w obsługę to odmowa do ponowienia (M2).
+/// Każde uruchomienie strażnika losuje własną instancję (FW-321): wywołanie podpisane dla poprzedniego
+/// uruchomienia nowe odrzuca przed łańcuchem, choć jego pamięć nonce jest pusta.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_call_signed_before_serving_is_refused_to_be_signed_again() {
-    let mut world = World::new().await;
-    let (handed, since) = world.serving(1).await;
-    assert!((handed.clock)() >= since);
-    let since = i64::try_from(since.duration_since(UNIX_EPOCH).unwrap().as_secs()).unwrap();
-
-    let message = refused(
-        &say_raw(&world.guard, BODY, &signed_at(since - 1)).await,
-        "unavailable",
-        "signed_before_serving",
+async fn a_call_signed_for_an_earlier_run_of_the_guard_is_refused() {
+    let mut first = World::new().await;
+    let (_handed, earlier) = first.serving(1).await;
+    let call = signed_for(earlier);
+    let answer = say_raw(&first.guard, BODY, &call).await;
+    assert_eq!(
+        answer.status,
+        http::StatusCode::OK,
+        "{:?}",
+        answer.connect_error()
     );
-    assert!(message.contains("sign it again"), "{message}");
-    let answer = say_raw(&world.guard, BODY, &signed_at(since)).await;
+    drop(first);
+
+    let mut second = World::new().await;
+    let (_handed, instance) = second.serving(1).await;
+    assert_ne!(instance, earlier);
+    refused(
+        &say_raw(&second.guard, BODY, &call).await,
+        "failed_precondition",
+        "other_guard",
+    );
+    let answer = say_raw(&second.guard, BODY, &signed_for(instance)).await;
     assert_eq!(
         answer.status,
         http::StatusCode::OK,
@@ -588,6 +601,7 @@ async fn start_opens_the_state_directory_before_serving() {
             ("AURA_GUARD_INSTALLATION", INSTALLATION),
             ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
             ("AURA_GUARD_SERVICE_TYPE", ECHO),
+            ("AURA_GUARD_CATALOG_VERSION", "1"),
             ("AURA_GUARD_SERVICE_IDENTITY", TARGET),
             ("AURA_GUARD_STATE", state.path().to_str().unwrap()),
             ("AURA_GUARD_SENDER", SENDER),
@@ -734,7 +748,7 @@ async fn the_guard_is_ready_only_while_it_serves() {
         reason: "no trusted aura header yet".to_owned(),
     });
     stage.send_replace(Stage::Serving {
-        since: SystemTime::now(),
+        instance: [0; call::INSTANCE_LENGTH],
         token: korea::caller::GuardToken::from_bytes(&[7; 32]),
     });
     until(true).await;

@@ -161,6 +161,10 @@ Usługa za strażnikiem wpuszcza tylko tych, których wpuszcza polityka, którą
 Bramkę liczy zadanie w tle razem z korzeniem, z tych samych wysokości, i publikuje je naraz, więc
 żadne wywołanie nie widzi nowego korzenia ze starą bramką ani odwrotnie:
 
+0. wpis typu usługi w wersji `AURA_GUARD_CATALOG_VERSION` w magazynie `catalog` aury
+   z dowodem (FW-311), przeczytany do pierwszego znalezienia i potem zapamiętany (wpis katalogu
+   się nie zmienia). Bez niego bramka nie jest gotowa, a wywołanie dostaje `no_catalog_entry`
+   z typem i wersją;
 1. tożsamość usługi (`AURA_GUARD_SERVICE_IDENTITY`) z dowodem z Mirrorboards: numer, właściciel,
    klucz; usługa najwyższego poziomu nie ma przestrzeni, do której należałaby jej polityka;
 2. przypięcie usługi w magazynie `catalog` aury z dowodem z L−1: przypięta polityka, łańcuch
@@ -282,12 +286,14 @@ i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
    i dopiero wtedy przyjmuje wywołania. Katalog tego pliku należy do strażnika, nikt inny w nim
    nie pisze i nie leży w katalogu stanu; inaczej strażnik nie startuje (ktoś, kto pisze w tym
    katalogu, zająłby plik tymczasowy tokenu). Jeden token i jeden zapis na życie procesu; plik zostaje
-   także po błędzie. Wywołanie podpisane w sekundzie wcześniejszej niż wejście w obsługę dostaje
-   `signed_before_serving`: po restarcie pamięć nonce jest pusta, a `x` podpisuje je jeszcze
-   raz, raz. Podpis ma dokładność sekundy, więc wywołanie z sekundy wejścia przechodzi; cięcie
-   AF-Q281 daje czas podpisu w milisekundach, okno czasu wywołania 60 s wstecz i 5 s naprzód
-   i wejście w obsługę dopiero 5 s po starcie, a wtedy strażnik przyjmuje tylko czas podpisu
-   późniejszy niż wejście w obsługę.
+   także po błędzie. Przy wejściu w obsługę strażnik losuje 16-bajtową instancję (FW-321): nowy
+   proces to nowa instancja, którą widok strażnika podaje razem z wersją wpisu katalogu
+   (`AURA_GUARD_CATALOG_VERSION`, FW-311). Podpis wywołania obejmuje typ usługi, wersję
+   i instancję, więc wywołanie podpisane dla innego uruchomienia dostaje `other_guard` przed
+   łańcuchem, także po restarcie z pustą pamięcią nonce. Odmowa podaje w nagłówku
+   `aura-catalog-version` wersję, którą ten strażnik obsługuje; `x` jej nie ponawia (wywołanie
+   mogło wykonać się tam, dla kogo je podpisano) i tylko mówi to osobie. Czas podpisu jest
+   w milisekundach, okno wywołania to 60 s wstecz i 5 s naprzód.
 5. **Odmawia na zawsze** (`Refusing`) po błędzie, którego sam nie naprawi: stan zaufania, którego
    nie przyjmie, punkt, który przeczy łańcuchowi, wygasłe zaufanie, plik tokenu, którego nie
    zapisze, dostawa zamknięta przed sekretami. Proces działa dalej i mówi powód; kończy go tylko
@@ -318,9 +324,11 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
 2. Nagłówki `Aura-Delegation` i `Aura-Signature`: po jednym, base64 standardowy z dopełnieniem,
    w postaci kanonicznej (`mirrorboards_chain_sdk::call`).
 3. Treść podpisu bez łańcucha i bez kryptografii (`call::screen`): chain-id, cel równy
-   tożsamości usługi strażnika (`AURA_GUARD_SERVICE_IDENTITY`), metoda ze ścieżki, SHA-256
-   delegacji z nagłówka, czas ±60 s włącznie. Zły podpis w tej postaci nie kosztuje pytania
-   łańcucha.
+   tożsamości usługi strażnika (`AURA_GUARD_SERVICE_IDENTITY`), typ usługi, wersja katalogu
+   i instancja tego uruchomienia strażnika (inna to `other_guard` z nagłówkiem
+   `aura-catalog-version`), metoda ze ścieżki, SHA-256 delegacji z nagłówka, czas od 60 s wstecz
+   do 5 s naprzód (`time_outside_window` z czasem strażnika w ms w nagłówku `aura-guard-time`).
+   Zły podpis w tej postaci nie kosztuje pytania łańcucha.
 4. Nonce z treści i numer tożsamości z delegacji w pamięci nonce, bez zapisu: powtórka ważnego
    wywołania odpada bez łańcucha i bez ciała.
 5. Delegacja (FW-103): numer tożsamości z delegacji służy tylko do pytania łańcucha Mirrorboards.
@@ -450,13 +458,13 @@ z żądania.
 | `delegation_invalid`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_revoked` | `unauthenticated` |
 | `identity_unknown`, `signature_invalid`, `time_outside_window`, `nonce_used` | `unauthenticated` |
 | `target_unknown`, `target_not_here`, `policy_denied` | `permission_denied` |
-| `policy_unavailable` | `failed_precondition` |
+| `policy_unavailable`, `other_guard`, `no_catalog_entry` | `failed_precondition` |
 | `service_not_here`, `request_not_supported` | `unimplemented` |
 | `body_too_large`, `nonce_memory_full`, `calls_exhausted`, `bodies_exhausted`, `answer_too_large` | `resource_exhausted` |
 | `answer_not_supported` | `internal` |
 | `body_unreadable` | `invalid_argument` |
 | `body_too_slow` | `deadline_exceeded` |
-| `chain_unavailable`, `service_unavailable`, `not_serving`, `signed_before_serving` | `unavailable` |
+| `chain_unavailable`, `service_unavailable`, `not_serving` | `unavailable` |
 
 ## Uruchomienie
 
@@ -477,6 +485,7 @@ skrót podanych zmiennych wiąże pakiet sekretów (`aura_chain_sdk::cell::guard
 | `AURA_GUARD_INSTALLATION` | instalacja Aury: chain-id jej aura chaina, np. `aura-localnet` |
 | `AURA_GUARD_SERVICE` | adres usługi za strażnikiem (h2c), np. `127.0.0.1:8091` |
 | `AURA_GUARD_SERVICE_TYPE` | typ usługi, np. `xboards.echo.v1.Echo` |
+| `AURA_GUARD_CATALOG_VERSION` | wersja wpisu typu w katalogu aury, którą strażnik obsługuje (FW-311), od 1, bez wartości domyślnej; bez wpisu tej wersji w katalogu z dowodem wywołania dostają `no_catalog_entry` |
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
 | `AURA_GUARD_STATE` | trwały katalog stanu strażnika, który musi istnieć: zapadka `ratchet.json` i stan zaufania `trust.state`; bez niego strażnik nie wstaje |
 | `AURA_GUARD_SENDER` | klucz podpisu jedynego nadawcy sekretów (Ed25519, 64 znaki szesnastkowe, punkt spoza małego podgrupowania); w skrócie konfiguracji, więc podmieniony klucz nie otworzy pakietu uczciwego nadawcy |
@@ -545,7 +554,8 @@ koniec okna i delegacji w trakcie ciała, limity wywołań w locie (129. obserwa
 limit ciał w locie, przydział nonce na tożsamość i kształt odmowy na drucie. Testy
 `tests/life.rs` prowadzą życie strażnika przez `life::live` z atrapą lekkiego klienta: odmowy
 dostawy (FW-309, nie sam klucz stanu), start do wysokości z pakietu, token w pliku dopiero
-w obsłudze, `signed_before_serving`, odmowę na zawsze bez końca procesu i koniec po awarii.
+w obsłudze, odmowę wywołania podpisanego dla wcześniejszego uruchomienia, odmowę na zawsze bez
+końca procesu i koniec po awarii.
 
 Testy `tests/trust.rs` sprawdzają lekki klient na łańcuchu z tendermint-testgen podpisanym
 kluczami ed25519, z AppHash z wektorów parametrów staking (`aura-chain-sdk`,

@@ -38,6 +38,7 @@ use buffa_types::google::protobuf::Timestamp;
 use common::{ECHO, Signing, public};
 use connectrpc::client::{ClientConfig, Http2Connection, HttpClient, SharedHttp2Connection};
 use connectrpc::{ErrorCode, Protocol};
+use mirrorboards_chain_sdk::call;
 use mirrorboards_chain_sdk::chain::Chain;
 use mirrorboards_chain_sdk::chain::ChainError;
 use mirrorboards_chain_sdk::delegation;
@@ -164,6 +165,36 @@ async fn send(
     panic!("the transaction {hash} is not in a block after 30 s");
 }
 
+/// Wersja katalogu i instancja strażnika localnetu z jego widoku; czeka, aż strażnik obsługuje.
+async fn guard_view() -> (u64, [u8; call::INSTANCE_LENGTH]) {
+    use aura_chain_sdk::proto::aura::guard::v1::{GuardClient, ViewRequest};
+
+    let guard = GuardClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(addresses().1).with_protocol(Protocol::Connect),
+    );
+    let mut waited = Duration::ZERO;
+    loop {
+        match guard.view(ViewRequest::default()).await {
+            Ok(view) => {
+                let view = view.into_owned();
+                let instance = view
+                    .guard_instance
+                    .as_slice()
+                    .try_into()
+                    .expect("the guard gives an instance of 16 bytes");
+                return (view.catalog_version, instance);
+            }
+            // Strażnik, który jeszcze nie obsługuje, odpowiada `unavailable` ze stanem.
+            Err(error) if waited < COPY_PATIENCE && error.code == ErrorCode::Unavailable => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                waited += Duration::from_secs(1);
+            }
+            Err(error) => panic!("the guard gives no view: {error:?}"),
+        }
+    }
+}
+
 fn echo(signing: Signing<HttpClient>) -> EchoClient<Signing<HttpClient>> {
     EchoClient::new(
         signing,
@@ -228,9 +259,13 @@ async fn a_signed_call_reaches_echo_through_the_guard_with_its_caller() {
         &identity_key,
     )
     .unwrap();
+    // Wersję i instancję strażnika podpis bierze z jego widoku, jak `x` (FW-311, FW-321).
+    let (catalog_version, instance) = guard_view().await;
     let signing = Signing {
         chain_id: CHAIN_ID.to_owned(),
         target: SERVICE.to_owned(),
+        catalog_version,
+        instance,
         key: device,
         ..Signing::new(HttpClient::plaintext(), delegation)
     };

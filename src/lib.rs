@@ -136,6 +136,8 @@ pub struct Settings {
     pub installation: String,
     /// Typ usługi za strażnikiem, np. `xboards.echo.v1.Echo` (FW-77).
     pub service_type: String,
+    /// Wersja wpisu katalogu typu, którą strażnik obsługuje (FW-311).
+    pub catalog_version: u64,
     /// Pełna nazwa tożsamości usługi za strażnikiem, np. `mania/echo`: jedyny cel, który
     /// strażnik przyjmuje.
     pub service_identity: String,
