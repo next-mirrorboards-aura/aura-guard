@@ -562,7 +562,7 @@ poprawka: jedna wartość ma jeden skrót konfiguracji. Test
 | `AURA_GUARD_CATALOG_VERSION` | wersja wpisu typu w katalogu aury, którą strażnik obsługuje (FW-311), od 1, bez wartości domyślnej; bez wpisu tej wersji w katalogu z dowodem wywołania dostają `no_catalog_entry` |
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
 | `AURA_GUARD_STATE` | trwały katalog stanu strażnika, który musi istnieć: zapadka `ratchet.json` i stan zaufania `trust.state`; bez niego strażnik nie wstaje |
-| `AURA_GUARD_SENDER` | klucz podpisu jedynego nadawcy sekretów (Ed25519, 64 znaki szesnastkowe, punkt spoza małego podgrupowania); w skrócie konfiguracji, więc podmieniony klucz nie otworzy pakietu uczciwego nadawcy |
+| `AURA_GUARD_SENDER` | klucz podpisu jedynego nadawcy sekretów (Ed25519, 64 małe cyfry szesnastkowe, punkt w jedynym zapisie spoza małego podgrupowania); w skrócie konfiguracji, więc podmieniony klucz nie otworzy pakietu uczciwego nadawcy |
 | `AURA_GUARD_EPOCH` | epoka klucza pakietów sekretów (FW-208), którą komórka przyjmuje |
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
 | `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury w tle i odświeżeń lekkiego klienta; domyślnie `3s` |
@@ -570,6 +570,10 @@ poprawka: jedna wartość ma jeden skrót konfiguracji. Test
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
 | `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia: Connect, gRPC i gRPC-Web (nagłówki odpowiedzi usługi); domyślnie `10s` |
 | `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na wywołanie Connect bez strumienia, czyli całą akcję; domyślnie `5m` |
+
+Każdy czas koperty (`*_TIMEOUT`, `AURA_GUARD_ROOT_REFRESH`) ma najwyżej dobę i jest zapisany
+w największej jednostce, która go dzieli (`1m`, nie `60s`; reguła SDK). Termin, który i tak
+wyszedłby poza zegar monotoniczny, to błąd aktualizacji lekkiego klienta, nie panika.
 | `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, od 1 do `MOST_CALLS` z SDK (8191, okna HTTP/2 wszystkich wywołań mieszczą się w jednym połączeniu z usługą), nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `DEFAULT_MAX_CALLS` z SDK (128) |
 | `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS`; domyślnie `DEFAULT_CALLS_PER_IDENTITY` z SDK (32) |
 

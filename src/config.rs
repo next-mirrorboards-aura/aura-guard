@@ -285,7 +285,7 @@ mod tests {
 
     use aura_chain_sdk::cell::guard_config::GuardConfig;
 
-    use super::{Config, GuardEnvelope, checkpoint, config_hash, read_guard, workload_digest};
+    use super::{Config, GuardEnvelope, checkpoint, read_guard, workload_digest};
     use korea::caller::CallerEnvelope;
 
     /// Skrót programu z wektora koperty w SDK (`guard-envelope.json`).
@@ -639,8 +639,8 @@ mod tests {
     /// Koperta z wektorów SDK (`guard-envelope.json`), którą `x` pisze w manifeście, to koperta,
     /// którą strażnik czyta (adres programu i skrót programu), a razem z punktami łańcuchów
     /// providera i stałymi operatora i komórki daje ten sam skrót konfiguracji, który liczy SDK
-    /// (`Endpoints::config_hash`). Klucze nadawcy w wektorach nie są punktami krzywej, więc
-    /// całej konfiguracji test nie czyta.
+    /// (`Endpoints::config_hash`). Klucze nadawcy w wektorach są punktami w jedynym zapisie, więc
+    /// test czyta całą konfigurację.
     #[test]
     fn the_envelope_x_writes_is_the_one_the_guard_reads() {
         use aura_chain_sdk::cell::guard_envelope::{
@@ -732,7 +732,7 @@ mod tests {
                     ]),
             );
             assert_eq!(
-                config_hash(&variables).unwrap(),
+                Config::read(&variables).unwrap().config_hash,
                 endpoints.config_hash(&case.envelope),
                 "{}",
                 case.name

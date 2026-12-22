@@ -321,6 +321,16 @@ enum Transient {
     Params { height: u64, reason: String },
     #[error("the staking params of aura at height {height}: {error}")]
     Unbonding { height: u64, error: UnbondingError },
+    #[error("the light timeout {timeout:?} runs past the end of the monotonic clock")]
+    Deadline { timeout: Duration },
+}
+
+/// Termin aktualizacji, która zaczyna się w `now` i trwa najwyżej `timeout`. Czas z koperty,
+/// który wyszedłby poza zegar monotoniczny, to błąd, nie panika, choć koperta i tak przyjmuje
+/// najwyżej dobę.
+fn deadline(now: Instant, timeout: Duration) -> Result<Instant, Transient> {
+    now.checked_add(timeout)
+        .ok_or(Transient::Deadline { timeout })
 }
 
 impl Transient {
@@ -820,7 +830,10 @@ impl<F: Fetch, P: Params> Follower<F, P> {
             .take()
             .filter(|frontier| *frontier > current.trusted.height() && *frontier < target)
             .unwrap_or(target);
-        let deadline = Instant::now() + self.following.timeout;
+        let deadline = match deadline(Instant::now(), self.following.timeout) {
+            Ok(deadline) => deadline,
+            Err(failure) => return (None, Some(failure)),
+        };
         let result = self
             .source
             .update(
@@ -887,6 +900,21 @@ mod tests {
     use tendermint_testgen::Generator as _;
 
     use super::*;
+
+    /// Termin aktualizacji to chwila plus czas z koperty; czas, który przepełniłby zegar
+    /// monotoniczny, to błąd zamiast paniki.
+    #[test]
+    fn a_deadline_past_the_clock_is_an_error_not_a_panic() {
+        let now = Instant::now();
+        assert_eq!(
+            deadline(now, Duration::from_secs(30)).ok(),
+            Some(now + Duration::from_secs(30))
+        );
+        assert!(matches!(
+            deadline(now, Duration::MAX),
+            Err(Transient::Deadline { timeout }) if timeout == Duration::MAX
+        ));
+    }
 
     /// Największy stan, jaki strażnik może zapisać: [`MAX_VALIDATORS`] walidatorów w obu zbiorach
     /// i w commicie, liczby najdłuższe w swoich granicach i dowód parametrów o długości limitu
