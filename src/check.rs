@@ -181,7 +181,8 @@ pub(crate) async fn before_body<L: Ledger>(
                     "the catalog of aura has no entry of {} in version {}",
                     settings.service_type, settings.catalog_version
                 ),
-            ));
+            )
+            .with_header(CATALOG_VERSION_HEADER, settings.catalog_version));
         }
         GateState::Unready(unready) => {
             return Err(Refusal::new(Reason::PolicyUnavailable, unready.to_string()));

@@ -1292,6 +1292,50 @@ async fn a_slow_unary_action_passes_and_its_body_bytes_return_once_the_service_h
     service.stop().await;
 }
 
+/// M3 przeglądu planu dodatku 2: pamięć nonce i okno wywołania liczą w tej samej jednostce
+/// (ms). Powtórka w ostatniej milisekundzie okna (t + `PAST_MS`) to `nonce_used`, nie wywołanie,
+/// które przechodzi; milisekundę później już `time_outside_window`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_in_the_last_millisecond_of_the_window_is_a_used_nonce() {
+    let t = now_ms() - 1_000;
+    let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(t));
+    let clock: aura_guard::clock::Clock = {
+        let now = now.clone();
+        std::sync::Arc::new(move || {
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_millis(now.load(std::sync::atomic::Ordering::SeqCst))
+        })
+    };
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let guard = clocked(settings(), chain.clone(), echo.uri(), clock).await;
+    let delegation = delegation();
+    let headers = vec![
+        ("aura-delegation", call::encode_header(&delegation)),
+        (
+            "aura-signature",
+            Signature {
+                time_ms: t,
+                ..Signature::new()
+            }
+            .header(SAY, &delegation, BODY),
+        ),
+    ];
+    let first = say_raw(&guard, BODY, &headers).await;
+    assert_eq!(first.status, http::StatusCode::OK, "{:?}", first.body);
+
+    now.store(t + call::PAST_MS, std::sync::atomic::Ordering::SeqCst);
+    let replay = say_raw(&guard, BODY, &headers).await;
+    refused(&replay, "unauthenticated", "nonce_used");
+
+    now.store(t + call::PAST_MS + 1, std::sync::atomic::Ordering::SeqCst);
+    let late = say_raw(&guard, BODY, &headers).await;
+    refused(&late, "unauthenticated", "time_outside_window");
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replay_is_refused_before_the_chain_and_the_body() {
     let (chain, echo, guard) = pair().await;
@@ -1602,6 +1646,12 @@ async fn anyone_reads_the_view_of_the_guard() {
             ),
             "{protocol:?}"
         );
+        // Wersja, którą strażnik obsługuje, i instancja jego uruchomienia (FW-311, FW-321).
+        assert_eq!(
+            (view.catalog_version, view.guard_instance.as_slice()),
+            (CATALOG_VERSION, &INSTANCE[..]),
+            "{protocol:?}"
+        );
     }
     assert_eq!(chain.queries(), 0);
 }
@@ -1894,6 +1944,18 @@ async fn the_pinned_policy_of_the_service_lets_the_caller_in_or_not() {
         answer.connect_error().1,
         "policy_unavailable: the service pins no policy"
     );
+    assert_eq!(answer.headers.get("aura-catalog-version"), None);
+
+    // Brak wpisu katalogu wersji strażnika to nie odmowa polityki: osobny powód z typem i wersją
+    // i z wersją w nagłówku, po którym `x` wie, że to strażnik, a nie usługa (FW-311).
+    chain.gate(GateState::Unready(Unready::NoCatalogEntry));
+    let answer = call().await;
+    refused(&answer, "failed_precondition", "no_catalog_entry");
+    assert_eq!(
+        answer.connect_error().1,
+        "no_catalog_entry: the catalog of aura has no entry of xboards.echo.v1.Echo in version 1"
+    );
+    assert_eq!(answer.headers["aura-catalog-version"], "1");
 
     chain.gate(ready(2, ALLOW_NAMESPACE_99));
     let answer = call().await;

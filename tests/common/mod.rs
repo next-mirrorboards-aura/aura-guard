@@ -925,6 +925,20 @@ pub async fn guard(settings: Settings, chain: Arc<FakeChain>, service: http::Uri
     staged(settings, chain, service, stage, GuardClock::new()).await
 }
 
+/// Strażnik jak w [`guard`], na zegarze `clock` zamiast ściennego.
+pub async fn clocked(
+    settings: Settings,
+    chain: Arc<FakeChain>,
+    service: http::Uri,
+    clock: aura_guard::clock::Clock,
+) -> Running {
+    let (_serving, stage) = tokio::sync::watch::channel(Stage::Serving {
+        instance: INSTANCE,
+        token: token(),
+    });
+    on_clock(settings, chain, service, stage, clock).await
+}
+
 /// Strażnik usługi `service` z łańcuchem `chain` na wolnym porcie, w stanie ze `stage`, na
 /// zegarze `clock`.
 pub async fn staged(
@@ -934,16 +948,20 @@ pub async fn staged(
     stage: tokio::sync::watch::Receiver<Stage>,
     clock: GuardClock,
 ) -> Running {
+    on_clock(settings, chain, service, stage, clock.as_clock()).await
+}
+
+async fn on_clock(
+    settings: Settings,
+    chain: Arc<FakeChain>,
+    service: http::Uri,
+    stage: tokio::sync::watch::Receiver<Stage>,
+    clock: aura_guard::clock::Clock,
+) -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let guard = Guard::new(
-        settings,
-        SharedChain(chain),
-        service,
-        stage,
-        clock.as_clock(),
-    );
+    let guard = Guard::new(settings, SharedChain(chain), service, stage, clock);
     let served = tokio::spawn(server.serve_http(guard, &[], async move {
         let _ = stopped.await;
     }));

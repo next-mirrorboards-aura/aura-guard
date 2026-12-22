@@ -12,8 +12,10 @@
 //! 3. [`Stage::Starting`]: lekki klient aury biegnie z kluczem stanu, a ledger odświeża korzeń.
 //!    Strażnik przechodzi dalej, gdy zaufany nagłówek aury ma co najmniej wysokość z pakietu
 //!    (FW-309): stary pakiet nie cofa strażnika do aury sprzed swojego podpisu.
-//! 4. [`Stage::Serving`]: strażnik losuje token, zapisuje go do pliku, który czyta usługa,
-//!    i dopiero wtedy obsługuje wywołania, od tej chwili na swoim zegarze.
+//! 4. [`Stage::Serving`]: strażnik losuje token i 16-bajtową instancję tego uruchomienia
+//!    (FW-321), zapisuje token do pliku, który czyta usługa, i dopiero wtedy obsługuje
+//!    wywołania. Przyjmuje tylko wywołania podpisane dla tej instancji, więc wywołanie
+//!    poprzedniego procesu nie przechodzi po restarcie mimo pustej pamięci nonce.
 //! 5. [`Stage::Refusing`]: błąd, którego strażnik sam nie naprawi (stan zaufania, którego nie
 //!    przyjmie, wygasłe zaufanie, plik tokenu, którego nie zapisze), to odmowa wszystkiego do
 //!    końca procesu, bez wyjścia (M5). Proces kończy tylko awaria lekkiego klienta albo

@@ -291,7 +291,6 @@ fn refused(answer: &Answer, code: &str, reason: &str) -> String {
     message
 }
 
-/// Wywołanie podpisane w sekundzie Unix `seconds`.
 /// Nagłówki poprawnego wywołania `Say` podpisanego dla instancji strażnika `instance`.
 fn signed_for(instance: [u8; call::INSTANCE_LENGTH]) -> Vec<(&'static str, String)> {
     let delegation = delegation();
