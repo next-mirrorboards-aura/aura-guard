@@ -424,6 +424,13 @@ impl Start for Nodes {
     }
 }
 
+/// Wiązanie usługi strażnika z jego najmem w katalogu aury (FW-316, K18.3): od K18.6 strażnik
+/// przyjmuje pierwsze wywołanie dopiero z wiązaniem sprawdzonym dowodem z łańcucha, także na
+/// localnecie i na platformie bez TEE. Do K18.6 przepuszcza bez sprawdzenia („localnet bez
+/// wiązania”, tylko od S7 do K18.6, na liście przesunięć K17): to jedyne miejsce, które K18.6
+/// zastępuje sprawdzeniem.
+fn binding_passes_unchecked_until_k18_6(_addressee: &Addressee) {}
+
 /// Życie strażnika: dostawy z `deliveries`, stan do `stage`, zegar `clock`, nagłówki lekkiego
 /// klienta do `latest`, token do `token_file`, lekki klient i odświeżanie z `start`. Kończy się
 /// tylko awarią.
@@ -492,9 +499,9 @@ pub async fn live<S: Start>(
         }
         // Najem i skrót konfiguracji wiąże pakiet: `serve` otwiera go odbiorcą z najmu, usługi
         // i skrótu tego strażnika, więc klucz stanu przyszedł z pakietu dla tej komórki i tej
-        // konfiguracji. AF-Q270 (tożsamość usługi związana z najmem na łańcuchu) czeka: tu
-        // strażnik sprawdzi ją, zanim przyjmie pierwsze wywołanie, a `seal_for_cell` przed
-        // szyfrowaniem. Do tego `seal_for_cell` odmawia SNP i TDX (H4).
+        // konfiguracji. Wiązanie usługi z najmem na łańcuchu (FW-316) sprawdzi tu K18.6, zanim
+        // strażnik przyjmie pierwsze wywołanie; do tego `seal_for_cell` odmawia SNP i TDX (H4).
+        binding_passes_unchecked_until_k18_6(&addressee);
         let token = token();
         let path = token_file.clone();
         let written = {
