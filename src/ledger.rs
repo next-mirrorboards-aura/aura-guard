@@ -176,12 +176,16 @@ pub struct Standing {
     /// Numer tożsamości usługi z wpisu o nazwie z koperty, przeczytany z dowodem na tym korzeniu;
     /// 0, gdy go nie ma (K18.7 §3).
     pub service: u64,
-    /// Licznik przypięcia, według którego działa gotowa bramka polityki; 0 bez gotowej bramki
-    /// albo bez przypięcia.
+    /// Licznik wpisu przypięcia, według którego działa gotowa bramka polityki ([`policy_of`]);
+    /// 0 bez gotowej bramki albo bez wpisu.
     pub pin_sequence: u64,
-    /// Czy bramka polityki jest gotowa: przypięcie z dowodem (bramka gotowa) albo dowód, że
-    /// przypięcia nie ma ([`Unready::NotPinned`]).
+    /// Czy bramka polityki jest gotowa ([`policy_of`]): przypięcie albo odpięcie z dowodem, albo
+    /// dowód, że wpisu nie ma ([`Unready::NotPinned`]).
     pub policy_ready: bool,
+    /// Licznik wiązania usługi z tym strażnikiem w tej samej migawce, w której bramka wpuszcza
+    /// wywołania ([`crate::gate::Bound::ours`]); `None`, gdy migawka wiąże usługę gdzie indziej
+    /// albo wcale.
+    pub ours: Option<u64>,
 }
 
 /// Licznik przypięcia i gotowość bramki polityki w stanie `state` dla widoku (K18.7 §3): gotowa
@@ -1119,6 +1123,7 @@ impl<A: Aura, M: Mirrorboards> Ledger for ProvenLedger<A, M> {
             service: snapshot.service.unwrap_or(0),
             pin_sequence,
             policy_ready,
+            ours: snapshot.gate.bound().ours(),
         })
     }
 

@@ -356,7 +356,9 @@ wpisu nigdy nie było, wtedy licznik 0) i `service_listens`: czy program pod
 (`src/listens.rs`), nigdy na żądanie widoku. Widok nie jest uwierzytelniony: dzwoniący decyduje
 z niego tylko o czekaniu.
 Widok odpowiada w każdym stanie, gdy strażnik ma żywy korzeń; instancję i licznik wiązania podaje
-tylko w obsłudze, poza nią pustą instancję i licznik 0. Bez żywego korzenia odpowiedź to
+tylko w obsłudze i tylko wtedy, gdy ta sama migawka, która wpuszcza wywołania, wiąże usługę
+z tym strażnikiem pod tym licznikiem; inaczej (poza obsługą albo zanim stan dogoni migawkę
+z innym wiązaniem) pustą instancję i licznik 0. Bez żywego korzenia odpowiedź to
 Unavailable z powodem. Ciało pytania ma najwyżej
 64 bajty.
 `x` czeka na ten widok po zapisie wpisu, zamiast zgadywać opóźnienie strażnika. Usługa za

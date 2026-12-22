@@ -805,6 +805,7 @@ async fn the_standing_tells_the_heights_of_the_last_root() {
             service: 0,
             pin_sequence: 0,
             policy_ready: false,
+            ours: None,
         }
     );
     // Jedno pytanie aury o nagłówek i jedno węzła Mirrorboards: nazwa usługi dla bramki.
@@ -1694,4 +1695,23 @@ async fn the_standing_tells_the_service_and_its_pin() {
     let absent = setup(Duration::from_secs(5));
     absent.refresh().await.unwrap();
     assert_eq!(facts(&absent), (0, 0, false));
+}
+
+/// Wiązanie w stanie dla widoku to wiązanie z tym strażnikiem z tej samej migawki co bramka:
+/// licznik, gdy migawka wiąże usługę z nim, inaczej nic.
+#[tokio::test]
+async fn the_standing_tells_the_binding_of_its_snapshot() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.refresh().await.unwrap();
+    assert_eq!(
+        s.ledger.standing().unwrap().ours,
+        bound_of(&s).await.0.ours()
+    );
+    s.aura.bind(Some(ours(5)));
+    s.refresh().await.unwrap();
+    assert_eq!(bound_of(&s).await.0, Bound::Ours { sequence: 5 });
+    assert_eq!(s.ledger.standing().unwrap().ours, Some(5));
+    s.aura.bind(None);
+    s.refresh().await.unwrap();
+    assert_eq!(s.ledger.standing().unwrap().ours, None);
 }

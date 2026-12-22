@@ -1641,6 +1641,7 @@ async fn anyone_reads_the_view_of_the_guard() {
         service: 6,
         pin_sequence: 4,
         policy_ready: true,
+        ours: Some(1),
     });
     let connection = Http2Connection::connect_plaintext(guard.uri())
         .await
@@ -1716,6 +1717,7 @@ async fn the_view_tells_the_binding_it_serves_by_and_whether_the_program_listens
         service: 2,
         pin_sequence: 0,
         policy_ready: false,
+        ours: Some(7),
     });
     let echo = echo().await;
     let (_stage, stage) = tokio::sync::watch::channel(aura_guard::stage::Stage::Serving {
@@ -1758,15 +1760,76 @@ async fn the_view_tells_the_binding_it_serves_by_and_whether_the_program_listens
         (
             view.service,
             view.binding_sequence,
+            view.guard_instance.as_slice(),
             view.pin_sequence,
             view.policy_ready
         ),
-        (2, 7, 0, false)
+        (2, 7, &INSTANCE[..], 0, false)
     );
     echo.stop().await;
     until(false).await;
 
     guarding.stop().await;
+}
+
+/// Widok podaje wiązanie z tej samej migawki, która wpuszcza wywołania: gdy migawka wiąże już
+/// usługę inaczej, a stan jeszcze obsługuje według starego licznika, strażnik odmawia, więc widok
+/// nie podaje ani licznika, ani instancji.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_view_tells_no_binding_the_snapshot_no_longer_holds() {
+    use aura_guard::ledger::Standing;
+
+    let chain = FakeChain::new();
+    let standing = |ours: Option<u64>| Standing {
+        installation: INSTALLATION.to_owned(),
+        aura_height: 41,
+        chain_id: "mirrorboards-test".to_owned(),
+        mirrorboards_height: 17,
+        mirrorboards_time: 1,
+        service: 2,
+        pin_sequence: 0,
+        policy_ready: true,
+        ours,
+    };
+    let echo = echo().await;
+    let (_stage, stage) = tokio::sync::watch::channel(aura_guard::stage::Stage::Serving {
+        instance: INSTANCE,
+        token: token(),
+        sequence: 7,
+    });
+    let guarding = staged(
+        settings(),
+        chain.clone(),
+        echo.uri(),
+        stage,
+        aura_guard::clock::GuardClock::new(),
+    )
+    .await;
+    let client = GuardClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(guarding.uri()).with_protocol(Protocol::Connect),
+    );
+    for (ours, expected) in [(Some(7), 7), (Some(8), 0), (None, 0)] {
+        chain.stand(standing(ours));
+        let view = client
+            .view(ViewRequest::default())
+            .await
+            .unwrap()
+            .into_owned();
+        let instance = if expected == 0 {
+            &[][..]
+        } else {
+            &INSTANCE[..]
+        };
+        assert_eq!(
+            (view.binding_sequence, view.guard_instance.as_slice()),
+            (expected, instance),
+            "{ours:?}"
+        );
+    }
+
+    guarding.stop().await;
+    echo.stop().await;
 }
 
 /// Pytanie o widok jest puste: dłuższe ciało strażnik odrzuca, zanim je przeczyta.
@@ -2316,6 +2379,7 @@ async fn an_unbound_guard_refuses_calls_and_answers_its_view() {
         service: 2,
         pin_sequence: 3,
         policy_ready: true,
+        ours: None,
     });
     let view = GuardClient::new(
         HttpClient::plaintext(),

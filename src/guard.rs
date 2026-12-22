@@ -262,16 +262,19 @@ impl<L: Ledger> GuardService for View<L> {
         _: RequestContext,
         _: ServiceRequest<'_, ViewRequest>,
     ) -> ServiceResult<ViewResponse> {
-        let (instance, binding_sequence) = match &*self.stage.borrow() {
-            Stage::Serving {
-                instance, sequence, ..
-            } => (instance.to_vec(), *sequence),
-            _ => (Vec::new(), 0),
-        };
         let standing = self
             .ledger
             .standing()
             .map_err(|error| ConnectError::unavailable(error.to_string()))?;
+        // Wiązanie, którym strażnik obsługuje, tylko gdy ta sama migawka, która wpuszcza
+        // wywołania, wiąże usługę z nim pod tym licznikiem: zanim stan dogoni migawkę z innym
+        // wiązaniem, strażnik już odmawia, więc widok nie podaje starego licznika.
+        let (instance, binding_sequence) = match &*self.stage.borrow() {
+            Stage::Serving {
+                instance, sequence, ..
+            } if standing.ours == Some(*sequence) => (instance.to_vec(), *sequence),
+            _ => (Vec::new(), 0),
+        };
         Ok(ViewResponse {
             installation: standing.installation,
             aura_height: standing.aura_height,
