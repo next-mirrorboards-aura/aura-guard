@@ -142,10 +142,11 @@ pub struct GuardEnvelope {
     /// Najdłuższy czas na całe ciało żądania.
     #[field(default = "10s")]
     pub body_timeout: NonZeroDuration,
-    /// Najdłuższy czas na otwarcie strumienia Connect (nagłówki odpowiedzi usługi).
+    /// Najdłuższy czas na otwarcie strumienia: Connect, gRPC i gRPC-Web (nagłówki odpowiedzi
+    /// usługi).
     #[field(default = "10s")]
     pub stream_timeout: NonZeroDuration,
-    /// Najdłuższy czas na odpowiedź usługi na każde inne wywołanie: cała akcja bez strumienia.
+    /// Najdłuższy czas na odpowiedź usługi na wywołanie Connect bez strumienia: cała akcja.
     #[field(default = "5m")]
     pub unary_timeout: NonZeroDuration,
     /// Limit wywołań w locie całego strażnika; nie większy niż limit strumieni usługi.

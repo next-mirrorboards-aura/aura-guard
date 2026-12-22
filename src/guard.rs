@@ -410,7 +410,7 @@ impl<L: Ledger> Inner<L> {
             .path_and_query(path.as_str())
             .build()
             .expect("the path of a request makes a URI");
-        let timeout = if streams(&headers) {
+        let timeout = if response::streams(&headers) {
             self.settings.stream_timeout
         } else {
             self.settings.unary_timeout
@@ -618,23 +618,6 @@ fn content_length(headers: &HeaderMap) -> Option<usize> {
     text.parse().ok()
 }
 
-/// Wywołanie otwiera strumień Connect (typ treści `application/connect+…`). W gRPC i gRPC-Web
-/// nagłówki nie mówią, czy akcja jest strumieniem, a strażnik nie zna akcji, więc daje im limit
-/// wywołania bez strumienia: dłuższy, ale nigdy nie tnie poprawnej akcji (przegląd K8, B2).
-fn streams(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| {
-            value
-                .get(..CONNECT_STREAM.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(CONNECT_STREAM))
-        })
-}
-
-/// Przedrostek typu treści strumienia Connect.
-const CONNECT_STREAM: &str = "application/connect+";
-
 /// Ciało dla usługi, które trzyma bajty ciała w przydziale, aż zniknie: połączenie HTTP/2
 /// porzuca je, gdy wyśle ostatnią ramkę, czyli gdy usługa ma ciało, a nie dopiero z jej
 /// odpowiedzią.
@@ -713,8 +696,8 @@ mod tests {
     use http::{HeaderMap, HeaderName, HeaderValue};
 
     use super::{
-        MAX_MESSAGE_BYTES, Reason, Refusal, content_length, encoded, response, streams, strip,
-        uncompressed, whole_messages,
+        MAX_MESSAGE_BYTES, Reason, Refusal, content_length, encoded, response, strip, uncompressed,
+        whole_messages,
     };
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -883,25 +866,36 @@ mod tests {
         );
     }
 
+    /// Unarne jest tylko wywołanie Connect bez strumienia; strumień Connect, gRPC i gRPC-Web to
+    /// strumień, bo strażnik nie zna rodzaju metody (przegląd zagrożeń K18.6, 4).
     #[test]
-    fn only_connect_streams_open_a_stream() {
+    fn only_a_connect_call_without_a_stream_is_unary() {
         for stream in [
             "application/connect+proto",
             "application/connect+json",
             "Application/Connect+JSON",
+            "application/grpc",
+            "application/grpc+proto",
+            "application/grpc-web",
+            "application/grpc-web+proto",
         ] {
-            assert!(streams(&headers(&[("content-type", stream)])), "{stream}");
+            assert!(
+                response::streams(&headers(&[("content-type", stream)])),
+                "{stream}"
+            );
         }
-        for other in [
+        for unary in [
             "application/proto",
             "application/json",
-            "application/grpc",
-            "application/grpc-web+proto",
             "application/connect",
+            "application/grpcx",
             "",
         ] {
-            assert!(!streams(&headers(&[("content-type", other)])), "{other}");
+            assert!(
+                !response::streams(&headers(&[("content-type", unary)])),
+                "{unary}"
+            );
         }
-        assert!(!streams(&headers(&[])));
+        assert!(!response::streams(&headers(&[])));
     }
 }

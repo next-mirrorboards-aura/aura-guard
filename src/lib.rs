@@ -27,7 +27,8 @@
 //!    delegacji. Bajty wracają, gdy usługa weźmie ciało;
 //! 9. pamięć nonce z przydziałem na tożsamość ([`nonces`]);
 //! 10. przekazanie, z odpowiedzią usługi (nagłówkami) w [`Settings::stream_timeout`] dla strumienia
-//!     Connect albo w [`Settings::unary_timeout`] dla reszty: bez żadnego
+//!     (Connect, gRPC, gRPC-Web) albo w [`Settings::unary_timeout`] dla wywołania Connect bez
+//!     strumienia: bez żadnego
 //!     nagłówka `Aura-*`, `Forwarded`, `X-Forwarded-*` ani nagłówków połączenia od dzwoniącego
 //!     (nazwy z `_` jak z `-`), z trzema nagłówkami dzwoniącego i tokenem strażnika
 //!     (`korea::caller`), z ogłoszeniem kodowań odpowiedzi nadpisanym na `identity`; ciało bez
@@ -84,14 +85,14 @@ pub const CHAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Domyślny najdłuższy czas na całe ciało żądania.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Domyślny najdłuższy czas na otwarcie strumienia Connect: nagłówki odpowiedzi usługi, po
-/// których strumień trwa dowolnie. Usługa wysyła je od razu, więc dłuższa cisza to usługa,
-/// która nie odpowiada.
+/// Domyślny najdłuższy czas na otwarcie strumienia (Connect, gRPC, gRPC-Web): nagłówki odpowiedzi
+/// usługi, po których strumień trwa dowolnie. Usługa wysyła je od razu, więc dłuższa cisza to
+/// usługa, która nie odpowiada. W gRPC strażnik nie odróżnia metody unarnej od strumienia, więc
+/// i unarna metoda gRPC musi dać nagłówki w tym czasie (przegląd zagrożeń K18.6, 4).
 pub const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Domyślny najdłuższy czas na odpowiedź usługi na wywołanie bez strumienia (przegląd K8, B2).
-/// W Connect i gRPC nagłówki takiej odpowiedzi przychodzą razem z całą odpowiedzią, więc to
-/// limit całej akcji: musi zmieścić najdłuższą poprawną akcję, a tylko chroni miejsce
+/// Domyślny najdłuższy czas na odpowiedź usługi na wywołanie Connect bez strumienia (przegląd K8,
+/// B2). Nagłówki takiej odpowiedzi przychodzą razem z całą odpowiedzią, więc to limit całej akcji: musi zmieścić najdłuższą poprawną akcję, a tylko chroni miejsce
 /// wywołania przed usługą, która zawisła. Dzwoniący ma zwykle własny, krótszy limit.
 pub const UNARY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
@@ -147,9 +148,10 @@ pub struct Settings {
     pub chain_timeout: Duration,
     /// Najdłuższy czas na całe ciało żądania.
     pub body_timeout: Duration,
-    /// Najdłuższy czas na otwarcie strumienia Connect (nagłówki odpowiedzi usługi).
+    /// Najdłuższy czas na otwarcie strumienia: Connect, gRPC, gRPC-Web (nagłówki odpowiedzi
+    /// usługi).
     pub stream_timeout: Duration,
-    /// Najdłuższy czas na odpowiedź usługi na każde inne wywołanie.
+    /// Najdłuższy czas na odpowiedź usługi na wywołanie Connect bez strumienia.
     pub unary_timeout: Duration,
     /// Limit wywołań w locie całego strażnika; nie większy niż limit strumieni usługi.
     pub max_calls: usize,

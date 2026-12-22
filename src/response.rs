@@ -72,6 +72,17 @@ pub(crate) fn family(headers: &HeaderMap) -> Option<Family> {
     }
 }
 
+/// Czy wywołanie o nagłówkach `headers` to strumień: każde, którego koniec strażnik umie
+/// rozpoznać z kopert ([`family`]), czyli strumień Connect, gRPC i gRPC-Web. W gRPC i gRPC-Web
+/// nagłówki nie mówią, czy metoda jest strumieniem, a strażnik nie czyta deskryptora usługi, więc
+/// unarne jest tylko wywołanie Connect bez strumienia (przegląd zagrożeń K18.6, 4). Ta sama
+/// klasyfikacja wybiera limit otwarcia ([`crate::Settings::stream_timeout`]) albo całej akcji
+/// ([`crate::Settings::unary_timeout`]) i decyduje, co dzieje się z wywołaniem w toku przy utracie
+/// wiązania ([`crate::registry`]).
+pub(crate) fn streams(headers: &HeaderMap) -> bool {
+    family(headers).is_some()
+}
+
 /// Jak strażnik zakończy odpowiedź o statusie `status` i nagłówkach `response` na wywołanie
 /// rodziny `asked` ([`family`] jego nagłówków): rodzina łagodnego końca albo powód twardego
 /// cięcia.

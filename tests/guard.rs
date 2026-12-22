@@ -1228,6 +1228,27 @@ async fn a_service_that_does_not_answer_times_out() {
     .expect("the stream is refused within its opening limit");
     let text = String::from_utf8_lossy(&answer.body);
     assert!(text.contains("service_unavailable"), "{text}");
+    // gRPC to strumień także do metody unarnej: strażnik nie zna rodzaju metody (przegląd
+    // zagrożeń K18.6, 4), więc ma limit otwarcia, nie limit unary.
+    let answer = tokio::time::timeout(
+        PATIENCE,
+        send_raw(
+            &stream,
+            SAY,
+            "application/grpc",
+            &enveloped(BODY),
+            &signed(&enveloped(BODY)),
+        ),
+    )
+    .await
+    .expect("a gRPC call is refused within the opening limit");
+    let message = answer
+        .headers
+        .get("grpc-message")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(message.starts_with("service_unavailable"), "{message}");
     stream.stop().await;
 
     drop(service);
