@@ -468,11 +468,17 @@ z żądania.
 
 ## Uruchomienie
 
-Konfiguracja (`config.rs`): koperta `korea_server` (adres, dziennik, zamykanie,
-`KOREA_SERVER_MAX_STREAMS`), koperta `korea_caller` (`KOREA_CALLER_GUARD_TOKEN_FILE`, plik, do
-którego strażnik zapisuje token, a usługa go czyta) i koperta `aura_guard`. Zmienna z przedrostkiem
-`AURA_GUARD_`, `KOREA_SERVER_` albo `KOREA_CALLER_`, której strażnik nie zna, to odmowa startu:
-skrót podanych zmiennych wiąże pakiet sekretów (`aura_chain_sdk::cell::guard_config`).
+Konfiguracja (`config.rs`): z koperty `korea_server` tylko adres nasłuchu `KOREA_SERVER_LISTEN`
+(w komórce ustawia go aura-cell), a reszta ustawień serwera strażnika (dziennik `info`, zamykanie,
+128 strumieni na połączenie, keepalive) to wartości domyślne korea w mierzonym obrazie: najemca nie
+steruje serwerem strażnika, a `KOREA_SERVER_*` w env usługi należą do usługi (K17 S6). Do tego
+koperta `korea_caller` (`KOREA_CALLER_GUARD_TOKEN_FILE`, plik, do którego strażnik zapisuje token,
+a usługa go czyta) i koperta `aura_guard`. Zmienna z przedrostkiem `AURA_GUARD_`, `KOREA_SERVER_`
+albo `KOREA_CALLER_`, której strażnik nie przyjmuje, to odmowa startu: skrót podanych zmiennych
+wiąże konfigurację strażnika z najmem (`aura_chain_sdk::cell::guard_config`, FW-306, FW-316).
+Zmienne, wymagane, adresy (`IP:port` w postaci kanonicznej) i trzy punkty łańcuchów, które wpisuje
+provider, przypina plik `aura-chain-sdk/testdata/cell/guard-environment.json`; test
+`every_variable_of_the_guard_is_in_the_file_of_the_sdk` porównuje go z kopertami strażnika.
 
 | Zmienna | Znaczenie |
 |---|---|

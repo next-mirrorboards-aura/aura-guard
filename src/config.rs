@@ -40,13 +40,16 @@ pub struct Config {
 
 impl Config {
     /// Konfiguracja ze zmiennych `variables`: koperty `aura_guard` i `korea_caller`, limity
-    /// i punkt kontrolny. Odmawia, gdy którakolwiek z kopert strażnika (z `korea_server`) ma
-    /// zmienną, której nie zna.
+    /// i punkt kontrolny. Odmawia, gdy którakolwiek z kopert strażnika ma zmienną, której nie
+    /// zna; z koperty `korea_server` strażnik przyjmuje tylko adres nasłuchu (od aura-cell),
+    /// a reszta jego ustawień serwera to wartości domyślne korea w mierzonym obrazie: najemca
+    /// nie steruje serwerem strażnika, a jego własne `KOREA_SERVER_*` nie są dwuznaczne
+    /// (K17 S6, Q-S6-1).
     pub fn read(variables: &Variables) -> Result<Self, String> {
         let unknown: Vec<String> = [
             GuardEnvelope::unknown(variables),
             CallerEnvelope::unknown(variables),
-            ServerEnvelope::unknown(variables),
+            server_unknown(variables),
         ]
         .concat();
         if !unknown.is_empty() {
@@ -181,6 +184,19 @@ fn config_hash(variables: &Variables) -> Result<[u8; 32], String> {
     Ok(GuardConfig::from_pairs(pairs).hash())
 }
 
+/// Zmienna serwera strażnika, którą przyjmuje: adres nasłuchu.
+const SERVER_LISTEN: &str = "KOREA_SERVER_LISTEN";
+
+/// Zmienne `korea_server` inne niż adres nasłuchu, rosnąco: każda to odmowa startu.
+fn server_unknown(variables: &Variables) -> Vec<String> {
+    let prefix = format!("{}_", ServerEnvelope::KIND.to_uppercase());
+    variables
+        .names()
+        .filter(|name| name.starts_with(&prefix) && *name != SERVER_LISTEN)
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Punkt kontrolny z koperty: chain-id instalacji, wysokość od 3 do `i64::MAX` i skrót 32 bajty.
 fn checkpoint(envelope: &GuardEnvelope) -> Result<Checkpoint, String> {
     if envelope.checkpoint_height < 3 {
@@ -241,7 +257,6 @@ mod tests {
 
     use super::{Config, GuardEnvelope, checkpoint, limits};
     use korea::caller::CallerEnvelope;
-    use korea::server::ServerEnvelope;
 
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF";
     /// Klucz Ed25519 z ziarna `[9; 32]` (złoty wektor pakietu w SDK).
@@ -554,8 +569,8 @@ mod tests {
         };
         let hash = Config::read(&variables(&[])).unwrap().config_hash;
         assert_eq!(Config::read(&with_raw("FOO")).unwrap().config_hash, hash);
-        let error = Config::read(&with_raw("KOREA_SERVER_LOG")).unwrap_err();
-        assert!(error.contains("KOREA_SERVER_LOG"), "{error}");
+        let error = Config::read(&with_raw("AURA_GUARD_CHAIN_TIMEOUT")).unwrap_err();
+        assert!(error.contains("AURA_GUARD_CHAIN_TIMEOUT"), "{error}");
     }
 
     /// Najem jest wymagany i ma kształt najmu; klucz nadawcy to 32 bajty szesnastkowo spoza
@@ -590,6 +605,10 @@ mod tests {
             "AURA_GUARD_SERVICE_TYP",
             "KOREA_CALLER_GUARD_TOKEN",
             "KOREA_SERVER_LISTN",
+            // Ustawienia serwera strażnika są stałe w obrazie (K17 S6).
+            "KOREA_SERVER_LOG",
+            "KOREA_SERVER_MAX_STREAMS",
+            "KOREA_SERVER_SHUTDOWN_GRACE",
         ] {
             let error = Config::read(&variables(&[(name, "5ec2e7")])).unwrap_err();
             assert!(error.contains(name), "{error}");
@@ -615,11 +634,26 @@ mod tests {
     /// ani do skrótu konfiguracji (L4 przeglądu planu K17 S5).
     #[test]
     fn every_variable_of_the_guard_is_in_the_file_of_the_sdk() {
+        use korea::envelope::FieldKind;
+
+        #[derive(serde::Deserialize)]
+        struct Endpoint {
+            name: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Vectors {
+            accept: Vec<String>,
+            refuse: Vec<String>,
+        }
         #[derive(serde::Deserialize)]
         struct File {
             envelope: Vec<String>,
+            required: Vec<String>,
+            addresses: Vec<String>,
+            endpoints: Vec<Endpoint>,
             operator: std::collections::BTreeMap<String, String>,
             cell: std::collections::BTreeMap<String, String>,
+            address_vectors: Vectors,
         }
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -628,16 +662,20 @@ mod tests {
         let file: File =
             serde_json::from_slice(&std::fs::read(path).expect("plik SDK")).expect("plik SDK");
 
-        let mut known: Vec<String> = [
-            (GuardEnvelope::KIND, GuardEnvelope::FIELDS),
-            (ServerEnvelope::KIND, ServerEnvelope::FIELDS),
-            (CallerEnvelope::KIND, CallerEnvelope::FIELDS),
-        ]
-        .into_iter()
-        .flat_map(|(kind, fields)| fields.iter().map(move |field| field.variable(kind)))
-        .collect();
+        // Każda zmienna, którą strażnik czyta: koperty `aura_guard` i `korea_caller` i adres
+        // nasłuchu serwera.
+        let guard = |field: &korea::envelope::Field| field.variable(GuardEnvelope::KIND);
+        let mut known: Vec<String> = GuardEnvelope::FIELDS
+            .iter()
+            .map(guard)
+            .chain(
+                CallerEnvelope::FIELDS
+                    .iter()
+                    .map(|field| field.variable(CallerEnvelope::KIND)),
+            )
+            .chain([super::SERVER_LISTEN.to_owned()])
+            .collect();
         known.sort();
-
         let mut listed: Vec<String> = file
             .envelope
             .iter()
@@ -647,10 +685,44 @@ mod tests {
             .collect();
         listed.sort();
         assert_eq!(listed, known);
+
+        // Wymagane to pola koperty strażnika bez wartości domyślnej, poza stałymi operatora;
+        // adresy to jej pola z adresem gniazda.
+        let required: Vec<String> = GuardEnvelope::FIELDS
+            .iter()
+            .filter(|field| field.default.is_none() && !field.optional)
+            .map(guard)
+            .filter(|name| !file.operator.contains_key(name))
+            .collect();
+        assert_eq!(sorted(required), file.required);
+        let addresses: Vec<String> = GuardEnvelope::FIELDS
+            .iter()
+            .filter(|field| field.kind == FieldKind::SocketAddress)
+            .map(guard)
+            .collect();
+        assert_eq!(sorted(addresses), file.addresses);
+        for endpoint in &file.endpoints {
+            assert!(file.addresses.contains(&endpoint.name), "{}", endpoint.name);
+        }
+
+        // Adres, który Go przyjmuje, strażnik czyta i pisze tak samo: ten sam skrót.
+        for value in &file.address_vectors.accept {
+            let address: std::net::SocketAddr = value.parse().expect(value);
+            assert_eq!(&address.to_string(), value);
+        }
+        // Adresy, których Go nie przyjmuje (port 0, IPv4 w IPv6, strefa, inna postać), odrzuca
+        // już provider i przyjęcie operatora; strażnik ich nie dostaje.
+        assert!(!file.address_vectors.refuse.is_empty());
+
         assert_eq!(file.operator["AURA_GUARD_STATE"], "/var/lib/aura-guard");
         assert_eq!(
             file.operator["KOREA_CALLER_GUARD_TOKEN_FILE"],
             "/run/aura-guard/guard/token"
         );
+    }
+
+    fn sorted(mut names: Vec<String>) -> Vec<String> {
+        names.sort();
+        names
     }
 }
