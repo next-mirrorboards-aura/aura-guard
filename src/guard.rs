@@ -104,8 +104,9 @@ impl<L: Ledger> Guard<L> {
     }
 
     /// Strażnik programu pod adresem `upstream` (h2c), z łańcuchem `ledger`, w stanie życia ze
-    /// `stage` i z zegarem strażnika `clock` ([`crate::clock`]). Sam sprawdza co sekundę, czy
-    /// program przyjmuje połączenie ([`crate::listens`]), dla widoku.
+    /// `stage` i z zegarem strażnika `clock` ([`crate::clock`]). Widok podaje ostatni wynik
+    /// `listens`: czy program przyjął połączenie przy ostatniej próbie, którą strażnik robi sam
+    /// ([`crate::listens::follow`]), nigdy na żądanie widoku.
     ///
     /// # Panics
     ///
@@ -118,6 +119,7 @@ impl<L: Ledger> Guard<L> {
         settings: Settings,
         ledger: L,
         upstream: SocketAddr,
+        listens: tokio::sync::watch::Receiver<bool>,
         stage: tokio::sync::watch::Receiver<Stage>,
         clock: Clock,
     ) -> Self {
@@ -146,7 +148,7 @@ impl<L: Ledger> Guard<L> {
             catalog_version: settings.catalog_version,
             service_name: settings.service_identity.clone(),
             lease: settings.lease.clone(),
-            listens: crate::listens::follow(upstream),
+            listens,
         })))
         .with_compression(connectrpc::CompressionRegistry::new())
         .with_limits(

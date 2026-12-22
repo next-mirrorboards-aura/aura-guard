@@ -324,6 +324,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         settings,
         ledger,
         envelope.upstream,
+        crate::listens::follow(envelope.upstream),
         stage_seen.clone(),
         clock.as_clock(),
     );

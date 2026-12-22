@@ -2497,3 +2497,70 @@ async fn a_call_signed_for_another_lease_is_refused_before_the_chain() {
     guard.stop().await;
     echo.stop().await;
 }
+
+/// Pytania o widok nie otwierają połączeń z programem: widok czyta ostatni wynik prób, które
+/// strażnik robi sam ([`aura_guard::listens`]), więc nikt z zewnątrz nie każe mu łączyć się
+/// z programem częściej. Program tu tylko liczy połączenia, a wynik prób podaje test.
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_for_the_view_opens_no_connection_to_the_program() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use aura_guard::ledger::Standing;
+
+    let program = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = program.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counting = {
+        let accepted = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((connection, _)) = program.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                drop(connection);
+            }
+        })
+    };
+    let chain = FakeChain::new();
+    chain.stand(Standing {
+        installation: INSTALLATION.to_owned(),
+        aura_height: 41,
+        chain_id: "mirrorboards-test".to_owned(),
+        mirrorboards_height: 17,
+        mirrorboards_time: 1,
+        service: 2,
+        pin_sequence: 0,
+        policy_ready: true,
+        ours: Some(7),
+    });
+    let (_stage, stage) = tokio::sync::watch::channel(aura_guard::stage::Stage::Serving {
+        instance: INSTANCE,
+        token: token(),
+        sequence: 7,
+    });
+    let (_listens, listens) = tokio::sync::watch::channel(true);
+    let guarding = with_listens(
+        settings(),
+        chain,
+        format!("http://{address}").parse().unwrap(),
+        listens,
+        stage,
+        aura_guard::clock::GuardClock::new().as_clock(),
+    )
+    .await;
+    let client = GuardClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(guarding.uri()).with_protocol(Protocol::Connect),
+    );
+    for _ in 0..50 {
+        let view = client
+            .view(ViewRequest::default())
+            .await
+            .unwrap()
+            .into_owned();
+        assert!(view.service_listens);
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 0);
+
+    guarding.stop().await;
+    counting.abort();
+}

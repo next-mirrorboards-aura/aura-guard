@@ -981,6 +981,16 @@ pub async fn staged(
     on_clock(settings, chain, service, stage, clock.as_clock()).await
 }
 
+/// Adres usługi `service`.
+fn upstream(service: &http::Uri) -> std::net::SocketAddr {
+    service
+        .authority()
+        .expect("the service has an address")
+        .as_str()
+        .parse()
+        .expect("the service is at a socket address")
+}
+
 async fn on_clock(
     settings: Settings,
     chain: Arc<FakeChain>,
@@ -988,16 +998,30 @@ async fn on_clock(
     stage: tokio::sync::watch::Receiver<Stage>,
     clock: aura_guard::clock::Clock,
 ) -> Running {
+    let listens = aura_guard::listens::follow(upstream(&service));
+    with_listens(settings, chain, service, listens, stage, clock).await
+}
+
+/// Strażnik usługi `service`, którego widok podaje `listens` zamiast prób strażnika.
+pub async fn with_listens(
+    settings: Settings,
+    chain: Arc<FakeChain>,
+    service: http::Uri,
+    listens: tokio::sync::watch::Receiver<bool>,
+    stage: tokio::sync::watch::Receiver<Stage>,
+    clock: aura_guard::clock::Clock,
+) -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let upstream = service
-        .authority()
-        .expect("the service has an address")
-        .as_str()
-        .parse()
-        .expect("the service is at a socket address");
-    let guard = Guard::new(settings, SharedChain(chain), upstream, stage, clock);
+    let guard = Guard::new(
+        settings,
+        SharedChain(chain),
+        upstream(&service),
+        listens,
+        stage,
+        clock,
+    );
     let served = tokio::spawn(server.serve_http(guard, &[], async move {
         let _ = stopped.await;
     }));
