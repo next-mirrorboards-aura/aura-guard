@@ -1005,3 +1005,28 @@ async fn an_unbound_guard_never_refuses_for_good() {
     unbound(&world, instance, 0).await;
     assert!(!matches!(*world.stage.borrow(), Stage::Refusing { .. }));
 }
+
+/// Wiązanie z tym strażnikiem o niższym liczniku niż wiązanie bieżącej instancji nie wraca do
+/// obsługi z nową instancją: zapadka ledgera go nie przepuszcza, a gdyby jednak, strażnik jest
+/// bez wiązania (przegląd kodu K18.6, 3).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lower_binding_of_this_guard_does_not_serve() {
+    let mut world = World::new().await;
+    let (_handed, _) = world.serving(1).await;
+    world.chain.bind(Bound::Ours { sequence: 5 });
+    let instance = served(&mut world, 5).await;
+
+    world.chain.bind(Bound::Ours { sequence: 3 });
+    world
+        .until(|stage| !matches!(stage, Stage::Serving { sequence: 5, .. }))
+        .await;
+    assert!(
+        matches!(*world.stage.borrow(), Stage::Unbound { sequence: 3, .. }),
+        "{:?}",
+        *world.stage.borrow()
+    );
+    unbound(&world, instance, 3).await;
+
+    world.chain.bind(Bound::Ours { sequence: 5 });
+    assert_eq!(served(&mut world, 5).await, instance);
+}
