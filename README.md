@@ -129,10 +129,9 @@ restart nie ma z czego wstać i gubi zapadkę.
 
 **Klucz stanu** (32 losowe bajty, sekret `state-key`) należy do jednego strażnika: jest stały
 między restartami i zmienia się razem z punktem. Przychodzi tylko pakietem sekretów, który
-otwiera komórka, a strażnik dostaje z niego sam klucz ([Życie strażnika](#życie-strażnika)); na hoście localnetu axmx losuje go przy
-każdym `up`, podaje adapterowi `aura-guard` w `AURA_GUARD_STATE_KEY` i trzyma w pliku 0600
-`guard-state.key`. Nowy klucz unieważnia stary plik: strażnik wraca do punktu z koperty
-i nadpisuje plik przy pierwszym zapisie. Kto zna klucz, napisze plik, z którego strażnik wstanie,
+otwiera komórka, a strażnik dostaje z niego sam klucz ([Życie strażnika](#życie-strażnika)).
+Nowy klucz unieważnia stary plik: strażnik wraca do punktu z koperty i nadpisuje plik przy
+pierwszym zapisie. Kto zna klucz, napisze plik, z którego strażnik wstanie,
 więc klucz jest korzeniem zaufania równym punktowi. Ani dziennik, ani `Debug` koperty, ani błąd
 odczytu klucza nie pokazują jego znaków; klucz leży na stercie i jest czyszczony przy zwolnieniu,
 ale wewnętrzny stan HMAC (`hmac` 0.12) i środowisko procesu już nie.
@@ -148,7 +147,7 @@ ale wewnętrzny stan HMAC (`hmac` 0.12) i środowisko procesu już nie.
   stary plik wskazuje wysokość: strażnik nie wstanie (łańcuch od punktu przeczy zapisanemu albo
   jest niższy niż zapisany stan, wtedy ponawia z powodem). Operator usuwa wtedy `trust.state`
   i `ratchet.json` po sprawdzeniu, że nowa aura jest tą, której strażnik ma służyć, albo daje nowy
-  klucz stanu. Każdy `up` localnetu daje strażnikowi świeży katalog stanu.
+  klucz stanu.
 - Dostawca trzyma plik stanu poza komórką (FW-305): może oddać najwyżej starszy prawdziwy plik
   albo żaden. Starszy plik z tym samym punktem to wejście z wcześniejszego zaufanego bloku, który
   musi być wciąż w okresie zaufania.
@@ -557,12 +556,8 @@ w zmiennej z jego przedrostkiem; pozostałych zmiennych procesu nie czyta.
 Sondę zdrowia `grpc.health.v1.Health` strażnik obsługuje bez podpisu od startu; mówi `SERVING`
 tylko w stanie `Serving`, a od zamykania `NOT_SERVING` (`korea::server::Server::ready_when`).
 
-W komórce strażnika uruchamia `aura-cell` (S4). Binarka `aura-guard` to adapter hosta localnetu
-(cecha `localnet-host`, bez niej się nie buduje): bierze klucz stanu z `AURA_GUARD_STATE_KEY`
-(64 małe litery szesnastkowe), wyjmuje go ze zmiennych konfiguracji i podaje jako jedną dostawę
-z czasem podpisu „teraz” i najmniejszą wysokością 0. Na hoście nie ma nadawcy, klucza HPKE ani
-starego pakietu do powtórzenia; najem, nadawcę i epokę axmx podaje jak komórka. Adapter znika w S7. Na localnecie strażnika uruchamia `axmx`, który przy każdym
-`up` losuje klucz stanu, bierze punkt kontrolny i czeka na widok strażnika.
+Strażnika uruchamia `aura-cell` w komórce (S4), także na localnecie; `aura-guard` to sama
+biblioteka, bez własnej binarki.
 
 ## Układ
 
@@ -580,13 +575,10 @@ starego pakietu do powtórzenia; najem, nadawcę i epokę axmx podaje jak komór
 - `src/ratchet.rs`: zapadka.
 - `src/nonces.rs`: pamięć nonce.
 - `src/refusal.rs`: tabela powodów i odpowiedź w protokole żądania.
-- `src/main.rs`: adapter hosta localnetu (cecha `localnet-host`).
 
 ## Testy
 
-`cargo test -p aura-guard`: prawdziwe echo i atrapa łańcucha w procesie testu. Testy adaptera
-hosta biegną z `--features localnet-host`; heavy włącza je sam (krok `features`, znacznik
-`test-features` w Cargo.toml). Testy
+`cargo test -p aura-guard`: prawdziwe echo i atrapa łańcucha w procesie testu. Testy
 `tests/ledger.rs` sprawdzają `ProvenLedger` na prawdziwych dowodach magazynu Cosmos SDK
 z wektorów `mirrorboards-chain-sdk` (`testdata/proof/vectors.json`): wpisy z dowodem, wpis,
 którego dowód nie dowodzi (zmieniona wartość, ukryte odwołanie, inny klucz, korzeń innej
@@ -619,31 +611,6 @@ zmianie zbioru, rosnący odstęp po odmowie bloku,
 wysokość z `/header` tylko jako cel, długa droga przez zbiory bez wspólnych walidatorów w kilku
 odświeżeniach z terminem i termin, który mieści tylko dwa bloki (front bisekcji).
 
-Test na localnecie: usługa strażnika `mania/echo` na łańcuchu Mirrorboards (test ją zakłada
-stałymi kluczami testowymi, gdy jej nie ma, a `mania` jest wolna albo jego), przypięta polityka
-ze zgodą dla każdego (bez niej strażnik odmawia każdego wywołania), losowy dzwoniący, delegacja klucza urządzenia,
-`Say` i `Watch` przez strażnika z dzwoniącym w echo, odmowy bez podpisu, z cudzym celem i po
-odwołaniu klucza. Nową tożsamość i odwołanie strażnik widzi, gdy ich blok dojdzie do kopii,
-więc test czeka na nie najwyżej 30 s. Politykę przypina tymi samymi funkcjami aura-chain-sdk co
-`x service pin` (`catalog::pin_content`, `catalog::sign_pin` kluczem tożsamości usługi,
-`Chain::service_proof`, `catalog::pin_message`) z losowego konta aury, które jest adminem polityki, a zasila je
-operator localnetu przez `akash`; potem czeka, aż widok strażnika czyta aurę ze stanu na
-wysokości bloku przypięcia albo wyższej. Zachowanie echo przy zmianach polityki sprawdza test `x`
-`echo_obeys_its_pinned_policy`. Odmowę przy nieświeżej kopii, gdy węzeł Mirrorboards
-działa, sprawdza e2e axmx (`mirrorlink_test.go`).
-
-```
-axmx localnet up
-cargo test -p aura-guard --test localnet -- --ignored
-axmx localnet down
-```
-
-Test idzie na własnym świeżym localnecie, jak każdy test localnetu: nie zależy od kolejności
-względem innych, a `mania` i `mania/echo`, które zakłada stałymi kluczami testowymi, zostają na
-jego localnecie.
-
-Na innych portach niż domyślne: `AXMX_E2E_PORTS=<pierwszy>-<ostatni>` (jeden zakres szesnastu
-portów, pierwsze dziesięć w kolejności flag `axmx localnet up`, jak w testach e2e axmx); test bierze
-z niego gRPC Mirrorboards (trzeci), RPC (piąty) i gRPC (szósty) aury i strażnika (siódmy).
-Katalog localnetu (`akash` i keyring operatora): `AXMX_E2E_HOME` albo domyślny katalog
-`axmx localnet up`.
+Strażnika w komórce na localnecie sprawdzają testy `x` (E1 i E4: podpisane wywołanie z dzwoniącym
+w echo, odmowy bez podpisu, z cudzym celem i po odwołaniu klucza, odmowa przy nieświeżej kopii)
+i e2e axmx.

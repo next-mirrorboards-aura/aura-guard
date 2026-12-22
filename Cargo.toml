@@ -6,21 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# Proces strażnika na hoście localnetu: adapter, który podaje klucz stanu ze środowiska jako
-# pakiet sekretów (L5 przeglądu planu K17 S3). W komórce strażnik żyje w aura-cell, a ten proces
-# znika w S7; bez cechy `localnet-host` się nie buduje, więc żaden obraz go nie bierze przypadkiem.
-[[bin]]
-name = "aura-guard"
-path = "src/main.rs"
-required-features = ["localnet-host"]
-
-[features]
-localnet-host = []
-
-# heavy features: testy i clippy z adapterem hosta, którego kroki workspace'u bez cech nie budują.
-[package.metadata.mirrorboards]
-test-features = ["localnet-host"]
-
 [dependencies]
 aura-chain-sdk = { workspace = true, features = ["rpc", "secrets"] }
 aura-policy = { workspace = true }
