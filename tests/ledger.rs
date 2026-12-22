@@ -1620,3 +1620,32 @@ async fn a_ratchet_that_cannot_be_written_holds_back_only_a_new_binding_of_this_
     s.refresh().await.unwrap();
     assert_eq!(bound_of(&s).await.0, Bound::Ours { sequence: 4 });
 }
+
+/// Bramka niegotowa zamyka także wtedy, gdy ta sama migawka niesie nowe wiązanie z tym
+/// strażnikiem, a zapadki nie da się zapisać: wchodzi od razu z wiązaniem pokazanej migawki,
+/// a nowe wiązanie (nowa instancja) czeka na zapis (przegląd kodu K18.6, 2).
+#[tokio::test]
+async fn a_closing_gate_with_a_new_binding_enters_without_the_ratchet() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.bind(Some(ours(5)));
+    s.aura.to("pinned");
+    s.refresh().await.unwrap();
+    ready(&gate_of(&s).await.0);
+    assert_eq!(bound_of(&s).await.0, Bound::Ours { sequence: 5 });
+
+    let permissions = |mode: u32| {
+        std::fs::set_permissions(s.state.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    permissions(0o500);
+    s.aura.bind(Some(ours(7)));
+    s.aura.to("unpinned");
+    refused(s.refresh().await, "the ratchet");
+    assert_eq!(gate_of(&s).await.0, GateState::Unready(Unready::Unpinned));
+    assert_eq!(bound_of(&s).await.0, Bound::Ours { sequence: 5 });
+
+    permissions(0o700);
+    s.refresh().await.unwrap();
+    assert_eq!(bound_of(&s).await.0, Bound::Ours { sequence: 7 });
+}

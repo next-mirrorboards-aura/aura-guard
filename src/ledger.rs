@@ -365,7 +365,36 @@ enum Fetched {
     Gone { aura_height: u64, reason: String },
 }
 
+/// Co odświeżenie publikuje, gdy zapis zapadki się nie uda ([`ProvenLedger::closing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    /// Całą migawkę albo stan bez korzenia: nic nie otwiera.
+    Whole,
+    /// Migawkę z tym wiązaniem zamiast nowego wiązania z tym strażnikiem: bramka zamyka.
+    Without(Bound),
+    /// Nic: migawka otwiera.
+    Not,
+}
+
 impl Fetched {
+    /// To samo pobranie z wiązaniem `bound` zamiast przeczytanego.
+    fn bound_as(self, bound: Bound) -> Self {
+        match self {
+            Self::Root {
+                anchor,
+                state,
+                marks,
+                ..
+            } => Self::Root {
+                anchor,
+                state,
+                bound,
+                marks,
+            },
+            gone => gone,
+        }
+    }
+
     fn aura_height(&self) -> u64 {
         match self {
             Self::Root { anchor, .. } => anchor.aura_height,
@@ -522,7 +551,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 ..Raised::default()
             },
         };
-        let closes = self.closes(&fetched);
+        let closing = self.closing(&fetched);
         let ratchet = Arc::clone(&self.ratchet);
         let installation = self.installation.clone();
         let saved = tokio::task::spawn_blocking(move || ratchet.save(&installation, raised))
@@ -530,23 +559,32 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             .map_err(|_| error("the write of the ratchet stopped"))
             .and_then(|saved| saved.map_err(|failure| error(failure.to_string())));
         if let Err(failure) = saved {
-            // Błąd zapisu tylko zamyka: stan, który niczego nie otwiera, wchodzi i bez zapadki,
-            // a stan, który otwiera, czeka na zapis.
-            if closes {
-                let _ = self.publish(fetched);
+            // Błąd zapisu tylko zamyka: to, co zamyka, wchodzi i bez zapadki, a to, co otwiera,
+            // czeka na zapis.
+            match closing {
+                Closing::Whole => {
+                    let _ = self.publish(fetched);
+                }
+                Closing::Without(shown) => {
+                    let _ = self.publish(fetched.bound_as(shown));
+                }
+                Closing::Not => {}
             }
             return Err(failure);
         }
         self.publish(fetched)
     }
 
-    /// Czy `fetched` tylko zamyka, więc wchodzi także bez zapisu zapadki: udowodniony stan bez
-    /// korzenia albo migawka, w której nic nie otwiera się na nowo. Otwiera bramka gotowa
-    /// i wiązanie z tym strażnikiem o liczniku innym niż w bieżącej migawce (nowa instancja
-    /// strażnika, FW-321), więc obie czekają na zapis (przegląd zagrożeń K18.6, 2).
-    fn closes(&self, fetched: &Fetched) -> bool {
+    /// Co z `fetched` wchodzi także bez zapisu zapadki. Otwiera bramka gotowa i wiązanie z tym
+    /// strażnikiem o liczniku innym niż w bieżącej migawce (nowa instancja strażnika, FW-321),
+    /// więc oba czekają na zapis (przegląd zagrożeń K18.6, 2). Udowodniony stan bez korzenia
+    /// i migawka, w której nic nie otwiera się na nowo, wchodzą całe. Bramka niegotowa z nowym
+    /// wiązaniem z tym strażnikiem zamyka zawsze: wchodzi z wiązaniem bieżącej migawki (albo
+    /// [`Bound::Unchecked`], gdy go nie ma), więc nowa instancja dalej czeka na zapis
+    /// (przegląd kodu K18.6, 2).
+    fn closing(&self, fetched: &Fetched) -> Closing {
         let (state, bound) = match fetched {
-            Fetched::Gone { .. } => return true,
+            Fetched::Gone { .. } => return Closing::Whole,
             Fetched::Root { state, bound, .. } => (state, bound),
         };
         let current = self.current.lock().expect("the root lock is not poisoned");
@@ -554,9 +592,17 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             .snapshot
             .as_ref()
             .ok()
-            .and_then(|snapshot| snapshot.gate.bound().ours());
-        let rebinds = bound.ours().is_some_and(|sequence| shown != Some(sequence));
-        !rebinds && (matches!(state, GateState::Unready(_)) || bound.ours().is_none())
+            .map(|snapshot| snapshot.gate.bound());
+        let rebinds = bound
+            .ours()
+            .is_some_and(|sequence| shown.and_then(|shown| shown.ours()) != Some(sequence));
+        let unready = matches!(state, GateState::Unready(_));
+        match (rebinds, unready) {
+            (false, true) => Closing::Whole,
+            (false, false) if bound.ours().is_none() => Closing::Whole,
+            (true, true) => Closing::Without(shown.unwrap_or(Bound::Unchecked)),
+            _ => Closing::Not,
+        }
     }
 
     /// Publikuje to, co odświeżenie przyjęło: migawkę z bramką albo stan bez korzenia.
