@@ -38,6 +38,8 @@ pub const INSTALLATION: &str = "aura-test";
 pub const ECHO: &str = "xboards.echo.v1.Echo";
 pub const SAY: &str = "/xboards.echo.v1.Echo/Say";
 pub const TARGET: &str = "mania/echo";
+/// Domyślny limit wywołań strażnika z SDK.
+pub const MAX_CALLS: usize = aura_chain_sdk::cell::guard_envelope::DEFAULT_MAX_CALLS as usize;
 /// Najem komórki strażnika w testach (`AURA_CELL_LEASE`).
 pub const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
 /// Wersja wpisu katalogu echo, którą obsługuje strażnik testów.
@@ -932,8 +934,9 @@ pub fn settings() -> Settings {
         body_timeout: aura_guard::BODY_TIMEOUT,
         stream_timeout: aura_guard::STREAM_TIMEOUT,
         unary_timeout: aura_guard::UNARY_TIMEOUT,
-        max_calls: aura_guard::MAX_CALLS,
-        calls_per_identity: aura_guard::CALLS_PER_IDENTITY,
+        max_calls: MAX_CALLS,
+        calls_per_identity: aura_chain_sdk::cell::guard_envelope::DEFAULT_CALLS_PER_IDENTITY
+            as usize,
         body_bytes_in_flight: aura_guard::BODY_BYTES_IN_FLIGHT,
         body_bytes_per_identity: aura_guard::BODY_BYTES_PER_IDENTITY,
     }

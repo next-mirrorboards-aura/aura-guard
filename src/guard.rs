@@ -820,17 +820,23 @@ mod tests {
 
     #[test]
     fn the_connection_window_holds_the_stream_windows_of_all_calls() {
+        use aura_chain_sdk::cell::guard_envelope::{DEFAULT_MAX_CALLS, MOST_CALLS};
+
         use crate::{SERVICE_STREAM_WINDOW, service_connection_window};
 
+        let calls = |calls: u64| usize::try_from(calls).unwrap();
         assert_eq!(service_connection_window(1), Some(SERVICE_STREAM_WINDOW));
         assert_eq!(
-            service_connection_window(crate::MAX_CALLS),
+            service_connection_window(calls(DEFAULT_MAX_CALLS)),
             Some(32 * 1024 * 1024)
         );
+        // Najwyższy limit, który przyjmuje koperta, mieści się w jednym połączeniu, a następny już
+        // nie: SDK nie przepuści limitu, na który strażnik nie ma okna.
         assert_eq!(
-            service_connection_window(8191),
+            service_connection_window(calls(MOST_CALLS)),
             Some(8191 * SERVICE_STREAM_WINDOW)
         );
+        assert_eq!(service_connection_window(calls(MOST_CALLS + 1)), None);
         for calls in [8192, usize::MAX] {
             assert_eq!(service_connection_window(calls), None, "{calls}");
         }

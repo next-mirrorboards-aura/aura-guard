@@ -9,20 +9,17 @@
 //! operator z etykiety poda; strażnik ufa jej tak samo jak najmowi.
 
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use aura_chain_sdk::binding::ManifestService;
 use aura_chain_sdk::cell::guard_config::{GUARD_CONFIG_PREFIXES, GuardConfig};
+use aura_chain_sdk::cell::guard_envelope::{self, DEFAULT_CALLS_PER_IDENTITY, DEFAULT_MAX_CALLS};
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::light::Checkpoint;
-use aura_chain_sdk::proto::aura::guard::v1::GUARD_SERVICE_NAME;
 use aura_chain_sdk::secrets::SenderKey;
 use korea::caller::CallerEnvelope;
 use korea::envelope::{Envelope, NonZeroDuration, Variables};
 use korea::server::ServerEnvelope;
-
-use crate::service_connection_window;
 
 /// Konfiguracja strażnika, sprawdzona w całości.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,9 +43,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// Konfiguracja ze zmiennych `variables`: koperty `aura_guard` i `korea_caller`, limity
-    /// i punkt kontrolny. Odmawia, gdy którakolwiek z kopert strażnika ma zmienną, której nie
-    /// zna; z koperty `korea_server` strażnik przyjmuje tylko adres nasłuchu (od aura-cell),
+    /// Konfiguracja ze zmiennych `variables`: koperty `aura_guard` i `korea_caller` i punkt
+    /// kontrolny. Odmawia, gdy którakolwiek z kopert strażnika ma zmienną, której nie zna, i gdy
+    /// wartość koperty `aura_guard` nie ma swojego jedynego zapisu ([`read_guard`]); z koperty `korea_server` strażnik przyjmuje tylko adres nasłuchu (od aura-cell),
     /// a reszta jego ustawień serwera to wartości domyślne korea w mierzonym obrazie: najemca
     /// nie steruje serwerem strażnika, a jego własne `KOREA_SERVER_*` nie są dwuznaczne
     /// (K17 S6, Q-S6-1).
@@ -65,10 +62,9 @@ impl Config {
                 unknown.join(", ")
             ));
         }
-        let guard = GuardEnvelope::read(variables).map_err(|error| error.to_string())?;
+        let guard = read_guard(variables)?;
         let caller = CallerEnvelope::read(variables).map_err(|error| error.to_string())?;
         let cell = CellEnvelope::read(variables).map_err(|error| error.to_string())?;
-        limits(&guard)?;
         let checkpoint = checkpoint(&guard)?;
         let lease =
             Lease::parse(&cell.lease).map_err(|error| format!("AURA_CELL_LEASE: {error}"))?;
@@ -102,9 +98,10 @@ pub struct GuardEnvelope {
     /// Wysokość punktu kontrolnego instalacji (FW-296): nagłówka aury, od którego lekki klient
     /// strażnika ufa łańcuchowi. Kopertę w produkcji składa `x deploy` z konfiguracji instalacji
     /// sprawdzonej podpisem operatora (FW-298), na localnecie axmx; strażnik nie pobiera punktu
-    /// sam. Co najmniej 2: okres zaufania wynika z dowodu stanu na wysokości o jeden niższej.
+    /// sam. Od 3 do `i64::MAX` (sprawdza SDK): okres zaufania wynika z dowodu stanu na wysokości
+    /// o jeden niższej.
     pub checkpoint_height: u64,
-    /// Skrót nagłówka punktu kontrolnego: 64 znaki szesnastkowe.
+    /// Skrót nagłówka punktu kontrolnego: 64 małe cyfry szesnastkowe.
     pub checkpoint_hash: String,
     /// Adres gRPC węzła łańcucha Mirrorboards: wpisy z dowodem. Strażnik mu nie ufa.
     pub chain: SocketAddr,
@@ -159,12 +156,52 @@ pub struct GuardEnvelope {
     /// Najdłuższy czas na odpowiedź usługi na wywołanie Connect bez strumienia: cała akcja.
     #[field(default = "5m")]
     pub unary_timeout: NonZeroDuration,
-    /// Limit wywołań w locie całego strażnika; nie większy niż limit strumieni usługi.
-    #[field(default = "128")]
-    pub max_calls: NonZeroU32,
-    /// Przydział wywołań w locie jednej tożsamości.
-    #[field(default = "32")]
-    pub calls_per_identity: NonZeroU32,
+    /// Limit wywołań w locie całego strażnika, od 1 do `MOST_CALLS` z SDK; bez zmiennej
+    /// `DEFAULT_MAX_CALLS` z SDK ([`GuardEnvelope::max_calls`]).
+    pub max_calls: Option<u64>,
+    /// Przydział wywołań w locie jednej tożsamości, nie większy niż limit strażnika; bez zmiennej
+    /// `DEFAULT_CALLS_PER_IDENTITY` z SDK ([`GuardEnvelope::calls_per_identity`]).
+    pub calls_per_identity: Option<u64>,
+}
+
+impl GuardEnvelope {
+    /// Limit wywołań w locie całego strażnika: z koperty albo domyślny z SDK.
+    pub fn max_calls(&self) -> usize {
+        calls(self.max_calls.unwrap_or(DEFAULT_MAX_CALLS))
+    }
+
+    /// Przydział wywołań w locie jednej tożsamości: z koperty albo domyślny z SDK.
+    pub fn calls_per_identity(&self) -> usize {
+        calls(
+            self.calls_per_identity
+                .unwrap_or(DEFAULT_CALLS_PER_IDENTITY),
+        )
+    }
+}
+
+/// Liczba wywołań z koperty, najwyżej `MOST_CALLS` z SDK ([`read_guard`]).
+fn calls(calls: u64) -> usize {
+    usize::try_from(calls).expect("the calls of the envelope fit in usize")
+}
+
+/// Koperta strażnika z `variables`, gdy każda jej wartość ma swój jedyny zapis
+/// (`guard_envelope::check_values` z SDK, te same reguły i wektory co u providera, operatora
+/// i w `x`). Sprawdza wartości surowe, zanim odczyt koperty je przytnie: jedna wartość ma jeden
+/// zapis, więc jeden skrót konfiguracji, a wartość w innym zapisie to odmowa, nigdy cicha
+/// poprawka. Wartość spoza UTF-8 to odmowa z nazwą zmiennej. Reguł z SDK strażnik nie powtarza.
+fn read_guard(variables: &Variables) -> Result<GuardEnvelope, String> {
+    let mut pairs = Vec::new();
+    for (name, value) in variables.pairs() {
+        if !name.starts_with(guard_envelope::PREFIX) {
+            continue;
+        }
+        let value = value
+            .to_str()
+            .ok_or_else(|| format!("{name} is not UTF-8"))?;
+        pairs.push((name, value));
+    }
+    guard_envelope::check_values(pairs).map_err(|refusal| refusal.to_string())?;
+    GuardEnvelope::read(variables).map_err(|error| error.to_string())
 }
 
 /// Koperta komórki, z której strażnik bierze tylko najem i usługę manifestu.
@@ -178,28 +215,23 @@ pub struct CellEnvelope {
     pub manifest_service: String,
 }
 
-/// Klucz nadawcy z koperty: 32 bajty szesnastkowo, punkt spoza małego podgrupowania.
+/// Klucz nadawcy z koperty: punkt spoza małego podgrupowania (zapis sprawdza SDK).
 fn sender(envelope: &GuardEnvelope) -> Result<SenderKey, String> {
-    let mut bytes = [0; 32];
-    hex::decode_to_slice(&envelope.sender, &mut bytes)
-        .map_err(|_| "AURA_GUARD_SENDER is not 64 hexadecimal characters".to_owned())?;
-    SenderKey::from_bytes(bytes).map_err(|error| format!("AURA_GUARD_SENDER: {error}"))
+    SenderKey::from_bytes(bytes_32("AURA_GUARD_SENDER", &envelope.sender)?)
+        .map_err(|error| format!("AURA_GUARD_SENDER: {error}"))
 }
 
-/// Skrót programu z koperty: dokładnie 64 małe cyfry szesnastkowe, tak jak pisze go `x`
-/// (`aura_chain_sdk::cell::guard_envelope::WORKLOAD_DIGEST`); inny zapis zmieniłby skrót
-/// konfiguracji bez zmiany programu.
+/// Skrót programu z koperty (`aura_chain_sdk::cell::guard_envelope::WORKLOAD_DIGEST`).
 fn workload_digest(envelope: &GuardEnvelope) -> Result<[u8; 32], String> {
-    let text = &envelope.workload_digest;
+    bytes_32("AURA_GUARD_WORKLOAD_DIGEST", &envelope.workload_digest)
+}
+
+/// 32 bajty z 64 cyfr szesnastkowych zmiennej `name`, których zapis sprawdził już SDK
+/// ([`read_guard`]).
+fn bytes_32(name: &str, text: &str) -> Result<[u8; 32], String> {
     let mut bytes = [0; 32];
-    let lower = text
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-    if !lower || hex::decode_to_slice(text, &mut bytes).is_err() {
-        return Err(
-            "AURA_GUARD_WORKLOAD_DIGEST is not 64 lowercase hexadecimal characters".to_owned(),
-        );
-    }
+    hex::decode_to_slice(text, &mut bytes)
+        .map_err(|_| format!("{name} is not 64 hexadecimal digits"))?;
     Ok(bytes)
 }
 
@@ -236,56 +268,15 @@ fn server_unknown(variables: &Variables) -> Vec<String> {
         .collect()
 }
 
-/// Punkt kontrolny z koperty: chain-id instalacji, wysokość od 3 do `i64::MAX` i skrót 32 bajty.
+/// Punkt kontrolny z koperty: chain-id instalacji, wysokość i skrót nagłówka. Wysokość od 3 do
+/// `i64::MAX` (okres zaufania wynika z dowodu stanu pod punktem, a aura nie dowodzi stanu
+/// wysokości 1) i zapis skrótu sprawdza SDK ([`read_guard`]).
 fn checkpoint(envelope: &GuardEnvelope) -> Result<Checkpoint, String> {
-    if envelope.checkpoint_height < 3 {
-        return Err(format!(
-            "AURA_GUARD_CHECKPOINT_HEIGHT ({}) is below 3: the trust period is proven by the state below the checkpoint, and aura proves no state of height 1",
-            envelope.checkpoint_height
-        ));
-    }
-    if i64::try_from(envelope.checkpoint_height).is_err() {
-        return Err(format!(
-            "AURA_GUARD_CHECKPOINT_HEIGHT ({}) is above the heights of a CometBFT chain",
-            envelope.checkpoint_height
-        ));
-    }
-    let mut hash = [0; 32];
-    hex::decode_to_slice(&envelope.checkpoint_hash, &mut hash)
-        .map_err(|_| "AURA_GUARD_CHECKPOINT_HASH is not 64 hexadecimal characters".to_owned())?;
     Ok(Checkpoint {
         chain_id: envelope.installation.clone(),
         height: envelope.checkpoint_height,
-        hash,
+        hash: bytes_32("AURA_GUARD_CHECKPOINT_HASH", &envelope.checkpoint_hash)?,
     })
-}
-
-/// Limity koperty, których nie sprawdza sam typ pola: przydział tożsamości mieści się w limicie
-/// strażnika (przegląd K8), inaczej strażnik nie wstaje z jasnym błędem zamiast paniki. Usługa za
-/// strażnikiem nie jest usługą samego strażnika, której metody strażnik obsługuje sam.
-fn limits(envelope: &GuardEnvelope) -> Result<(), String> {
-    if envelope.service_type == GUARD_SERVICE_NAME {
-        return Err(format!(
-            "AURA_GUARD_SERVICE_TYPE is {GUARD_SERVICE_NAME}, the service of the guard itself"
-        ));
-    }
-    if envelope.catalog_version == 0 {
-        return Err("AURA_GUARD_CATALOG_VERSION is 0: catalog versions start from 1".to_owned());
-    }
-    if envelope.calls_per_identity > envelope.max_calls {
-        return Err(format!(
-            "AURA_GUARD_CALLS_PER_IDENTITY ({}) is greater than AURA_GUARD_MAX_CALLS ({})",
-            envelope.calls_per_identity, envelope.max_calls
-        ));
-    }
-    let max_calls = usize::try_from(envelope.max_calls.get()).expect("u32 fits in usize");
-    if service_connection_window(max_calls).is_none() {
-        return Err(format!(
-            "AURA_GUARD_MAX_CALLS ({}) is above the calls whose HTTP/2 windows fit in one connection to the service",
-            envelope.max_calls
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -294,22 +285,18 @@ mod tests {
 
     use aura_chain_sdk::cell::guard_config::GuardConfig;
 
-    use super::{Config, GuardEnvelope, checkpoint, config_hash, limits, workload_digest};
+    use super::{Config, GuardEnvelope, checkpoint, config_hash, read_guard, workload_digest};
     use korea::caller::CallerEnvelope;
 
     /// Skrót programu z wektora koperty w SDK (`guard-envelope.json`).
     const DIGEST: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
-    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF";
+    const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     /// Klucz Ed25519 z ziarna `[9; 32]` (złoty wektor pakietu w SDK).
     const SENDER: &str = "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618";
     const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
     const OTHER_LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/2/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
 
-    fn envelope(max_calls: &str, calls_per_identity: &str) -> GuardEnvelope {
-        envelope_of("xboards.echo.v1.Echo", max_calls, calls_per_identity)
-    }
-
-    fn envelope_of(service_type: &str, max_calls: &str, calls_per_identity: &str) -> GuardEnvelope {
+    fn envelope() -> GuardEnvelope {
         GuardEnvelope::read(&Variables::from_pairs([
             ("AURA_GUARD_AURA", "127.0.0.1:9190"),
             ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
@@ -320,14 +307,12 @@ mod tests {
             ("AURA_GUARD_INSTALLATION", "aura-test"),
             ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
             ("AURA_GUARD_WORKLOAD_DIGEST", DIGEST),
-            ("AURA_GUARD_SERVICE_TYPE", service_type),
+            ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
             ("AURA_GUARD_SENDER", SENDER),
             ("AURA_GUARD_EPOCH", "1"),
             ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
-            ("AURA_GUARD_MAX_CALLS", max_calls),
-            ("AURA_GUARD_CALLS_PER_IDENTITY", calls_per_identity),
         ]))
         .unwrap()
     }
@@ -353,10 +338,7 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(error.to_string().contains("AURA_GUARD_AURA_RPC"), "{error}");
-        assert_eq!(
-            envelope("32", "32").aura_rpc,
-            "127.0.0.1:26757".parse().unwrap()
-        );
+        assert_eq!(envelope().aura_rpc, "127.0.0.1:26757".parse().unwrap());
     }
 
     /// Katalog stanu z zapadką jest wymagany (KP3): bez niego strażnik nie wstaje.
@@ -381,68 +363,132 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("AURA_GUARD_STATE"), "{error}");
         assert_eq!(
-            envelope("32", "32").state,
+            envelope().state,
             std::path::PathBuf::from("/var/lib/aura-guard")
         );
     }
 
+    /// Bez zmiennych limitów strażnik bierze wartości domyślne z SDK, te same, które zna
+    /// provider i operator; podane bierze takie, jakie są.
     #[test]
-    fn the_share_of_an_identity_fits_in_the_limit_of_the_guard() {
-        assert_eq!(limits(&envelope("32", "32")), Ok(()));
-        assert_eq!(limits(&envelope("8191", "32")), Ok(()));
-        assert!(
-            limits(&envelope("8192", "32"))
-                .unwrap_err()
-                .contains("AURA_GUARD_MAX_CALLS (8192)")
-        );
-        assert_eq!(limits(&envelope("128", "32")), Ok(()));
+    fn the_calls_without_a_variable_are_the_defaults_of_the_sdk() {
+        use aura_chain_sdk::cell::guard_envelope::{DEFAULT_CALLS_PER_IDENTITY, DEFAULT_MAX_CALLS};
+
+        let calls = |calls: u64| usize::try_from(calls).unwrap();
+        let given = envelope();
         assert_eq!(
-            limits(&envelope("32", "33")),
-            Err(
-                "AURA_GUARD_CALLS_PER_IDENTITY (33) is greater than AURA_GUARD_MAX_CALLS (32)"
-                    .to_owned()
-            )
+            (given.max_calls(), given.calls_per_identity()),
+            (calls(DEFAULT_MAX_CALLS), calls(DEFAULT_CALLS_PER_IDENTITY))
+        );
+        let config = Config::read(&variables(&[
+            ("AURA_GUARD_MAX_CALLS", "8191"),
+            ("AURA_GUARD_CALLS_PER_IDENTITY", "7"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            (config.guard.max_calls(), config.guard.calls_per_identity()),
+            (8191, 7)
         );
     }
 
+    /// Usługa, której typu koperta nie przyjmuje (SDK), to ta, której metody strażnik obsługuje
+    /// sam.
     #[test]
-    fn the_service_behind_the_guard_is_not_the_guard_itself() {
-        assert_eq!(
-            limits(&envelope_of("aura.guard.v1.Guard", "32", "32")),
-            Err(
-                "AURA_GUARD_SERVICE_TYPE is aura.guard.v1.Guard, the service of the guard itself"
-                    .to_owned()
-            )
-        );
-        assert_eq!(
-            limits(&envelope_of("aura.guard.v1.Other", "32", "32")),
-            Ok(())
-        );
+    fn the_service_the_envelope_refuses_is_the_one_the_guard_serves_itself() {
+        use aura_chain_sdk::cell::guard_envelope::GUARD_SERVICE;
+        use aura_chain_sdk::proto::aura::guard::v1::GUARD_SERVICE_NAME;
+
+        assert_eq!(GUARD_SERVICE, GUARD_SERVICE_NAME);
+        let error = Config::read(&with("AURA_GUARD_SERVICE_TYPE", GUARD_SERVICE)).unwrap_err();
+        assert!(error.starts_with("AURA_GUARD_SERVICE_TYPE "), "{error}");
     }
 
-    /// Wersje katalogu zaczynają się od 1 (FW-311): wersja 0 to brak wersji.
+    /// Strażnik przyjmuje dokładnie te koperty, które przyjmuje wspólny wektor SDK
+    /// (`guard-values.json`, ten sam dla Go u providera i operatora i dla `x`), a odmowa nazywa
+    /// tę samą zmienną: wartości są surowe, więc przycięta, ze znakiem, z zerem wiodącym albo
+    /// wielkimi literami to odmowa, nie cicha poprawka.
     #[test]
-    fn the_catalog_version_is_above_zero() {
-        assert_eq!(envelope("32", "32").catalog_version, 3);
-        let zero = GuardEnvelope {
-            catalog_version: 0,
-            ..envelope("32", "32")
+    fn the_guard_takes_exactly_the_values_of_the_shared_vector() {
+        use aura_chain_sdk::cell::guard_envelope::{
+            DEFAULT_CALLS_PER_IDENTITY, DEFAULT_MAX_CALLS, MOST_CALLS,
         };
-        assert_eq!(
-            limits(&zero),
-            Err("AURA_GUARD_CATALOG_VERSION is 0: catalog versions start from 1".to_owned())
+
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            set: std::collections::BTreeMap<String, Option<String>>,
+            refused: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct File {
+            most_calls: u64,
+            default_max_calls: u64,
+            default_calls_per_identity: u64,
+            envelope: Vec<(String, String)>,
+            cases: Vec<Case>,
+        }
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../aura-chain-sdk/testdata/cell/guard-values.json"
         );
+        let file: File =
+            serde_json::from_slice(&std::fs::read(path).expect("plik SDK")).expect("plik SDK");
         assert_eq!(
-            limits(&GuardEnvelope {
-                catalog_version: 1,
-                ..zero
-            }),
-            Ok(())
+            (
+                file.most_calls,
+                file.default_max_calls,
+                file.default_calls_per_identity
+            ),
+            (MOST_CALLS, DEFAULT_MAX_CALLS, DEFAULT_CALLS_PER_IDENTITY)
+        );
+        for case in &file.cases {
+            let mut values: std::collections::BTreeMap<&str, &str> = file
+                .envelope
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            for (name, value) in &case.set {
+                match value {
+                    Some(value) => values.insert(name, value),
+                    None => values.remove(name.as_str()),
+                };
+            }
+            values.insert("AURA_GUARD_STATE", "/var/lib/aura-guard");
+            let read = read_guard(&Variables::from_pairs(values));
+            match (&case.refused, read) {
+                (None, Ok(_)) => {}
+                (Some(name), Err(error)) => {
+                    assert!(
+                        error.starts_with(&format!("{name} ")),
+                        "{}: {error}",
+                        case.name
+                    );
+                }
+                (refused, read) => panic!("{}: {refused:?} but {read:?}", case.name),
+            }
+        }
+        assert!(file.cases.iter().any(|case| case.refused.is_some()));
+        assert!(file.cases.iter().any(|case| case.refused.is_none()));
+    }
+
+    /// Wartość w innym zapisie nie przechodzi przez przycięcie koperty: odmowa nazywa zmienną
+    /// i zapis, którego zmienna wymaga.
+    #[test]
+    fn a_value_out_of_its_form_is_refused_not_set_right() {
+        let error = Config::read(&with("AURA_GUARD_EPOCH", " 1")).unwrap_err();
+        assert!(
+            error.starts_with("AURA_GUARD_EPOCH is \" 1\", not a decimal number"),
+            "{error}"
+        );
+        let error = Config::read(&with("AURA_GUARD_CHECKPOINT_HEIGHT", "07")).unwrap_err();
+        assert!(
+            error.starts_with("AURA_GUARD_CHECKPOINT_HEIGHT "),
+            "{error}"
         );
     }
 
     #[test]
-    fn the_checkpoint_is_of_the_installation_above_height_1_with_a_hash_of_32_bytes() {
+    fn the_checkpoint_is_of_the_installation_with_its_height_and_hash() {
         let read = |height: &str, hash: &str| {
             GuardEnvelope::read(&Variables::from_pairs([
                 ("AURA_GUARD_AURA", "127.0.0.1:9190"),
@@ -469,30 +515,8 @@ mod tests {
                 point.height,
                 hex::encode(point.hash)
             ),
-            ("aura-test", 7, HASH.to_lowercase())
+            ("aura-test", 7, HASH.to_owned())
         );
-        for low in ["1", "2"] {
-            assert!(
-                checkpoint(&read(low, HASH).unwrap())
-                    .unwrap_err()
-                    .contains("below 3")
-            );
-        }
-        assert_eq!(checkpoint(&read("3", HASH).unwrap()).unwrap().height, 3);
-        assert!(
-            checkpoint(&read(&(i64::MAX as u64 + 1).to_string(), HASH).unwrap())
-                .unwrap_err()
-                .contains("above the heights")
-        );
-        assert!(checkpoint(&read(&i64::MAX.to_string(), HASH).unwrap()).is_ok());
-        for hash in ["0123", &format!("{HASH}00"), &HASH.replace('0', "g")] {
-            assert!(
-                checkpoint(&read("7", hash).unwrap())
-                    .unwrap_err()
-                    .contains("AURA_GUARD_CHECKPOINT_HASH"),
-                "{hash}"
-            );
-        }
         let missing = GuardEnvelope::read(&Variables::from_pairs([
             ("AURA_GUARD_AURA", "127.0.0.1:9190"),
             ("AURA_GUARD_AURA_RPC", "127.0.0.1:26757"),
@@ -663,7 +687,7 @@ mod tests {
                 "{}",
                 case.name
             );
-            let envelope = GuardEnvelope::read(&Variables::from_pairs(
+            let envelope = read_guard(&Variables::from_pairs(
                 case.envelope
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.as_str()))
@@ -676,6 +700,14 @@ mod tests {
             ))
             .unwrap();
             assert_eq!(envelope.workload_digest, digest, "{}", case.name);
+            // Liczby koperty to te, które strażnik przyjmuje: w największym przypadku wysokość
+            // punktu to `i64::MAX`.
+            assert_eq!(
+                Some(envelope.checkpoint_height),
+                case.guard["checkpoint_height"].as_u64(),
+                "{}",
+                case.name
+            );
             assert_eq!(
                 Some(envelope.upstream.to_string().as_str()),
                 given("AURA_GUARD_UPSTREAM")
@@ -736,7 +768,7 @@ mod tests {
             ("KOREA_SERVER_LISTEN", "127.0.0.1:8792"),
             ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/aura-guard/other"),
             ("AURA_GUARD_EPOCH", "2"),
-            ("AURA_GUARD_SERVICE_IDENTITY", " mania/echo"),
+            ("AURA_GUARD_SERVICE_IDENTITY", "mania/other"),
         ] {
             let config = Config::read(&with(name, value)).unwrap();
             assert_ne!(config.config_hash, hash, "{name}");

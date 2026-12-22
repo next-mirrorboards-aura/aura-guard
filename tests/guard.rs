@@ -1087,7 +1087,7 @@ async fn a_full_service_refuses_fast_instead_of_hanging() {
     let echo = echo().await;
     let guard = guard(
         aura_guard::Settings {
-            calls_per_identity: aura_guard::MAX_CALLS,
+            calls_per_identity: MAX_CALLS,
             ..settings()
         },
         chain,
@@ -1097,7 +1097,7 @@ async fn a_full_service_refuses_fast_instead_of_hanging() {
     let mania = mania_client(&guard);
 
     let mut watchers = Vec::new();
-    for _ in 0..aura_guard::MAX_CALLS {
+    for _ in 0..MAX_CALLS {
         watchers.push(
             tokio::time::timeout(PATIENCE, mania.watch(follow()))
                 .await

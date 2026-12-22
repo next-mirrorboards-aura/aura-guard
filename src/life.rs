@@ -262,6 +262,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
     token_dir(&token_file, &envelope.state)?;
     forget_token(&token_file)?;
     let ratchet = Arc::new(Ratchet::open(Arc::clone(&state)).map_err(|error| error.to_string())?);
+    let (max_calls, calls_per_identity) = (envelope.max_calls(), envelope.calls_per_identity());
     let settings = Settings {
         chain_id: envelope.chain_id,
         installation: envelope.installation,
@@ -274,9 +275,8 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         body_timeout: envelope.body_timeout.get(),
         stream_timeout: envelope.stream_timeout.get(),
         unary_timeout: envelope.unary_timeout.get(),
-        max_calls: usize::try_from(envelope.max_calls.get()).expect("u32 fits in usize"),
-        calls_per_identity: usize::try_from(envelope.calls_per_identity.get())
-            .expect("u32 fits in usize"),
+        max_calls,
+        calls_per_identity,
         body_bytes_in_flight: BODY_BYTES_IN_FLIGHT,
         body_bytes_per_identity: BODY_BYTES_PER_IDENTITY,
     };

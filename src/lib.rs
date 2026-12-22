@@ -99,10 +99,6 @@ pub const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// wywołania przed usługą, która zawisła. Dzwoniący ma zwykle własny, krótszy limit.
 pub const UNARY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// Domyślny limit wywołań w locie całego strażnika; równy domyślnemu limitowi strumieni
-/// serwera Korei (`KOREA_SERVER_MAX_STREAMS`).
-pub const MAX_CALLS: usize = 128;
-
 /// Okno HTTP/2 jednego strumienia do usługi: tyle bajtów odpowiedzi, której dzwoniący nie
 /// odbiera, czeka w strażniku. Okno połączenia do usługi to [`Settings::max_calls`] takich okien,
 /// więc nieczytane odpowiedzi nie zajmą go całego i nie zatrzymają odpowiedzi innych wywołań.
@@ -113,16 +109,14 @@ const MAX_WINDOW: u32 = (1 << 31) - 1;
 
 /// Okno połączenia z usługą na okna wszystkich `max_calls` wywołań w locie: nieczytany strumień
 /// zajmuje najwyżej własne okno, a reszta połączenia zostaje dla innych. `None`, gdy się nie
-/// mieszczą w największym oknie HTTP/2 (od 8192 wywołań).
+/// mieszczą w największym oknie HTTP/2 (od 8192 wywołań). Limit koperty mieści się zawsze
+/// (`MOST_CALLS` z SDK).
 pub fn service_connection_window(max_calls: usize) -> Option<u32> {
     u32::try_from(max_calls)
         .ok()
         .and_then(|calls| calls.checked_mul(SERVICE_STREAM_WINDOW))
         .filter(|window| *window <= MAX_WINDOW)
 }
-
-/// Domyślny przydział wywołań w locie jednej tożsamości.
-pub const CALLS_PER_IDENTITY: usize = 32;
 
 /// Domyślny limit bajtów ciał w locie całego strażnika: 32 MiB.
 pub const BODY_BYTES_IN_FLIGHT: usize = 32 << 20;

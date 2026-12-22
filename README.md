@@ -531,13 +531,20 @@ wiąże konfigurację strażnika z najmem (`aura_chain_sdk::cell::guard_config`,
 Zmienne, wymagane, adresy (`IP:port` w postaci kanonicznej) i trzy punkty łańcuchów, które wpisuje
 provider, przypina plik `aura-chain-sdk/testdata/cell/guard-environment.json`; test
 `every_variable_of_the_guard_is_in_the_file_of_the_sdk` porównuje go z kopertami strażnika.
+Każda wartość koperty `aura_guard` ma jeden zapis (`cell::guard_envelope::check_values` z SDK,
+te same reguły co u providera, operatora i w `x`): strażnik sprawdza wartości surowe przy starcie,
+zanim odczyt koperty je przytnie, a wartość w innym zapisie (przycięta, ze znakiem, z zerem
+wiodącym, wielkimi literami, spoza UTF-8) to odmowa startu z nazwą zmiennej, nigdy cicha
+poprawka: jedna wartość ma jeden skrót konfiguracji. Test
+`the_guard_takes_exactly_the_values_of_the_shared_vector` przechodzi przez wspólny wektor
+`aura-chain-sdk/testdata/cell/guard-values.json`.
 
 | Zmienna | Znaczenie |
 |---|---|
 | `AURA_GUARD_AURA` | adres gRPC węzła aury instalacji z bieżącym korzeniem Mirrorboards z dowodem, np. `127.0.0.1:9190` |
 | `AURA_GUARD_AURA_RPC` | adres CometBFT RPC tego samego węzła aury, np. `127.0.0.1:26757`: bloki i zbiory walidatorów dla lekkiego klienta; podany wprost |
-| `AURA_GUARD_CHECKPOINT_HEIGHT` | wysokość punktu kontrolnego instalacji, co najmniej 2 |
-| `AURA_GUARD_CHECKPOINT_HASH` | skrót nagłówka punktu kontrolnego, 64 znaki szesnastkowe |
+| `AURA_GUARD_CHECKPOINT_HEIGHT` | wysokość punktu kontrolnego instalacji, od 3 do `i64::MAX` |
+| `AURA_GUARD_CHECKPOINT_HASH` | skrót nagłówka punktu kontrolnego, 64 małe cyfry szesnastkowe |
 | `AURA_GUARD_CHAIN` | adres gRPC węzła łańcucha Mirrorboards z wpisami z dowodem, np. `127.0.0.1:9090`; strażnik mu nie ufa |
 | `AURA_GUARD_CHAIN_ID` | chain-id łańcucha Mirrorboards |
 | `AURA_GUARD_INSTALLATION` | instalacja Aury: chain-id jej aura chaina, np. `aura-localnet` |
@@ -555,8 +562,8 @@ provider, przypina plik `aura-chain-sdk/testdata/cell/guard-environment.json`; t
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
 | `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia: Connect, gRPC i gRPC-Web (nagłówki odpowiedzi usługi); domyślnie `10s` |
 | `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na wywołanie Connect bez strumienia, czyli całą akcję; domyślnie `5m` |
-| `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `128` |
-| `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS` (inaczej strażnik nie wstaje i mówi dlaczego); domyślnie `32` |
+| `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, od 1 do `MOST_CALLS` z SDK (8191, okna HTTP/2 wszystkich wywołań mieszczą się w jednym połączeniu z usługą), nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `DEFAULT_MAX_CALLS` z SDK (128) |
+| `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS`; domyślnie `DEFAULT_CALLS_PER_IDENTITY` z SDK (32) |
 
 Najem komórki strażnik czyta z `AURA_CELL_LEASE` (`owner/dseq/gseq/oseq/provider`), a usługę
 manifestu z `AURA_CELL_MANIFEST_SERVICE` (wymagana, bez wartości domyślnej), tych samych zmiennych
