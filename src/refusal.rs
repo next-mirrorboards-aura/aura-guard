@@ -1,189 +1,54 @@
-//! Odmowy strażnika: jedna tabela powodów i ich kodów (AF-Q185, P6) i odpowiedź w protokole
-//! żądania (gRPC, gRPC-Web, Connect).
+//! Odmowy strażnika: powody, ich kody i nagłówki z tabeli SDK (`aura_chain_sdk::guard`, AF-Q185,
+//! P6, wektor `testdata/guard/refusals.json`) i odpowiedź w protokole żądania (gRPC, gRPC-Web,
+//! Connect).
 //!
 //! Komunikat to `<powód>: <szczegół>`. Szczegół nazywa nagłówek albo regułę, nigdy wartości
 //! z żądania. Typ treści odpowiedzi pochodzi ze stałego zbioru, nigdy wprost z żądania.
 
+use aura_chain_sdk::guard::{BINDING_SEQUENCE_HEADER, Reason};
 use bytes::{BufMut, Bytes, BytesMut};
 use connectrpc::{ConnectError, ErrorCode};
 use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use http_body_util::Full;
 
-/// Powód odmowy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reason {
-    /// Brak nagłówka `Aura-Signature` albo `Aura-Delegation`.
-    HeaderMissing,
-    /// Nagłówek `Aura-Signature` albo `Aura-Delegation` jest więcej niż raz.
-    HeaderRepeated,
-    /// Nagłówek nie jest base64 w postaci kanonicznej.
-    HeaderInvalid,
-    /// Delegacja nie przechodzi sprawdzenia: kształt, podpis, łańcuch, rodzaj, klucz, okres.
-    DelegationInvalid,
-    /// Delegacja jeszcze nie obowiązuje.
-    DelegationNotYetValid,
-    /// Delegacja wygasła.
-    DelegationExpired,
-    /// Tożsamość odwołała delegację tego klucza.
-    DelegationRevoked,
-    /// Tożsamości z delegacji nie ma na łańcuchu.
-    IdentityUnknown,
-    /// Podpis wywołania nie przechodzi: podpis, kształt, łańcuch, metoda, delegacja, ciało,
-    /// nonce.
-    SignatureInvalid,
-    /// Czas podpisu leży poza oknem.
-    TimeOutsideWindow,
-    /// Ten nonce już był.
-    NonceUsed,
-    /// Przydział nonce tożsamości dzwoniącego jest pełny żywych wpisów.
-    NonceMemoryFull,
-    /// Tożsamość albo strażnik ma pełny limit wywołań w locie.
-    CallsExhausted,
-    /// Strażnik ma pełny limit bajtów ciał w locie.
-    BodiesExhausted,
-    /// Usługi strażnika nie ma na łańcuchu.
-    TargetUnknown,
-    /// Cel z podpisu nie jest usługą za tym strażnikiem albo ona nie jest na łańcuchu usługą
-    /// tego typu w tej instalacji.
-    TargetNotHere,
-    /// Ścieżka nie jest metodą usługi za tym strażnikiem.
-    ServiceNotHere,
-    /// Żądanie nie jest POST bez zapytania: metoda i zapytanie leżą poza podpisem.
-    RequestNotSupported,
-    /// Ciało żądania jest za długie.
-    BodyTooLarge,
-    /// Ciała żądania nie da się przeczytać.
-    BodyUnreadable,
-    /// Ciało żądania nie doszło w czasie.
-    BodyTooSlow,
-    /// Usługa nie ma ważnej przypiętej polityki (FW-249): stan trwały, ponowienie nic nie da,
-    /// dopóki usługa nie przypnie polityki.
-    PolicyUnavailable,
-    /// Przypięta polityka usługi nie wpuszcza dzwoniącego do tej metody.
-    PolicyDenied,
-    /// Łańcuch Mirrorboards nie odpowiada.
-    ChainUnavailable,
-    /// Usługa za strażnikiem nie odpowiada.
-    ServiceUnavailable,
-    /// Wiadomość odpowiedzi usługi ma więcej niż `MAX_MESSAGE_BYTES` (FW-294).
-    AnswerTooLarge,
-    /// Odpowiedź usługi łamie kontrakt strażnika (FW-294): kompresja albo unarna odpowiedź bez
-    /// dokładnego `Content-Length`.
-    AnswerNotSupported,
-    /// Strażnik jeszcze nie obsługuje wywołań (czeka na sekrety albo na zaufaną aurę) albo już
-    /// tylko odmawia ([`crate::stage::Stage`]); szczegół mówi, który stan.
-    NotServing,
-    /// Wywołanie podpisane dla innej wersji katalogu albo innej instancji strażnika (FW-311,
-    /// FW-321): podpisane dla innego uruchomienia, które mogło je wykonać, więc dzwoniący nie
-    /// ponawia go sam. Odmowa podaje wersję, którą strażnik obsługuje.
-    OtherGuard,
-    /// Katalog aury nie ma wpisu typu usługi w wersji, którą strażnik obsługuje (FW-311).
-    NoCatalogEntry,
-    /// Podpis wywołania jest dla innego najmu niż najem tej komórki (K18.7 §5, FW-321): wywołanie
-    /// dla strażnika innej komórki. Jak [`Reason::OtherGuard`] stała dla tego podpisu: dzwoniący
-    /// nie ponawia go sam, bo mogło wykonać się tam, dla kogo je podpisał.
-    OtherLease,
-    /// Wiązanie usługi nie wskazuje tego strażnika (FW-316, K18.6): strażnik odmawia przed
-    /// usługą. Odmowa podaje licznik wiązania, które strażnik widzi ([`BINDING_SEQUENCE_HEADER`]).
-    /// TLS kończy się u providera, który mógłby podrobić tę odmowę po wykonaniu (FW-321), więc
-    /// dzwoniący nie bierze jej za dowód, że wywołanie się nie wykonało, i nie ponawia sam.
-    Unbound,
-    /// Strumień otwarty przed utratą wiązania albo przed zmianą instancji strażnika (K18.6):
-    /// mógł już zrobić swoje, więc dzwoniący go nie powtarza w ciemno.
-    Moved,
-}
-
-impl Reason {
-    /// Stała nazwa powodu, na początku komunikatu.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::HeaderMissing => "header_missing",
-            Self::HeaderRepeated => "header_repeated",
-            Self::HeaderInvalid => "header_invalid",
-            Self::DelegationInvalid => "delegation_invalid",
-            Self::DelegationNotYetValid => "delegation_not_yet_valid",
-            Self::DelegationExpired => "delegation_expired",
-            Self::DelegationRevoked => "delegation_revoked",
-            Self::IdentityUnknown => "identity_unknown",
-            Self::SignatureInvalid => "signature_invalid",
-            Self::TimeOutsideWindow => "time_outside_window",
-            Self::NonceUsed => "nonce_used",
-            Self::NonceMemoryFull => "nonce_memory_full",
-            Self::CallsExhausted => "calls_exhausted",
-            Self::BodiesExhausted => "bodies_exhausted",
-            Self::TargetUnknown => "target_unknown",
-            Self::TargetNotHere => "target_not_here",
-            Self::ServiceNotHere => "service_not_here",
-            Self::RequestNotSupported => "request_not_supported",
-            Self::BodyTooLarge => "body_too_large",
-            Self::BodyUnreadable => "body_unreadable",
-            Self::BodyTooSlow => "body_too_slow",
-            Self::PolicyUnavailable => "policy_unavailable",
-            Self::PolicyDenied => "policy_denied",
-            Self::ChainUnavailable => "chain_unavailable",
-            Self::ServiceUnavailable => "service_unavailable",
-            Self::AnswerTooLarge => "answer_too_large",
-            Self::AnswerNotSupported => "answer_not_supported",
-            Self::NotServing => "not_serving",
-            Self::OtherGuard => "other_guard",
-            Self::OtherLease => "other_lease",
-            Self::NoCatalogEntry => "no_catalog_entry",
-            Self::Unbound => "unbound",
-            Self::Moved => "moved",
+/// Kod Connect i gRPC powodu `reason` dla `connectrpc`: ta sama tabela co
+/// `aura_chain_sdk::guard::Reason::code` (test `every_reason_has_the_code_of_the_sdk`).
+pub fn error_code(reason: Reason) -> ErrorCode {
+    match reason {
+        Reason::HeaderMissing
+        | Reason::HeaderRepeated
+        | Reason::HeaderInvalid
+        | Reason::DelegationInvalid
+        | Reason::DelegationNotYetValid
+        | Reason::DelegationExpired
+        | Reason::DelegationRevoked
+        | Reason::IdentityUnknown
+        | Reason::SignatureInvalid
+        | Reason::TimeOutsideWindow
+        | Reason::NonceUsed => ErrorCode::Unauthenticated,
+        Reason::TargetUnknown | Reason::TargetNotHere | Reason::PolicyDenied => {
+            ErrorCode::PermissionDenied
         }
-    }
-
-    /// Kod Connect i gRPC powodu.
-    pub fn code(self) -> ErrorCode {
-        match self {
-            Self::HeaderMissing
-            | Self::HeaderRepeated
-            | Self::HeaderInvalid
-            | Self::DelegationInvalid
-            | Self::DelegationNotYetValid
-            | Self::DelegationExpired
-            | Self::DelegationRevoked
-            | Self::IdentityUnknown
-            | Self::SignatureInvalid
-            | Self::TimeOutsideWindow
-            | Self::NonceUsed => ErrorCode::Unauthenticated,
-            Self::TargetUnknown | Self::TargetNotHere | Self::PolicyDenied => {
-                ErrorCode::PermissionDenied
-            }
-            Self::PolicyUnavailable
-            | Self::OtherGuard
-            | Self::OtherLease
-            | Self::NoCatalogEntry
-            | Self::Unbound => ErrorCode::FailedPrecondition,
-            Self::Moved => ErrorCode::Aborted,
-            Self::ServiceNotHere | Self::RequestNotSupported => ErrorCode::Unimplemented,
-            Self::NonceMemoryFull
-            | Self::CallsExhausted
-            | Self::BodiesExhausted
-            | Self::BodyTooLarge
-            | Self::AnswerTooLarge => ErrorCode::ResourceExhausted,
-            Self::AnswerNotSupported => ErrorCode::Internal,
-            Self::BodyUnreadable => ErrorCode::InvalidArgument,
-            Self::BodyTooSlow => ErrorCode::DeadlineExceeded,
-            Self::ChainUnavailable | Self::ServiceUnavailable | Self::NotServing => {
-                ErrorCode::Unavailable
-            }
+        Reason::PolicyUnavailable
+        | Reason::OtherGuard
+        | Reason::OtherLease
+        | Reason::NoCatalogEntry
+        | Reason::Unbound => ErrorCode::FailedPrecondition,
+        Reason::Moved => ErrorCode::Aborted,
+        Reason::ServiceNotHere | Reason::RequestNotSupported => ErrorCode::Unimplemented,
+        Reason::NonceMemoryFull
+        | Reason::CallsExhausted
+        | Reason::BodiesExhausted
+        | Reason::BodyTooLarge
+        | Reason::AnswerTooLarge => ErrorCode::ResourceExhausted,
+        Reason::AnswerNotSupported => ErrorCode::Internal,
+        Reason::BodyUnreadable => ErrorCode::InvalidArgument,
+        Reason::BodyTooSlow => ErrorCode::DeadlineExceeded,
+        Reason::ChainUnavailable | Reason::ServiceUnavailable | Reason::NotServing => {
+            ErrorCode::Unavailable
         }
     }
 }
-
-/// Nagłówek odmowy [`Reason::OtherGuard`]: wersja katalogu, którą strażnik obsługuje, dziesiętnie.
-pub const CATALOG_VERSION_HEADER: &str = "aura-catalog-version";
-
-/// Nagłówek odmowy [`Reason::Unbound`]: licznik wiązania usługi, które strażnik widzi,
-/// dziesiętnie; 0, gdy nie widzi żadnego. Strażnik zdejmuje każdy nagłówek `aura-*` z odpowiedzi
-/// usługi, więc sama usługa go nie poda; dzwoniący mówi z nim, czemu odmowa, ale skutek wywołania
-/// zostaje dla niego nieznany (jak przy [`CATALOG_VERSION_HEADER`]).
-pub const BINDING_SEQUENCE_HEADER: &str = "aura-binding-sequence";
-
-/// Nagłówek odmowy [`Reason::TimeOutsideWindow`]: czas strażnika w milisekundach od epoki Unix,
-/// dziesiętnie, żeby dzwoniący wiedział, o ile rozjechał się jego zegar.
-pub const GUARD_TIME_HEADER: &str = "aura-guard-time";
 
 /// Szczegół odmowy [`Reason::Unbound`] przy liczniku wiązania `sequence`: bez wiązania albo
 /// z wiązaniem, które wskazuje coś innego niż ten strażnik.
@@ -280,7 +145,7 @@ impl Refusal {
     }
 
     fn error(&self) -> ConnectError {
-        ConnectError::new(self.reason.code(), self.message())
+        ConnectError::new(error_code(self.reason), self.message())
     }
 
     /// Odpowiedź w protokole żądania o nagłówkach `request`, z nagłówkami odmowy.

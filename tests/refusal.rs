@@ -1,7 +1,7 @@
 //! Odmowa w protokole żądania: tabela kodów i kodowanie `grpc-message`.
 
-use aura_guard::refusal::{Reason, Refusal};
-use connectrpc::ErrorCode;
+use aura_chain_sdk::guard::{CATALOG_VERSION_HEADER, GUARD_TIME_HEADER, Reason};
+use aura_guard::refusal::{Refusal, error_code};
 use http::{HeaderMap, HeaderValue};
 
 fn request(content_type: &str) -> HeaderMap {
@@ -21,43 +21,26 @@ fn grpc_message_is_percent_encoded() {
     );
 }
 
+/// Kod `connectrpc` każdego powodu z tabeli SDK to kod tej tabeli: strażnik odmawia tym kodem,
+/// który zna `x` i wektor `testdata/guard/refusals.json`.
 #[test]
-fn every_reason_has_its_code() {
-    use ErrorCode::*;
-    use Reason::*;
-    for (reason, code) in [
-        (HeaderMissing, Unauthenticated),
-        (HeaderRepeated, Unauthenticated),
-        (HeaderInvalid, Unauthenticated),
-        (DelegationInvalid, Unauthenticated),
-        (DelegationNotYetValid, Unauthenticated),
-        (DelegationExpired, Unauthenticated),
-        (DelegationRevoked, Unauthenticated),
-        (IdentityUnknown, Unauthenticated),
-        (SignatureInvalid, Unauthenticated),
-        (TimeOutsideWindow, Unauthenticated),
-        (NonceUsed, Unauthenticated),
-        (NonceMemoryFull, ResourceExhausted),
-        (CallsExhausted, ResourceExhausted),
-        (BodiesExhausted, ResourceExhausted),
-        (TargetUnknown, PermissionDenied),
-        (TargetNotHere, PermissionDenied),
-        (ServiceNotHere, Unimplemented),
-        (BodyTooLarge, ResourceExhausted),
-        (BodyUnreadable, InvalidArgument),
-        (BodyTooSlow, DeadlineExceeded),
-        (RequestNotSupported, Unimplemented),
-        (PolicyUnavailable, FailedPrecondition),
-        (PolicyDenied, PermissionDenied),
-        (ChainUnavailable, Unavailable),
-        (ServiceUnavailable, Unavailable),
-        (AnswerTooLarge, ResourceExhausted),
-        (AnswerNotSupported, Internal),
-        (NotServing, Unavailable),
-        (OtherGuard, FailedPrecondition),
-        (NoCatalogEntry, FailedPrecondition),
-    ] {
-        assert_eq!(reason.code(), code, "{}", reason.as_str());
+fn every_reason_has_the_code_of_the_sdk() {
+    for reason in Reason::ALL {
+        assert_eq!(
+            error_code(reason).as_str(),
+            reason.code(),
+            "{}",
+            reason.as_str()
+        );
+    }
+}
+
+/// Komunikat odmowy zaczyna się nazwą, po której `x` rozpoznaje powód (`Reason::of_message`).
+#[test]
+fn a_caller_knows_a_refusal_by_its_message() {
+    for reason in Reason::ALL {
+        let refusal = Refusal::new(reason, "the detail");
+        assert_eq!(Reason::of_message(&refusal.message()), Some(reason));
     }
 }
 
@@ -101,8 +84,8 @@ fn a_refusal_names_its_content_type_from_a_fixed_set() {
 #[test]
 fn the_headers_of_a_refusal_come_in_every_protocol() {
     let refusal = Refusal::new(Reason::OtherGuard, "x")
-        .with_header("aura-catalog-version", 3)
-        .with_header("aura-guard-time", 1_800_000_000_123);
+        .with_header(CATALOG_VERSION_HEADER, 3)
+        .with_header(GUARD_TIME_HEADER, 1_800_000_000_123);
     assert_eq!(refusal.header("aura-catalog-version"), Some(3));
     assert_eq!(refusal.header("aura-guard-instance"), None);
     for request_type in [

@@ -13,7 +13,9 @@
 use korea::caller::GuardToken;
 use mirrorboards_chain_sdk::call::INSTANCE_LENGTH;
 
-use crate::refusal::{Reason, Refusal, unbound_detail};
+use aura_chain_sdk::guard::Reason;
+
+use crate::refusal::{Refusal, unbound_detail};
 
 /// Stan życia strażnika.
 #[derive(Debug, Clone)]

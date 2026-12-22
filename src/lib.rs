@@ -42,7 +42,8 @@
 //! Wywołanie przez strażnika idzie bez kompresji w obie strony (FW-294): kodowanie treści inne
 //! niż `identity`, koperta z bitem kompresji i `application/grpc-web-text` to odmowa.
 //!
-//! Odmowę opisuje [`refusal`]: jedna tabela powodów i kodów, odpowiedź w protokole żądania.
+//! Odmowę opisuje [`refusal`]: powody i kody z tabeli SDK (`aura_chain_sdk::guard`), odpowiedź
+//! w protokole żądania.
 //!
 //! Strażnik obsługuje wywołania tylko w stanie [`stage::Stage::Serving`]: wcześniej czeka na
 //! pakiet sekretów z kluczem stanu i na zaufaną aurę ([`life`]), potem obsługuje tylko, gdy

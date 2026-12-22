@@ -503,7 +503,9 @@ rozpakowywania. Większe dane idą przez XS3 (AF-Q143).
 
 ## Odmowy
 
-Każda odmowa ma powód i kod. Komunikat to `<powód>: <szczegół>`. Szczegół nazywa nagłówek
+Każda odmowa ma powód i kod z tabeli SDK (`aura_chain_sdk::guard::Reason`, wektor
+`testdata/guard/refusals.json`), którą zna też `x`; strażnik trzyma tylko przekład kodu na
+`connectrpc` i sprawdza go z tabelą dla każdego powodu. Komunikat to `<powód>: <szczegół>`. Szczegół nazywa nagłówek
 albo regułę, nigdy wartość z żądania. Odpowiedź jest w protokole żądania: gRPC i gRPC-Web
 bez ciała, ze statusem w nagłówkach; strumień Connect z ramką końca; wywołanie Connect
 ze statusem HTTP kodu i JSON. Typ treści odmowy pochodzi ze stałego zbioru, nigdy wprost
@@ -600,7 +602,7 @@ biblioteka, bez własnej binarki.
 - `src/state.rs`: katalog stanu z blokadą i zapisem atomowym oraz klucz stanu (`StateKey`).
 - `src/ratchet.rs`: zapadka.
 - `src/nonces.rs`: pamięć nonce.
-- `src/refusal.rs`: tabela powodów i odpowiedź w protokole żądania.
+- `src/refusal.rs`: kody `connectrpc` powodów z tabeli SDK (`aura_chain_sdk::guard`, wektor `testdata/guard/refusals.json`) i odpowiedź w protokole żądania.
 
 ## Testy
 

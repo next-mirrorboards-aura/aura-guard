@@ -28,7 +28,9 @@ use http_body::{Body as _, Frame};
 
 use crate::guard::{BoxError, GuardBody};
 use crate::quota::Share;
-use crate::refusal::{Reason, Refusal};
+use aura_chain_sdk::guard::Reason;
+
+use crate::refusal::Refusal;
 use crate::registry::{Open, Ticket};
 
 /// Najwięcej bajtów bieżącej wiadomości, które strażnik przekazuje po werdykcie.
@@ -957,7 +959,7 @@ mod tests {
     /// Koniec Connect z odmową odpięcia.
     fn connect_end() -> Bytes {
         crate::refusal::Refusal::new(
-            crate::refusal::Reason::PolicyUnavailable,
+            aura_chain_sdk::guard::Reason::PolicyUnavailable,
             Unready::Unpinned { sequence: 2 }.to_string(),
         )
         .connect_end()

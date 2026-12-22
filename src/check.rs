@@ -27,7 +27,9 @@ use crate::gate::Unready;
 use crate::gate::{self, Bound, GateState};
 use crate::ledger::{Expiry, Ledger, LedgerError, View};
 use crate::nonces::{NonceError, Nonces};
-use crate::refusal::{CATALOG_VERSION_HEADER, GUARD_TIME_HEADER, Reason, Refusal};
+use aura_chain_sdk::guard::{CATALOG_VERSION_HEADER, GUARD_TIME_HEADER, Reason};
+
+use crate::refusal::Refusal;
 use crate::registry::Judged;
 use crate::response;
 

@@ -34,7 +34,9 @@ use mirrorboards_chain_sdk::call::INSTANCE_LENGTH;
 use crate::check::bound_here;
 use crate::gate::{self, GateState};
 use crate::ledger::Published;
-use crate::refusal::{CATALOG_VERSION_HEADER, Reason, Refusal};
+use aura_chain_sdk::guard::{CATALOG_VERSION_HEADER, Reason};
+
+use crate::refusal::Refusal;
 use crate::stage::Stage;
 
 /// Najdłuższa przerwa między ocenami bez zmiany migawki: koniec życia mija też na zegarze
@@ -796,7 +798,7 @@ pub(crate) mod tests {
         assert_eq!(
             (
                 refused.reason(),
-                refused.header(crate::refusal::BINDING_SEQUENCE_HEADER)
+                refused.header(aura_chain_sdk::guard::BINDING_SEQUENCE_HEADER)
             ),
             (Reason::Unbound, Some(6))
         );
@@ -819,7 +821,7 @@ pub(crate) mod tests {
         assert_eq!(
             (
                 refused.reason(),
-                refused.header(crate::refusal::BINDING_SEQUENCE_HEADER)
+                refused.header(aura_chain_sdk::guard::BINDING_SEQUENCE_HEADER)
             ),
             (Reason::Unbound, Some(0))
         );

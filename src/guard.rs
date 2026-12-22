@@ -26,7 +26,9 @@ use crate::clock::Clock;
 use crate::ledger::Ledger;
 use crate::nonces::Nonces;
 use crate::quota::{Quota, QuotaError, Share};
-use crate::refusal::{Reason, Refusal};
+use aura_chain_sdk::guard::Reason;
+
+use crate::refusal::Refusal;
 use crate::registry::Registry;
 use crate::response::{self, Held};
 use crate::stage::Stage;
