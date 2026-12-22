@@ -145,6 +145,10 @@ pub struct Settings {
     /// Pełna nazwa tożsamości usługi za strażnikiem, np. `mania/echo`: jedyny cel, który
     /// strażnik przyjmuje.
     pub service_identity: String,
+    /// Najem komórki strażnika w jedynej formie `owner/dseq/gseq/oseq/provider`
+    /// (`AURA_CELL_LEASE`): podpis wywołania go obejmuje, a wywołanie podpisane dla innego najmu
+    /// strażnik odrzuca przed instancją (K18.7 §5, FW-321).
+    pub lease: String,
     /// Przydział żywych wpisów nonce na tożsamość.
     pub nonces_per_identity: usize,
     /// Najdłuższy czas na jedno pytanie łańcucha.

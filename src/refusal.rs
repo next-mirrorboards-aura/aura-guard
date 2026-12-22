@@ -79,6 +79,10 @@ pub enum Reason {
     OtherGuard,
     /// Katalog aury nie ma wpisu typu usługi w wersji, którą strażnik obsługuje (FW-311).
     NoCatalogEntry,
+    /// Podpis wywołania jest dla innego najmu niż najem tej komórki (K18.7 §5, FW-321): wywołanie
+    /// dla strażnika innej komórki. Jak [`Reason::OtherGuard`] stała dla tego podpisu: dzwoniący
+    /// nie ponawia go sam, bo mogło wykonać się tam, dla kogo je podpisał.
+    OtherLease,
     /// Wiązanie usługi nie wskazuje tego strażnika (FW-316, K18.6): strażnik odmawia przed
     /// usługą. Odmowa podaje licznik wiązania, które strażnik widzi ([`BINDING_SEQUENCE_HEADER`]).
     /// TLS kończy się u providera, który mógłby podrobić tę odmowę po wykonaniu (FW-321), więc
@@ -122,6 +126,7 @@ impl Reason {
             Self::AnswerNotSupported => "answer_not_supported",
             Self::NotServing => "not_serving",
             Self::OtherGuard => "other_guard",
+            Self::OtherLease => "other_lease",
             Self::NoCatalogEntry => "no_catalog_entry",
             Self::Unbound => "unbound",
             Self::Moved => "moved",
@@ -145,9 +150,11 @@ impl Reason {
             Self::TargetUnknown | Self::TargetNotHere | Self::PolicyDenied => {
                 ErrorCode::PermissionDenied
             }
-            Self::PolicyUnavailable | Self::OtherGuard | Self::NoCatalogEntry | Self::Unbound => {
-                ErrorCode::FailedPrecondition
-            }
+            Self::PolicyUnavailable
+            | Self::OtherGuard
+            | Self::OtherLease
+            | Self::NoCatalogEntry
+            | Self::Unbound => ErrorCode::FailedPrecondition,
             Self::Moved => ErrorCode::Aborted,
             Self::ServiceNotHere | Self::RequestNotSupported => ErrorCode::Unimplemented,
             Self::NonceMemoryFull

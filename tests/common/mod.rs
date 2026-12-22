@@ -38,6 +38,8 @@ pub const INSTALLATION: &str = "aura-test";
 pub const ECHO: &str = "xboards.echo.v1.Echo";
 pub const SAY: &str = "/xboards.echo.v1.Echo/Say";
 pub const TARGET: &str = "mania/echo";
+/// Najem komórki strażnika w testach (`AURA_CELL_LEASE`).
+pub const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
 /// Wersja wpisu katalogu echo, którą obsługuje strażnik testów.
 pub const CATALOG_VERSION: u64 = 1;
 /// Instancja strażnika testów (FW-321).
@@ -421,6 +423,7 @@ pub fn random_nonce() -> [u8; call::NONCE_LENGTH] {
 pub struct Signature {
     pub chain_id: String,
     pub target: String,
+    pub lease: String,
     pub service_type: String,
     pub catalog_version: u64,
     pub instance: [u8; call::INSTANCE_LENGTH],
@@ -438,6 +441,7 @@ impl Signature {
         Self {
             chain_id: CHAIN_ID.to_owned(),
             target: TARGET.to_owned(),
+            lease: LEASE.to_owned(),
             service_type: ECHO.to_owned(),
             catalog_version: CATALOG_VERSION,
             instance: INSTANCE,
@@ -456,6 +460,7 @@ impl Signature {
         let request = call::Request {
             chain_id: &self.chain_id,
             target: &self.target,
+            lease: &self.lease,
             service_type: &self.service_type,
             guard: call::Guard {
                 catalog_version: self.catalog_version,
@@ -921,6 +926,7 @@ pub fn settings() -> Settings {
         service_type: ECHO.to_owned(),
         catalog_version: CATALOG_VERSION,
         service_identity: TARGET.to_owned(),
+        lease: LEASE.to_owned(),
         nonces_per_identity: aura_guard::nonces::PER_IDENTITY,
         chain_timeout: aura_guard::CHAIN_TIMEOUT,
         body_timeout: aura_guard::BODY_TIMEOUT,

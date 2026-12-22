@@ -360,8 +360,10 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    wiadomość w zapytaniu). Ścieżka to metoda usługi za strażnikiem (`/<typ>/<metoda>`).
 2. Nagłówki `Aura-Delegation` i `Aura-Signature`: po jednym, base64 standardowy z dopełnieniem,
    w postaci kanonicznej (`mirrorboards_chain_sdk::call`).
-3. Treść podpisu bez łańcucha i bez kryptografii (`call::screen`): chain-id, cel równy
-   tożsamości usługi strażnika (`AURA_GUARD_SERVICE_IDENTITY`), typ usługi, wersja katalogu
+3. Treść podpisu bez łańcucha i bez kryptografii (`call::screen`, treść
+   `mirrorboards/identity/call/v3`): chain-id, cel równy tożsamości usługi strażnika
+   (`AURA_GUARD_SERVICE_IDENTITY`), najem komórki (`AURA_CELL_LEASE`; inny to `other_lease`,
+   sprawdzany przed instancją, K18.7 §5), typ usługi, wersja katalogu
    i instancja tego uruchomienia strażnika (inna to `other_guard` z nagłówkiem
    `aura-catalog-version`), metoda ze ścieżki, SHA-256 delegacji z nagłówka, czas od 60 s wstecz
    do 5 s naprzód (`time_outside_window` z czasem strażnika w ms w nagłówku `aura-guard-time`).
@@ -497,7 +499,7 @@ z żądania.
 | `delegation_invalid`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_revoked` | `unauthenticated` |
 | `identity_unknown`, `signature_invalid`, `time_outside_window`, `nonce_used` | `unauthenticated` |
 | `target_unknown`, `target_not_here`, `policy_denied` | `permission_denied` |
-| `policy_unavailable`, `other_guard`, `no_catalog_entry`, `unbound` | `failed_precondition` |
+| `policy_unavailable`, `other_guard`, `other_lease`, `no_catalog_entry`, `unbound` | `failed_precondition` |
 | `moved` | `aborted` |
 | `service_not_here`, `request_not_supported` | `unimplemented` |
 | `body_too_large`, `nonce_memory_full`, `calls_exhausted`, `bodies_exhausted`, `answer_too_large` | `resource_exhausted` |
@@ -529,7 +531,8 @@ provider, przypina plik `aura-chain-sdk/testdata/cell/guard-environment.json`; t
 | `AURA_GUARD_CHAIN` | adres gRPC węzła łańcucha Mirrorboards z wpisami z dowodem, np. `127.0.0.1:9090`; strażnik mu nie ufa |
 | `AURA_GUARD_CHAIN_ID` | chain-id łańcucha Mirrorboards |
 | `AURA_GUARD_INSTALLATION` | instalacja Aury: chain-id jej aura chaina, np. `aura-localnet` |
-| `AURA_GUARD_SERVICE` | adres usługi za strażnikiem (h2c), np. `127.0.0.1:8091` |
+| `AURA_GUARD_UPSTREAM` | adres programu za strażnikiem (h2c), np. `127.0.0.1:8091` |
+| `AURA_GUARD_WORKLOAD_DIGEST` | skrót programu i jego ustawień z manifestu (`aura_chain_sdk::manifest::Service::workload_digest`), 64 małe cyfry szesnastkowe; strażnik go nie sprawdza, tylko trzyma w konfiguracji, więc leży w skrócie konfiguracji i każda zmiana programu niesie nowe wiązanie (K18.7 §2) |
 | `AURA_GUARD_SERVICE_TYPE` | typ usługi, np. `xboards.echo.v1.Echo` |
 | `AURA_GUARD_CATALOG_VERSION` | wersja wpisu typu w katalogu aury, którą strażnik obsługuje (FW-311), od 1, bez wartości domyślnej; bez wpisu tej wersji w katalogu z dowodem wywołania dostają `no_catalog_entry` |
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |

@@ -619,7 +619,11 @@ async fn start_opens_the_state_directory_before_serving() {
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", CHAIN_ID),
             ("AURA_GUARD_INSTALLATION", INSTALLATION),
-            ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+            ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
+            (
+                "AURA_GUARD_WORKLOAD_DIGEST",
+                "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+            ),
             ("AURA_GUARD_SERVICE_TYPE", ECHO),
             ("AURA_GUARD_CATALOG_VERSION", "1"),
             ("AURA_GUARD_SERVICE_IDENTITY", TARGET),

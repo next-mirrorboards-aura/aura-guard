@@ -2264,3 +2264,51 @@ async fn a_stream_in_flight_moves_when_the_binding_is_lost() {
     guard.stop().await;
     service.stop().await;
 }
+
+/// Wywołanie podpisane dla innego najmu odpada przed łańcuchem odmową `other_lease`
+/// (`failed_precondition`, K18.7 §5), bez najmu w szczególe; gdy różni się też instancja,
+/// odmowa dalej mówi o najmie: najem strażnik sprawdza przed instancją.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_signed_for_another_lease_is_refused_before_the_chain() {
+    let (chain, echo, guard) = pair().await;
+    let delegation = delegation();
+    let header = ("aura-delegation", call::encode_header(&delegation));
+    let other = LEASE.replace("/1/1/1/", "/2/1/1/");
+    for signature in [
+        Signature {
+            lease: other.clone(),
+            ..Signature::new()
+        },
+        Signature {
+            lease: other.clone(),
+            instance: [0; call::INSTANCE_LENGTH],
+            ..Signature::new()
+        },
+        Signature {
+            lease: other.clone(),
+            catalog_version: CATALOG_VERSION + 1,
+            ..Signature::new()
+        },
+    ] {
+        let answer = say_raw(
+            &guard,
+            BODY,
+            &[
+                header.clone(),
+                ("aura-signature", signature.header(SAY, &delegation, BODY)),
+            ],
+        )
+        .await;
+        refused(&answer, "failed_precondition", "other_lease");
+        let message = answer.connect_error().1;
+        assert_eq!(message, "other_lease: the call is signed for another lease");
+        assert!(!message.contains("akash"), "{message}");
+    }
+    assert_eq!(chain.queries(), 0);
+    // Ten sam najem przechodzi.
+    let answer = say_raw(&guard, BODY, &signed(BODY)).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+
+    guard.stop().await;
+    echo.stop().await;
+}

@@ -39,6 +39,8 @@ pub struct Config {
     pub manifest_service: ManifestService,
     /// Jedyny nadawca sekretów, którego pakiet komórka przyjmuje.
     pub sender: SenderKey,
+    /// Skrót programu i jego ustawień z koperty (K18.7 §2).
+    pub workload_digest: [u8; 32],
     /// Skrót jawnej konfiguracji strażnika (FW-306): podane zmienne kopert strażnika.
     pub config_hash: [u8; 32],
 }
@@ -73,6 +75,7 @@ impl Config {
         let manifest_service = ManifestService::parse(&cell.manifest_service)
             .map_err(|error| format!("AURA_CELL_MANIFEST_SERVICE: {error}"))?;
         let sender = sender(&guard)?;
+        let workload_digest = workload_digest(&guard)?;
         let config_hash = config_hash(variables)?;
         Ok(Self {
             guard,
@@ -81,6 +84,7 @@ impl Config {
             lease,
             manifest_service,
             sender,
+            workload_digest,
             config_hash,
         })
     }
@@ -108,8 +112,14 @@ pub struct GuardEnvelope {
     pub chain_id: String,
     /// Instalacja Aury: chain-id jej aura chaina.
     pub installation: String,
-    /// Adres usługi za strażnikiem (h2c).
-    pub service: SocketAddr,
+    /// Adres programu za strażnikiem (h2c). Nazwa nie myli się z tożsamością usługi
+    /// (`AURA_GUARD_SERVICE_IDENTITY`, FW-101).
+    pub upstream: SocketAddr,
+    /// Skrót programu i jego ustawień z manifestu
+    /// (`aura_chain_sdk::manifest::Service::workload_digest`): 64 małe cyfry szesnastkowe.
+    /// Strażnik go nie liczy ani nie porównuje; trzyma go w konfiguracji, więc leży w skrócie
+    /// konfiguracji, a każda zmiana programu w manifeście niesie nowe wiązanie (K18.7 §2).
+    pub workload_digest: String,
     /// Typ usługi za strażnikiem, np. `xboards.echo.v1.Echo`.
     pub service_type: String,
     /// Wersja wpisu katalogu typu usługi, którą strażnik obsługuje (FW-311): podaje ją w widoku,
@@ -174,6 +184,23 @@ fn sender(envelope: &GuardEnvelope) -> Result<SenderKey, String> {
     hex::decode_to_slice(&envelope.sender, &mut bytes)
         .map_err(|_| "AURA_GUARD_SENDER is not 64 hexadecimal characters".to_owned())?;
     SenderKey::from_bytes(bytes).map_err(|error| format!("AURA_GUARD_SENDER: {error}"))
+}
+
+/// Skrót programu z koperty: dokładnie 64 małe cyfry szesnastkowe, tak jak pisze go `x`
+/// (`aura_chain_sdk::cell::guard_envelope::WORKLOAD_DIGEST`); inny zapis zmieniłby skrót
+/// konfiguracji bez zmiany programu.
+fn workload_digest(envelope: &GuardEnvelope) -> Result<[u8; 32], String> {
+    let text = &envelope.workload_digest;
+    let mut bytes = [0; 32];
+    let lower = text
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !lower || hex::decode_to_slice(text, &mut bytes).is_err() {
+        return Err(
+            "AURA_GUARD_WORKLOAD_DIGEST is not 64 lowercase hexadecimal characters".to_owned(),
+        );
+    }
+    Ok(bytes)
 }
 
 /// Skrót jawnej konfiguracji z podanych zmiennych kopert strażnika, z wartościami bez przycinania,
@@ -267,9 +294,11 @@ mod tests {
 
     use aura_chain_sdk::cell::guard_config::GuardConfig;
 
-    use super::{Config, GuardEnvelope, checkpoint, limits};
+    use super::{Config, GuardEnvelope, checkpoint, config_hash, limits, workload_digest};
     use korea::caller::CallerEnvelope;
 
+    /// Skrót programu z wektora koperty w SDK (`guard-envelope.json`).
+    const DIGEST: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF";
     /// Klucz Ed25519 z ziarna `[9; 32]` (złoty wektor pakietu w SDK).
     const SENDER: &str = "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618";
@@ -289,7 +318,8 @@ mod tests {
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
             ("AURA_GUARD_INSTALLATION", "aura-test"),
-            ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+            ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
+            ("AURA_GUARD_WORKLOAD_DIGEST", DIGEST),
             ("AURA_GUARD_SERVICE_TYPE", service_type),
             ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
@@ -312,7 +342,8 @@ mod tests {
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
             ("AURA_GUARD_INSTALLATION", "aura-test"),
-            ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+            ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
+            ("AURA_GUARD_WORKLOAD_DIGEST", DIGEST),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
@@ -339,7 +370,8 @@ mod tests {
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
             ("AURA_GUARD_INSTALLATION", "aura-test"),
-            ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+            ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
+            ("AURA_GUARD_WORKLOAD_DIGEST", DIGEST),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
@@ -420,7 +452,8 @@ mod tests {
                 ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
                 ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
                 ("AURA_GUARD_INSTALLATION", "aura-test"),
-                ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+                ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
+                ("AURA_GUARD_WORKLOAD_DIGEST", DIGEST),
                 ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
                 ("AURA_GUARD_CATALOG_VERSION", "3"),
                 ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
@@ -466,7 +499,8 @@ mod tests {
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
             ("AURA_GUARD_INSTALLATION", "aura-test"),
-            ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+            ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
+            ("AURA_GUARD_WORKLOAD_DIGEST", DIGEST),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
@@ -496,7 +530,8 @@ mod tests {
             ("AURA_GUARD_CHAIN", "127.0.0.1:9090"),
             ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
             ("AURA_GUARD_INSTALLATION", "aura-test"),
-            ("AURA_GUARD_SERVICE", "127.0.0.1:8091"),
+            ("AURA_GUARD_UPSTREAM", "127.0.0.1:8091"),
+            ("AURA_GUARD_WORKLOAD_DIGEST", DIGEST),
             ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
             ("AURA_GUARD_CATALOG_VERSION", "3"),
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
@@ -536,6 +571,142 @@ mod tests {
         assert_eq!(config.lease.to_string(), LEASE);
         assert_eq!(config.manifest_service.as_str(), "echo");
         assert_eq!(hex::encode(config.sender.to_bytes()), SENDER);
+        assert_eq!(config.guard.upstream, "127.0.0.1:8091".parse().unwrap());
+        assert_eq!(hex::encode(config.workload_digest), DIGEST);
+    }
+
+    /// Skrót programu jest wymagany, bez wartości domyślnej, i ma jedyny zapis: 64 małe cyfry
+    /// szesnastkowe; leży w skrócie konfiguracji (K18.7 §2).
+    #[test]
+    fn the_workload_digest_is_required_in_one_writing() {
+        let without = Variables::from_pairs(
+            pairs()
+                .into_iter()
+                .filter(|(name, _)| *name != "AURA_GUARD_WORKLOAD_DIGEST"),
+        );
+        let error = Config::read(&without).unwrap_err();
+        assert!(error.contains("AURA_GUARD_WORKLOAD_DIGEST"), "{error}");
+        let upper: &'static str = DIGEST.replace('e', "E").leak();
+        let long: &'static str = format!("{DIGEST}5e").leak();
+        for bad in [
+            "",
+            "5e",
+            &DIGEST[..63],
+            long,
+            upper,
+            &DIGEST.replace('5', "g"),
+        ] {
+            let bad: &'static str = bad.to_owned().leak();
+            let error = Config::read(&with("AURA_GUARD_WORKLOAD_DIGEST", bad)).unwrap_err();
+            assert!(
+                error.contains("AURA_GUARD_WORKLOAD_DIGEST"),
+                "{bad:?}: {error}"
+            );
+        }
+        let other: &'static str = "0123456789abcdef".repeat(4).leak();
+        let config = Config::read(&with("AURA_GUARD_WORKLOAD_DIGEST", other)).unwrap();
+        assert_eq!(hex::encode(config.workload_digest), other);
+        assert_ne!(
+            config.config_hash,
+            Config::read(&variables(&[])).unwrap().config_hash
+        );
+    }
+
+    /// Koperta z wektorów SDK (`guard-envelope.json`), którą `x` pisze w manifeście, to koperta,
+    /// którą strażnik czyta (adres programu i skrót programu), a razem z punktami łańcuchów
+    /// providera i stałymi operatora i komórki daje ten sam skrót konfiguracji, który liczy SDK
+    /// (`Endpoints::config_hash`). Klucze nadawcy w wektorach nie są punktami krzywej, więc
+    /// całej konfiguracji test nie czyta.
+    #[test]
+    fn the_envelope_x_writes_is_the_one_the_guard_reads() {
+        use aura_chain_sdk::cell::guard_envelope::{
+            AURA_ATTRIBUTE, AURA_RPC_ATTRIBUTE, CHAIN_ATTRIBUTE, Endpoints,
+        };
+
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            guard: serde_json::Value,
+            envelope: Vec<(String, String)>,
+        }
+        #[derive(serde::Deserialize)]
+        struct File {
+            cases: Vec<Case>,
+        }
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../aura-chain-sdk/testdata/cell/guard-envelope.json"
+        );
+        let file: File =
+            serde_json::from_slice(&std::fs::read(path).expect("plik SDK")).expect("plik SDK");
+        let endpoints = Endpoints::of(
+            &[
+                (AURA_ATTRIBUTE, "198.51.100.7:9090"),
+                (AURA_RPC_ATTRIBUTE, "198.51.100.7:26657"),
+                (CHAIN_ATTRIBUTE, "198.51.100.8:9190"),
+            ]
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .into(),
+        )
+        .unwrap();
+        for case in &file.cases {
+            let digest = case.guard["workload_digest"].as_str().unwrap();
+            let given = |name: &str| {
+                case.envelope
+                    .iter()
+                    .find(|(other, _)| other == name)
+                    .map(|(_, value)| value.as_str())
+            };
+            assert_eq!(
+                given("AURA_GUARD_WORKLOAD_DIGEST"),
+                Some(digest),
+                "{}",
+                case.name
+            );
+            let envelope = GuardEnvelope::read(&Variables::from_pairs(
+                case.envelope
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .chain([
+                        ("AURA_GUARD_AURA", "198.51.100.7:9090"),
+                        ("AURA_GUARD_AURA_RPC", "198.51.100.7:26657"),
+                        ("AURA_GUARD_CHAIN", "198.51.100.8:9190"),
+                        ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
+                    ]),
+            ))
+            .unwrap();
+            assert_eq!(envelope.workload_digest, digest, "{}", case.name);
+            assert_eq!(
+                Some(envelope.upstream.to_string().as_str()),
+                given("AURA_GUARD_UPSTREAM")
+            );
+            assert_eq!(hex::encode(workload_digest(&envelope).unwrap()), digest);
+            let variables = Variables::from_pairs(
+                case.envelope
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .chain([
+                        ("AURA_GUARD_AURA", "198.51.100.7:9090"),
+                        ("AURA_GUARD_AURA_RPC", "198.51.100.7:26657"),
+                        ("AURA_GUARD_CHAIN", "198.51.100.8:9190"),
+                        ("AURA_GUARD_STATE", "/var/lib/aura-guard"),
+                        (
+                            "KOREA_CALLER_GUARD_TOKEN_FILE",
+                            "/run/aura-guard/guard/token",
+                        ),
+                        ("KOREA_SERVER_LISTEN", "[::]:791"),
+                        ("AURA_CELL_LEASE", LEASE),
+                        ("AURA_CELL_MANIFEST_SERVICE", "echo"),
+                    ]),
+            );
+            assert_eq!(
+                config_hash(&variables).unwrap(),
+                endpoints.config_hash(&case.envelope),
+                "{}",
+                case.name
+            );
+        }
+        assert!(!file.cases.is_empty());
     }
 
     /// Skrót konfiguracji to skrót SDK z podanych zmiennych kopert strażnika, wartości bez
@@ -646,6 +817,8 @@ mod tests {
     fn an_unknown_variable_of_the_guard_stops_it() {
         for name in [
             "AURA_GUARD_STATE_KEY",
+            // Dawna nazwa adresu programu (K18.7 §2): bez aliasu.
+            "AURA_GUARD_SERVICE",
             "AURA_GUARD_SERVICE_TYP",
             "KOREA_CALLER_GUARD_TOKEN",
             "KOREA_SERVER_LISTN",
@@ -693,6 +866,7 @@ mod tests {
         struct File {
             envelope: Vec<String>,
             required: Vec<String>,
+            workload: String,
             addresses: Vec<String>,
             endpoints: Vec<Endpoint>,
             operator: std::collections::BTreeMap<String, String>,
@@ -745,6 +919,11 @@ mod tests {
             .map(guard)
             .collect();
         assert_eq!(sorted(addresses), file.addresses);
+        // Nazwy z SDK, które pisze `x`: adres programu i skrót programu, ten drugi wymagany.
+        use aura_chain_sdk::cell::guard_envelope::{UPSTREAM, WORKLOAD_DIGEST};
+        assert!(file.addresses.contains(&UPSTREAM.to_owned()));
+        assert_eq!(file.workload, WORKLOAD_DIGEST);
+        assert!(file.required.contains(&file.workload));
         for endpoint in &file.endpoints {
             assert!(file.addresses.contains(&endpoint.name), "{}", endpoint.name);
         }

@@ -102,6 +102,7 @@ pub(crate) async fn before_body<L: Ledger>(
     let request = call::Request {
         chain_id: &settings.chain_id,
         target: &settings.service_identity,
+        lease: &settings.lease,
         service_type: &settings.service_type,
         guard: call::Guard {
             catalog_version: settings.catalog_version,
@@ -111,10 +112,11 @@ pub(crate) async fn before_body<L: Ledger>(
         delegation: &delegation,
     };
 
-    // Treść podpisu bez łańcucha i bez kryptografii: zły cel, łańcuch, typ, wersja i instancja
-    // strażnika, metoda, delegacja albo czas nie kosztują pytania łańcucha ani sprawdzenia
-    // podpisu. Wywołanie podpisane dla innego uruchomienia strażnika odpada tu (FW-321), także
-    // po restarcie z pustą pamięcią nonce.
+    // Treść podpisu bez łańcucha i bez kryptografii: zły cel, łańcuch, najem, typ, wersja
+    // i instancja strażnika, metoda, delegacja albo czas nie kosztują pytania łańcucha ani
+    // sprawdzenia podpisu. Wywołanie podpisane dla innego najmu albo innego uruchomienia
+    // strażnika odpada tu (FW-321, K18.7 §5), także po restarcie z pustą pamięcią nonce; najem
+    // SDK sprawdza przed instancją.
     let screened = call::screen(&signature, &request, millis(clock()))
         .map_err(|error| call_refusal(error, settings, clock))?;
 
@@ -387,7 +389,8 @@ fn delegation_refusal(error: DelegationError) -> Refusal {
 }
 
 /// Odmowa błędu podpisu wywołania. Czas poza oknem podaje czas strażnika, a wywołanie innego
-/// uruchomienia strażnika wersję, którą ten obsługuje (FW-311).
+/// uruchomienia strażnika wersję, którą ten obsługuje (FW-311). Wywołanie innego najmu to osobna
+/// odmowa [`Reason::OtherLease`] bez najmu w szczególe (K18.7 §5).
 fn call_refusal(error: CallError, settings: &Settings, clock: &Clock) -> Refusal {
     let reason = match error {
         CallError::Time => {
@@ -404,6 +407,7 @@ fn call_refusal(error: CallError, settings: &Settings, clock: &Clock) -> Refusal
             )
             .with_header(CATALOG_VERSION_HEADER, settings.catalog_version);
         }
+        CallError::Lease => Reason::OtherLease,
         CallError::Target | CallError::ServiceType => Reason::TargetNotHere,
         CallError::Signature
         | CallError::Decode

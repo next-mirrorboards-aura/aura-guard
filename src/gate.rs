@@ -692,6 +692,7 @@ mod tests {
             include_str!("ledger.rs"),
             include_str!("lib.rs"),
             include_str!("life.rs"),
+            include_str!("listens.rs"),
             include_str!("nonces.rs"),
             include_str!("quota.rs"),
             include_str!("ratchet.rs"),

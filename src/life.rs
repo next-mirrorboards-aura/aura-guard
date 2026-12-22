@@ -250,6 +250,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         lease,
         manifest_service,
         sender: _,
+        workload_digest: _,
         config_hash,
     } = config;
     let uri = |address: SocketAddr| -> http::Uri {
@@ -267,6 +268,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         service_type: envelope.service_type,
         catalog_version: envelope.catalog_version,
         service_identity: envelope.service_identity,
+        lease: lease.to_string(),
         nonces_per_identity: nonces::PER_IDENTITY,
         chain_timeout: envelope.chain_timeout.get(),
         body_timeout: envelope.body_timeout.get(),
@@ -321,7 +323,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
     let guard = Guard::new(
         settings,
         ledger,
-        uri(envelope.service),
+        uri(envelope.upstream),
         stage_seen.clone(),
         clock.as_clock(),
     );
