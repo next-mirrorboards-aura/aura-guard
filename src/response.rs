@@ -889,7 +889,7 @@ mod tests {
 
     fn open(ending: Result<Family, &'static str>) -> Answer {
         let (published, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver, crate::registry::tests::serving());
+        let registry = Registry::new(receiver, crate::registry::tests::serving(), 1);
         let ticket = registry.enter(judged(1, 7, 5)).unwrap();
         let (service, body) = Channel::<Bytes, BoxError>::new(16);
         let slot = Quota::new(1, 1).take(7, 1).unwrap();
@@ -1285,7 +1285,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_that_is_whole_ends_in_its_headers() {
         let (_published, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver, crate::registry::tests::serving());
+        let registry = Registry::new(receiver, crate::registry::tests::serving(), 1);
         let quota = Quota::new(2, 2);
         let whole = Held::new(
             Empty::new().map_err(Into::into).boxed_unsync(),
@@ -1327,7 +1327,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_answer_nobody_takes_is_released_after_the_verdict() {
         let (published_sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver, crate::registry::tests::serving());
+        let registry = Registry::new(receiver, crate::registry::tests::serving(), 1);
         let quota = Quota::new(1, 1);
         let (mut service, body) = Channel::<Bytes, BoxError>::new(16);
         let mut held = Held::new(
@@ -1395,7 +1395,7 @@ mod tests {
     #[tokio::test]
     async fn an_answer_that_holds_bytes_does_not_end_by_itself() {
         let (_published, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver, crate::registry::tests::serving());
+        let registry = Registry::new(receiver, crate::registry::tests::serving(), 1);
         let quota = Quota::new(1, 1);
         let mut frame = BytesMut::new();
         frame.put_slice(&envelope(0, b"abc"));
@@ -1422,7 +1422,7 @@ mod tests {
     #[tokio::test]
     async fn a_verdict_while_a_frame_comes_lets_only_the_current_message_through() {
         let (published_sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver, crate::registry::tests::serving());
+        let registry = Registry::new(receiver, crate::registry::tests::serving(), 1);
         let quota = Quota::new(1, 1);
         let mut rest = BytesMut::new();
         rest.put_slice(b"abc");

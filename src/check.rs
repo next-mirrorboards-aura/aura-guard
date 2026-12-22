@@ -1,7 +1,8 @@
 //! Sprawdzenie dzwoniącego (FW-103, FW-182, AF-Q185) w dwóch fazach. [`before_body`]: treść
-//! podpisu i nonce bez łańcucha, potem delegacja z łańcucha Mirrorboards, zaraz po niej podpis
-//! wywołania kluczem z niej, odwołanie, usługa strażnika na łańcuchu i bramka jej polityki,
-//! wszystko z jednego widoku ([`crate::ledger::View`]), czyli z jednej migawki. [`after_body`]: skrót
+//! podpisu i nonce bez łańcucha, wiązanie usługi z tym strażnikiem w migawce (FW-316, K18.6),
+//! potem delegacja z łańcucha Mirrorboards, zaraz po niej podpis wywołania kluczem z niej,
+//! odwołanie, usługa strażnika na łańcuchu i bramka jej polityki, wszystko z jednego widoku
+//! ([`crate::ledger::View`]), czyli z jednej migawki. [`after_body`]: skrót
 //! ciała, okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce. Zegar to zegar
 //! strażnika ([`crate::clock`]); czas wywołania, jego okno i pamięć nonce liczą się w
 //! milisekundach, jak czas podpisu (FW-311).
@@ -23,11 +24,12 @@ use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::DelegationKind;
 use crate::Settings;
 use crate::clock::Clock;
 use crate::gate::Unready;
-use crate::gate::{self, GateState};
+use crate::gate::{self, Bound, GateState};
 use crate::ledger::{Expiry, Ledger, LedgerError, View};
 use crate::nonces::{NonceError, Nonces};
 use crate::refusal::{CATALOG_VERSION_HEADER, GUARD_TIME_HEADER, Reason, Refusal};
 use crate::registry::Judged;
+use crate::response;
 
 /// Wywołanie sprawdzone bez ciała.
 pub(crate) struct Pending {
@@ -58,12 +60,38 @@ impl Pending {
     }
 }
 
+/// Instancja strażnika w obsłudze i licznik wiązania, do którego należy (FW-321, K18.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Run {
+    /// Instancja strażnika.
+    pub instance: [u8; INSTANCE_LENGTH],
+    /// Licznik wiązania usługi z tym strażnikiem.
+    pub sequence: u64,
+}
+
+/// Wiązanie `bound` z migawki pozwala obsłużyć wywołanie podpisane dla instancji wiązania
+/// o liczniku `sequence` (przegląd zagrożeń K18.6, 1). Wiązanie z tym strażnikiem o innym
+/// liczniku to inna instancja ([`Reason::OtherGuard`] z wersją katalogu `catalog_version`: stan
+/// strażnika zaraz ją weźmie); każde inne to [`Reason::Unbound`] z licznikiem, który strażnik
+/// widzi.
+pub(crate) fn bound_here(bound: Bound, sequence: u64, catalog_version: u64) -> Result<(), Refusal> {
+    match bound.ours() {
+        Some(ours) if ours == sequence => Ok(()),
+        Some(_) => Err(Refusal::new(
+            Reason::OtherGuard,
+            "the call was signed for an instance of an earlier binding of the service to this guard",
+        )
+        .with_header(CATALOG_VERSION_HEADER, catalog_version)),
+        None => Err(Refusal::unbound(bound.sequence())),
+    }
+}
+
 /// Sprawdza wywołanie `path` o nagłówkach `headers` bez ciała na zegarze `clock`, dla instancji
-/// strażnika `instance`.
+/// strażnika i wiązania `run`.
 pub(crate) async fn before_body<L: Ledger>(
     settings: &Settings,
     clock: &Clock,
-    instance: [u8; INSTANCE_LENGTH],
+    run: Run,
     ledger: &L,
     nonces: &Mutex<Nonces>,
     headers: &HeaderMap,
@@ -77,7 +105,7 @@ pub(crate) async fn before_body<L: Ledger>(
         service_type: &settings.service_type,
         guard: call::Guard {
             catalog_version: settings.catalog_version,
-            instance,
+            instance: run.instance,
         },
         method: path,
         delegation: &delegation,
@@ -103,8 +131,13 @@ pub(crate) async fn before_body<L: Ledger>(
     if used {
         return Err(nonce_used());
     }
-    // Jeden widok na całe wywołanie: tożsamość, odwołanie i usługa z jednej wysokości.
+    // Jeden widok na całe wywołanie: wiązanie, tożsamość, odwołanie i usługa z jednej wysokości.
     let view = ask(settings, ledger.view()).await?;
+    // Wiązanie z migawki widoku, nie tylko ze stanu strażnika: migawka bez wiązania z instancją
+    // wywołania odmawia, zanim stan za nią nadąży (przegląd zagrożeń K18.6, 1). Przed łańcuchem:
+    // strażnik bez wiązania nie płaci za dzwoniących.
+    let gate = view.gate();
+    bound_here(gate.bound(), run.sequence, settings.catalog_version)?;
     let issuer = ask(settings, view.identity_by_number(number))
         .await?
         .ok_or_else(|| {
@@ -170,7 +203,6 @@ pub(crate) async fn before_body<L: Ledger>(
 
     // Bramka polityki z tej samej migawki co usługa: ta sama tożsamość usługi, ta sama ścieżka,
     // którą strażnik przekaże usłudze.
-    let gate = view.gate();
     let ready = match gate.state() {
         GateState::Ready(ready) => ready,
         // Brak wpisu katalogu to nie błąd polityki: właściciel szukałby go w polityce.
@@ -199,6 +231,9 @@ pub(crate) async fn before_body<L: Ledger>(
         number: issuer.number,
         owner: issuer.owner,
         path: path.to_owned(),
+        instance: run.instance,
+        binding_sequence: run.sequence,
+        streaming: response::streams(headers),
     };
 
     let kind = match authorized.kind() {

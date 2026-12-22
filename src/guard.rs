@@ -20,7 +20,7 @@ use http::{Method, Request, Response, Uri, Version};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 
-use crate::check;
+use crate::check::{self, Run};
 use crate::clock::Clock;
 use crate::ledger::Ledger;
 use crate::nonces::Nonces;
@@ -127,7 +127,7 @@ impl<L: Ledger> Guard<L> {
             .adaptive_window(false)
             .lazy_plaintext(service.clone())
             .shared(64);
-        let registry = Registry::new(ledger.published(), stage.clone());
+        let registry = Registry::new(ledger.published(), stage.clone(), settings.catalog_version);
         tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let ledger = Arc::new(ledger);
         let view = ConnectRpcService::new(Router::new().add_service(Arc::new(View {
@@ -224,8 +224,9 @@ where
     }
 }
 
-/// Widok strażnika dla `aura.guard.v1.Guard`: poza [`Stage::Serving`] `unavailable` ze
-/// szczegółem stanu, tak jak przed pierwszym korzeniem.
+/// Widok strażnika dla `aura.guard.v1.Guard`: poza [`Stage::Serving`] (także bez wiązania,
+/// [`Stage::Unbound`]) `unavailable` ze szczegółem stanu, tak jak przed pierwszym korzeniem.
+/// W obsłudze podaje instancję bieżącego wiązania.
 struct View<L> {
     ledger: Arc<L>,
     stage: tokio::sync::watch::Receiver<Stage>,
@@ -285,14 +286,19 @@ impl<L: Ledger> Inner<L> {
         B::Error: Into<BoxError>,
     {
         // Poza obsługą wywołanie nie dotyka łańcucha, ciała ani usługi.
-        let (instance, token) = match &*self.stage.borrow() {
-            Stage::Serving { instance, token } => (*instance, token.clone()),
-            stage => {
-                return Err(Refusal::new(
-                    Reason::NotServing,
-                    stage.refusal().expect("only serving has no refusal"),
-                ));
-            }
+        let (run, token) = match &*self.stage.borrow() {
+            Stage::Serving {
+                instance,
+                token,
+                sequence,
+            } => (
+                Run {
+                    instance: *instance,
+                    sequence: *sequence,
+                },
+                token.clone(),
+            ),
+            stage => return Err(stage.refused().expect("only serving has no refusal")),
         };
         let (parts, body) = request.into_parts();
         // Metoda i zapytanie leżą poza podpisem (Connect GET niesie wiadomość w zapytaniu).
@@ -319,7 +325,7 @@ impl<L: Ledger> Inner<L> {
         let pending = check::before_body(
             &self.settings,
             &self.clock,
-            instance,
+            run,
             &self.ledger,
             &self.nonces,
             &parts.headers,
@@ -410,7 +416,7 @@ impl<L: Ledger> Inner<L> {
             .path_and_query(path.as_str())
             .build()
             .expect("the path of a request makes a URI");
-        let timeout = if response::streams(&headers) {
+        let timeout = if judged.streaming {
             self.settings.stream_timeout
         } else {
             self.settings.unary_timeout

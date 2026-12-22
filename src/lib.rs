@@ -9,7 +9,8 @@
 //! 3. treść podpisu bez łańcucha i bez kryptografii (`call::screen`): łańcuch, cel równy
 //!    [`Settings::service_identity`], metoda, skrót delegacji, okno czasu;
 //! 4. nonce z treści i numer z delegacji w pamięci nonce, bez zapisu: powtórka nie kosztuje
-//!    łańcucha ani ciała;
+//!    łańcucha ani ciała; potem wiązanie usługi z instancją wywołania w migawce widoku (FW-316,
+//!    K18.6), też bez pytania łańcucha;
 //! 5. tożsamość z delegacji na łańcuchu Mirrorboards, z bieżącego korzenia w aurze (pobieranego
 //!    w tle, z dowodem względem nagłówka aury) i wpisów z dowodem ([`ledger`]), wszystko
 //!    jednego wywołania z jednej wysokości (każde pytanie
@@ -44,8 +45,9 @@
 //! Odmowę opisuje [`refusal`]: jedna tabela powodów i kodów, odpowiedź w protokole żądania.
 //!
 //! Strażnik obsługuje wywołania tylko w stanie [`stage::Stage::Serving`]: wcześniej czeka na
-//! pakiet sekretów z kluczem stanu i na zaufaną aurę ([`life`]), a po błędzie, którego sam nie
-//! naprawi, odmawia do końca procesu. Konfigurację czyta [`config`], a czas wszystkich sprawdzeń
+//! pakiet sekretów z kluczem stanu i na zaufaną aurę ([`life`]), potem obsługuje tylko, gdy
+//! wiązanie usługi wskazuje jego najem ([`stage::Stage::Unbound`] bez niego, K18.6), a po
+//! błędzie, którego sam nie naprawi, odmawia do końca procesu. Konfigurację czyta [`config`], a czas wszystkich sprawdzeń
 //! daje jeden zegar ([`clock`]).
 //! Kanał, polityka providerów, nagrywanie i umowa (FW-182, FW-185) przychodzą później.
 

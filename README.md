@@ -183,6 +183,23 @@ służy do swojego końca, jak przy odwołaniach. Fakt udowodniony, który bramk
 treść, cofnięcie), działa od razu w nowej migawce. Każda zmiana stanu bramki podnosi jej epokę,
 także pierwsza migawka po okresie bez żywej migawki.
 
+### Wiązanie usługi
+
+Obok bramki każda migawka niesie wiązanie usługi z najmem (FW-316, K18.6): wpis
+`aura_chain_sdk::binding::key(usługa)` w magazynie `catalog` aury z dowodem z tej samej wysokości
+co przypięcie, sprawdzony bieżącym kluczem tożsamości usługi i łańcuchem Mirrorboards strażnika
+z tego samego korzenia (`Binding::serving`). Wiązanie wskazuje tego strażnika (`Bound::Ours`),
+gdy ma jego najem (`AURA_CELL_LEASE`), jego usługę manifestu (`AURA_CELL_MANIFEST_SERVICE`) i skrót
+jego konfiguracji; każde inne (inny najem, usługa manifestu albo konfiguracja, odwołanie, inny
+klucz, inny łańcuch, brak wiązania, wpis nieczytelny) to fakt, który działa od razu. Błąd węzła
+albo dowodu wiązania to błąd odświeżenia, jak przy bramce. Bez tożsamości usługi strażnik wiązania
+nie ocenia, a dawne wiązanie nie obowiązuje. Zmiana wiązania podnosi epokę bramki.
+
+Zapadka trzyma najwyższe wiązanie usługi (licznik i SHA-256 udowodnionej wartości): niższy
+licznik, dowód braku po wiązaniu i inna treść tego samego licznika to stan cofnięty, nie
+wiązanie gdzie indziej. Stan, który zamyka (wiązanie nie z tym strażnikiem), wchodzi także bez
+zapisu zapadki; nowe wiązanie z tym strażnikiem czeka na zapis.
+
 Wywołanie ocenia jedna kratka `aura-policy` jako `call` metody ze ścieżki żądania, bez żadnej
 normalizacji: ścieżka spoza składni FW-277 to odmowa, a strażnik przekazuje usłudze tę samą
 ścieżkę, którą ocenił. Ocena idzie po usłudze na łańcuchu, przed miejscem wywołania i ciałem.
@@ -206,6 +223,12 @@ przy nowym wywołaniu (polityka za stara to odmowa, FW-256; stan aury za stary z
 strumienie, FW-283; decyzja w jednym miejscu rejestru). Odpowiedzi żyją tylko w obsłudze:
 przejście strażnika w odmowę zamyka od razu każdą z `not_serving`, a poza obsługą rejestr nie
 wpisuje nowych.
+Utrata wiązania (stan `Unbound`, nowa instancja strażnika albo migawka, której wiązanie nie
+wskazuje instancji wywołania) kończy strumienie w toku odmową `moved` (`aborted`: strumień mógł
+już zrobić swoje), a wywołania Connect bez strumienia kończą się normalnie. Strumieniem jest
+każde wywołanie poza wywołaniem Connect bez strumienia: w gRPC i gRPC-Web strażnik nie odróżnia
+metody unarnej od strumienia. Nowe wywołanie wchodzi do rejestru tylko z instancją i wiązaniem
+bieżącej obsługi (inaczej `other_guard`).
 Werdykt w trakcie czekania na nagłówki usługi kończy wywołanie odmową od razu.
 
 Werdykt budzi ciało odpowiedzi, także strumienia bezczynnego. Łagodny koniec: strażnik kończy
@@ -231,8 +254,9 @@ wróci, dostaje koniec strażnika albo, w środku wiadomości, cięcie.
 
 W katalogu stanu (`AURA_GUARD_STATE`, musi istnieć) strażnik trzyma plik `ratchet.json` z tym, czego
 stan aury już nie może cofnąć, także po restarcie: najwyższą przyjętą wysokość nagłówka aury,
-najwyższe przypięcie usługi (licznik z polityką, kluczem i klientem) i najwyższą wersję każdej
-polityki ze skrótem treści, dla każdej instalacji. Niższy nagłówek aury nie przechodzi, starsze
+najwyższe przypięcie usługi (licznik z polityką, kluczem i klientem), najwyższą wersję każdej
+polityki ze skrótem treści i najwyższe wiązanie każdej usługi (licznik ze skrótem wartości), dla
+każdej instalacji. Niższy nagłówek aury nie przechodzi, starsze
 przypięcie albo wersja dają `policy_unavailable`, a inne przypięcie o tym samym liczniku albo inna
 treść tej samej wersji też. Zapis jest atomowy (plik obok, fsync, zmiana nazwy, fsync katalogu)
 i idzie przed publikacją migawki. Błąd zapisu tylko zamyka: stan, który otwiera bramkę, czeka na
@@ -240,7 +264,8 @@ zapis, a udowodniony stan bez korzenia albo bramka niegotowa wchodzą od razu. Z
 zapisu zostają w pamięci (w tym procesie nic starszego już nie przejdzie), a następna migawka
 próbuje zapisać je znowu. Sama wysokość
 nagłówka idzie na dysk co 64 bloki: niższa zapisana wysokość to dalej poprawna dolna granica.
-Pełna zapadka (4 instalacje, 64 przypięcia i 1024 wersje na instalację) mieści się w 1 MiB,
+Pełna zapadka (4 instalacje, 64 przypięcia, 1024 wersje i 64 wiązania na instalację) mieści się
+w 1 MiB,
 a dłuższej strażnik nie zapisuje. Uszkodzony plik zatrzymuje start strażnika. Katalog stanu ma
 jeden strażnik naraz: blokada `state.lock` (`src/state.rs`, jedna dla zapadki i stanu zaufania)
 trwa całe jego życie, a drugi strażnik na tym samym katalogu nie startuje.
@@ -278,16 +303,25 @@ i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
    potwierdził nadawca. Pakiet jest pod klucz HPKE nowej komórki, więc jego czas jest nie
    wcześniejszy niż jej start, a zatem niż koniec poprzedniego procesu.
 3. **Wstaje** (`Starting`): lekki klient biegnie z kluczem, ledger odświeża korzeń, a strażnik
-   czeka, aż zaufany nagłówek aury ma co najmniej najmniejszą wysokość z pakietu. Najem, usługę
-   i skrót konfiguracji wiąże pakiet: `serve` otwiera go odbiorcą z danych tego strażnika.
-   Tożsamość usługi związana z najmem na łańcuchu (AF-Q270) czeka.
-4. **Obsługuje** (`Serving`): losuje 32-bajtowy token, zapisuje go atomowo (0444) do pliku
-   `KOREA_CALLER_GUARD_TOKEN_FILE`, który czyta usługa (`korea::caller::GuardTokenFile`),
-   i dopiero wtedy przyjmuje wywołania. Katalog tego pliku należy do strażnika, nikt inny w nim
+   czeka, aż zaufany nagłówek aury ma co najmniej najmniejszą wysokość z pakietu, a potem na
+   pierwszą żywą migawkę. Najem, usługę i skrót konfiguracji wiąże pakiet: `serve` otwiera go
+   odbiorcą z danych tego strażnika.
+4. **Obsługuje** (`Serving`) za wiązaniem usługi z tym najmem z każdej migawki (FW-316, K18.6),
+   do końca życia procesu; każde inne wiązanie to stan **bez wiązania** (`Unbound`, z licznikiem
+   wiązania, które strażnik widzi). Bez wiązania strażnik odmawia wywołań `unbound`
+   (`failed_precondition`, z licznikiem w nagłówku `aura-binding-sequence`, 0 bez wiązania;
+   wywołanie się nie wykonało), widok jest `unavailable`, sonda zdrowia nie jest gotowa, a dostawa
+   dostaje `KeyHeld` bez dowodu trzymania klucza. Proces, klucz stanu, pamięć nonce, token i jego
+   plik zostają; wiązanie z tym strażnikiem wraca do obsługi. Migawka bez życia nie zmienia stanu
+   (odmawia ledger). Przy pierwszej obsłudze strażnik losuje 32-bajtowy token, zapisuje go
+   atomowo (0444) do pliku `KOREA_CALLER_GUARD_TOKEN_FILE`, który czyta usługa
+   (`korea::caller::GuardTokenFile`), i dopiero wtedy przyjmuje wywołania. Katalog tego pliku należy do strażnika, nikt inny w nim
    nie pisze i nie leży w katalogu stanu; inaczej strażnik nie startuje (ktoś, kto pisze w tym
    katalogu, zająłby plik tymczasowy tokenu). Jeden token i jeden zapis na życie procesu; plik zostaje
-   także po błędzie. Przy wejściu w obsługę strażnik losuje 16-bajtową instancję (FW-321): nowy
-   proces to nowa instancja, którą widok strażnika podaje razem z wersją wpisu katalogu
+   także po błędzie. Przy każdym wejściu w obsługę z wyższym licznikiem wiązania niż licznik
+   bieżącej instancji (także bez stanu bez wiązania między nimi) strażnik losuje 16-bajtową
+   instancję (FW-321); ten sam licznik ją zostawia. Nowy proces i nowe wiązanie to nowa
+   instancja, którą widok strażnika podaje razem z wersją wpisu katalogu
    (`AURA_GUARD_CATALOG_VERSION`, FW-311). Podpis wywołania obejmuje typ usługi, wersję
    i instancję, więc wywołanie podpisane dla innego uruchomienia dostaje `other_guard` przed
    łańcuchem, także po restarcie z pustą pamięcią nonce. Odmowa podaje w nagłówku
@@ -299,8 +333,12 @@ i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
    zapisze, dostawa zamknięta przed sekretami. Proces działa dalej i mówi powód; kończy go tylko
    awaria lekkiego klienta albo odświeżania korzenia.
 
-Poza `Serving` wywołanie dostaje `not_serving` z nazwą stanu, bez łańcucha, ciała i usługi. Powód
-stanu (ścieżki, błędy lekkiego klienta) idzie do dziennika i do komórki, nie do dzwoniących.
+Poza `Serving` wywołanie dostaje `not_serving` z nazwą stanu (w `Unbound`: `unbound`), bez
+łańcucha, ciała i usługi. Powód stanu (ścieżki, błędy lekkiego klienta) idzie do dziennika i do
+komórki, nie do dzwoniących; w `Unbound` także powód dla komórki jest ogólny, bez danych najmu.
+Nawet w `Serving` wywołanie, którego migawka nie ma wiązania z jego instancją, dostaje `unbound`
+(wiązanie gdzie indziej) albo `other_guard` (nowsze wiązanie z tym strażnikiem), zanim stan
+nadąży za migawką.
 `life::start` oddaje też stan (`Started::stage`, dla komórki) i gotowość (`Started::serving`:
 `true` tylko w `Serving`), za którą idzie sonda zdrowia.
 
@@ -330,7 +368,8 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    do 5 s naprzód (`time_outside_window` z czasem strażnika w ms w nagłówku `aura-guard-time`).
    Zły podpis w tej postaci nie kosztuje pytania łańcucha.
 4. Nonce z treści i numer tożsamości z delegacji w pamięci nonce, bez zapisu: powtórka ważnego
-   wywołania odpada bez łańcucha i bez ciała.
+   wywołania odpada bez łańcucha i bez ciała. Potem wiązanie usługi z migawki widoku: bez
+   wiązania z instancją wywołania `unbound` albo `other_guard`, także bez pytania łańcucha.
 5. Delegacja (FW-103): numer tożsamości z delegacji służy tylko do pytania łańcucha Mirrorboards.
    Wszystkie pytania łańcucha jednego wywołania idą przez jeden widok kopii (jedna wysokość).
    Strażnik sprawdza podpis i treść delegacji kluczem tożsamości z łańcucha, zaraz potem podpis
@@ -363,12 +402,13 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    ma przydział 4096 żywych wpisów; pełny odmawia tylko jej, nie zapomina. Wpisy po terminie
    wypadają z kolejki wygasania przy kolejnych zapisach, bez przeglądania całej pamięci.
    Restart zapomina wszystko.
-10. Przekazanie przez h2c, z odpowiedzią usługi (nagłówkami) w limicie czasu. Strumień Connect
-    (typ treści `application/connect+…`) ma `AURA_GUARD_STREAM_TIMEOUT`: usługa otwiera
-    strumień od razu, a potem trwa on dowolnie. Każde inne wywołanie ma
-    `AURA_GUARD_UNARY_TIMEOUT`: w Connect i gRPC nagłówki odpowiedzi bez strumienia przychodzą
-    z całą odpowiedzią, więc to limit całej akcji. W gRPC i gRPC-Web nagłówki nie mówią, czy
-    akcja jest strumieniem, a strażnik nie zna akcji, więc dostają limit unary.
+10. Przekazanie przez h2c, z odpowiedzią usługi (nagłówkami) w limicie czasu. Strumień (Connect
+    z typem treści `application/connect+…`, każde wywołanie gRPC i gRPC-Web) ma
+    `AURA_GUARD_STREAM_TIMEOUT`: usługa otwiera strumień od razu, a potem trwa on dowolnie.
+    Wywołanie Connect bez strumienia ma `AURA_GUARD_UNARY_TIMEOUT`: nagłówki jego odpowiedzi
+    przychodzą z całą odpowiedzią, więc to limit całej akcji. W gRPC i gRPC-Web nagłówki nie
+    mówią, czy metoda jest strumieniem, a strażnik nie zna metody, więc metoda unarna gRPC też
+    musi dać nagłówki w limicie otwarcia (przegląd zagrożeń K18.6, 4).
     Strażnik usuwa nagłówki połączenia (także nazwane w `Connection`), `Forwarded`, każdy
     `X-Forwarded-*` i każdy `Aura-*` od dzwoniącego; nazwę z `_` traktuje jak z `-`. Dopisuje
     `Aura-Caller-Identity`, `Aura-Caller-Namespace`, `Aura-Caller-Delegation`
@@ -458,7 +498,8 @@ z żądania.
 | `delegation_invalid`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_revoked` | `unauthenticated` |
 | `identity_unknown`, `signature_invalid`, `time_outside_window`, `nonce_used` | `unauthenticated` |
 | `target_unknown`, `target_not_here`, `policy_denied` | `permission_denied` |
-| `policy_unavailable`, `other_guard`, `no_catalog_entry` | `failed_precondition` |
+| `policy_unavailable`, `other_guard`, `no_catalog_entry`, `unbound` | `failed_precondition` |
+| `moved` | `aborted` |
 | `service_not_here`, `request_not_supported` | `unimplemented` |
 | `body_too_large`, `nonce_memory_full`, `calls_exhausted`, `bodies_exhausted`, `answer_too_large` | `resource_exhausted` |
 | `answer_not_supported` | `internal` |
@@ -500,13 +541,15 @@ provider, przypina plik `aura-chain-sdk/testdata/cell/guard-environment.json`; t
 | `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury w tle i odświeżeń lekkiego klienta; domyślnie `3s` |
 | `AURA_GUARD_LIGHT_TIMEOUT` | termin jednej aktualizacji lekkiego klienta z bisekcją; domyślnie `30s` |
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
-| `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia Connect (nagłówki odpowiedzi usługi); domyślnie `10s` |
-| `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na każde inne wywołanie, czyli całą akcję; domyślnie `5m` |
+| `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia: Connect, gRPC i gRPC-Web (nagłówki odpowiedzi usługi); domyślnie `10s` |
+| `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na wywołanie Connect bez strumienia, czyli całą akcję; domyślnie `5m` |
 | `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `128` |
 | `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS` (inaczej strażnik nie wstaje i mówi dlaczego); domyślnie `32` |
 
-Najem komórki strażnik czyta z `AURA_CELL_LEASE` (`owner/dseq/gseq/oseq/provider`), tej samej
-zmiennej co komórka; skrót konfiguracji jej nie obejmuje (najem wiąże raport i pakiet). Skrót
+Najem komórki strażnik czyta z `AURA_CELL_LEASE` (`owner/dseq/gseq/oseq/provider`), a usługę
+manifestu z `AURA_CELL_MANIFEST_SERVICE` (wymagana, bez wartości domyślnej), tych samych zmiennych
+co komórka; skrót konfiguracji ich nie obejmuje (najem wiąże raport i pakiet, a obie wartości
+wiązanie usługi na łańcuchu). Skrót
 konfiguracji (`Config::config_hash`) liczy strażnik z podanych zmiennych swoich kopert, z wartościami
 bez przycinania, tak jak nadawca z koperty w SDL. Wartość spoza UTF-8 zatrzymuje strażnika tylko
 w zmiennej z jego przedrostkiem; pozostałych zmiennych procesu nie czyta.

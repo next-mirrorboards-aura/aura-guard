@@ -1,21 +1,27 @@
-//! Życie strażnika przez [`aura_guard::life::live`] (plan K17 S3, L5; S4): dostawa klucza stanu
-//! z FW-309 i dowodem trzymania klucza, start do wysokości z pakietu, token w pliku przy wejściu
-//! w obsługę, wywołania podpisane przed nią, odmowa na zawsze bez końca procesu i koniec tylko po
-//! awarii. Lekkiego klienta i odświeżanie korzenia udaje [`FakeStart`], a łańcuch [`FakeChain`].
+//! Życie strażnika przez [`aura_guard::life::live`] (plan K17 S3, L5; S4; K18.6): dostawa klucza
+//! stanu z FW-309 i dowodem trzymania klucza, start do wysokości z pakietu, obsługa za wiązaniem
+//! usługi z migawek (instancja na wiązanie, token w pliku przy pierwszej obsłudze), wywołania
+//! podpisane przed nią, odmowa na zawsze bez końca procesu i koniec tylko po awarii. Lekkiego
+//! klienta i odświeżanie korzenia udaje [`FakeStart`], a łańcuch i jego migawki [`FakeChain`].
 
 mod common;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aura_chain_sdk::binding::{self, ManifestService};
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::quote::{DEV_MAGIC, Isolation, LOCALNET_CHAIN_ID, Quote};
 use aura_chain_sdk::cell::report_data::{self, Service};
+use aura_chain_sdk::proto::aura::catalog::v1::Binding;
 use aura_chain_sdk::secrets::{
     self, Cell, DeliveredKey, HpkeSecret, Offer, OpenedFor, Recipient, STATE_KEY_SECRET, Secrets,
-    SenderKey, ServiceBinding, SystemRandom, Terms, held_proof, verify_held,
+    SenderKey, SystemRandom, Terms, held_proof, verify_held,
 };
 use aura_guard::clock::{Clock, GuardClock};
+use aura_guard::gate::{Bound, GateState, Unready};
+use aura_guard::ledger::Ledger as _;
 use aura_guard::life::{
     self, Accepted, Addressee, Delivery, DeliveryRefused, Ended, Running as Life, Start,
 };
@@ -24,6 +30,7 @@ use aura_guard::state::StateKey;
 use aura_guard::trust::{Header, TrustError};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use buffa::Message as _;
 use common::*;
 use mirrorboards_chain_sdk::call;
 use mirrorboards_chain_sdk::envelope::Suite;
@@ -42,11 +49,12 @@ struct Handed {
     latest: watch::Sender<Result<Header, String>>,
 }
 
-/// Lekki klient i odświeżanie, którymi steruje test.
+/// Lekki klient i odświeżanie, którymi steruje test; migawki daje łańcuch `chain`.
 struct FakeStart {
     handed: oneshot::Sender<Handed>,
     light: oneshot::Receiver<Result<TrustError, String>>,
     refresh: oneshot::Receiver<String>,
+    chain: Arc<FakeChain>,
 }
 
 impl Start for FakeStart {
@@ -60,6 +68,7 @@ impl Start for FakeStart {
         let light = self.light;
         let refresh = self.refresh;
         Life {
+            published: SharedChain(self.chain).published(),
             light: Box::pin(async move {
                 light
                     .await
@@ -83,6 +92,7 @@ struct World {
     refresh: Option<oneshot::Sender<String>>,
     life: tokio::task::JoinHandle<Ended>,
     token_file: PathBuf,
+    chain: Arc<FakeChain>,
     guard: Running,
     _echo: Running,
     _files: tempfile::TempDir,
@@ -96,13 +106,22 @@ impl World {
     }
 
     async fn with_token_file(files: tempfile::TempDir, token_file: PathBuf) -> Self {
+        Self::on_chain(files, token_file, FakeChain::new()).await
+    }
+
+    /// Świat z łańcuchem `chain`, którego migawki czyta życie strażnika.
+    async fn on_chain(
+        files: tempfile::TempDir,
+        token_file: PathBuf,
+        chain: Arc<FakeChain>,
+    ) -> Self {
         let echo = echo_reading(token_file.clone()).await;
         let clock = GuardClock::new();
         let (stage, stage_seen) = watch::channel(Stage::AwaitingSecrets);
         let (latest, _) = watch::channel(Err("no trusted aura header yet".to_owned()));
         let guard = staged(
             settings(),
-            FakeChain::new(),
+            chain.clone(),
             echo.uri(),
             stage_seen.clone(),
             clock.clone(),
@@ -123,6 +142,7 @@ impl World {
                 handed: handed_to,
                 light: light_end,
                 refresh: refresh_end,
+                chain: chain.clone(),
             },
         ));
         Self {
@@ -133,6 +153,7 @@ impl World {
             refresh: Some(refresh),
             life,
             token_file,
+            chain,
             guard,
             _echo: echo,
             _files: files,
@@ -694,6 +715,26 @@ async fn the_state_key_of_a_real_package_comes_back_as_a_proof_the_sender_checks
     state_key
         .insert(STATE_KEY_SECRET, Zeroizing::new(KEY.to_vec()))
         .unwrap();
+    // Wiązanie usługi z tym najmem, usługą manifestu i skrótem konfiguracji, jak nadawca je
+    // czyta (K18.6 §5).
+    let manifest_service = ManifestService::parse("echo").unwrap();
+    let identity_key = [0x55; 33];
+    let entry = Binding {
+        lease: LEASE.to_owned(),
+        manifest_service: manifest_service.as_str().to_owned(),
+        guard_config_hash: terms.config.to_vec(),
+        sequence: 1,
+        mirrorboards_chain_id: CHAIN_ID.to_owned(),
+        client_id: "07-tendermint-0".to_owned(),
+        key: identity_key.to_vec(),
+        min_identity_height: 1,
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let serving = binding::unproven(2, &entry)
+        .unwrap()
+        .serving(CHAIN_ID, &identity_key)
+        .unwrap();
     let package = secrets::seal_for_cell(
         &Cell {
             lease: &lease,
@@ -701,9 +742,10 @@ async fn the_state_key_of_a_real_package_comes_back_as_a_proof_the_sender_checks
             isolation: Isolation::Tee,
             chain_id: LOCALNET_CHAIN_ID,
         },
+        &manifest_service,
+        &serving,
         &nonce,
         &offer,
-        ServiceBinding::NotCheckedDevOrNone,
         &terms,
         &state_key,
         &sender,
@@ -750,6 +792,19 @@ async fn the_guard_is_ready_only_while_it_serves() {
     stage.send_replace(Stage::Serving {
         instance: [0; call::INSTANCE_LENGTH],
         token: korea::caller::GuardToken::from_bytes(&[7; 32]),
+        sequence: 1,
+    });
+    until(true).await;
+    // Bez wiązania strażnik nie jest gotowy (K18.6).
+    stage.send_replace(Stage::Unbound {
+        sequence: 2,
+        reason: "elsewhere".to_owned(),
+    });
+    until(false).await;
+    stage.send_replace(Stage::Serving {
+        instance: [1; call::INSTANCE_LENGTH],
+        token: korea::caller::GuardToken::from_bytes(&[7; 32]),
+        sequence: 3,
     });
     until(true).await;
     stage.send_replace(Stage::Refusing {
@@ -757,4 +812,196 @@ async fn the_guard_is_ready_only_while_it_serves() {
     });
     until(false).await;
     following.abort();
+}
+
+/// Stan po wiązaniu `sequence` w obsłudze: instancja i token.
+async fn served(world: &mut World, sequence: u64) -> [u8; call::INSTANCE_LENGTH] {
+    let Stage::Serving { instance, .. } = world
+        .until(|stage| matches!(stage, Stage::Serving { sequence: seen, .. } if *seen == sequence))
+        .await
+    else {
+        unreachable!()
+    };
+    instance
+}
+
+/// Wywołanie podpisane dla `instance` przechodzi.
+async fn passes(world: &World, instance: [u8; call::INSTANCE_LENGTH]) {
+    let answer = say_raw(&world.guard, BODY, &signed_for(instance)).await;
+    assert_eq!(
+        answer.status,
+        http::StatusCode::OK,
+        "{:?}",
+        answer.connect_error()
+    );
+}
+
+/// Odmowa `unbound` z licznikiem wiązania `sequence` w nagłówku i bez danych najmu.
+async fn unbound(world: &World, instance: [u8; call::INSTANCE_LENGTH], sequence: u64) {
+    let answer = say_raw(&world.guard, BODY, &signed_for(instance)).await;
+    let message = refused(&answer, "failed_precondition", "unbound");
+    assert_eq!(
+        answer.headers["aura-binding-sequence"],
+        sequence.to_string().as_str()
+    );
+    assert!(!message.contains("manifest"), "{message}");
+    assert!(!message.contains("akash"), "{message}");
+}
+
+/// Strażnik idzie za wiązaniem usługi do końca życia (K18.6): wiązanie gdzie indziej to
+/// [`Stage::Unbound`] z odmową `unbound` i licznikiem wiązania, a proces, klucz stanu, token i
+/// jego plik zostają; każde wejście w obsługę z wyższym licznikiem (także bez stanu bez wiązania
+/// między nimi) losuje nową instancję, a ten sam licznik ją zostawia. Utrata wiązania to nie
+/// odmowa na zawsze.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guard_follows_the_binding_of_its_service() {
+    let mut world = World::new().await;
+    let (_handed, first) = world.serving(1).await;
+    passes(&world, first).await;
+    let token = std::fs::read_to_string(&world.token_file).unwrap();
+
+    world.chain.bind(Bound::Elsewhere {
+        sequence: 2,
+        what: "manifest service",
+    });
+    world
+        .until(|stage| matches!(stage, Stage::Unbound { sequence: 2, .. }))
+        .await;
+    unbound(&world, first, 2).await;
+    // Dostawa bez wiązania: strażnik ma klucz, ale nie daje dowodu trzymania klucza (K18.6, C),
+    // a stan dla komórki jest ogólny (przegląd zagrożeń K18.6, 6).
+    let held = world.deliver(delivered(KEY, ago(1), 1)).await.unwrap_err();
+    let DeliveryRefused::KeyHeld { stage } = &held else {
+        panic!("the guard holds its key: {held}")
+    };
+    assert!(stage.contains("unbound"), "{stage}");
+    assert!(!stage.contains("manifest"), "{stage}");
+    assert_eq!(std::fs::read_to_string(&world.token_file).unwrap(), token);
+
+    world.chain.bind(Bound::Ours { sequence: 3 });
+    let second = served(&mut world, 3).await;
+    assert_ne!(second, first);
+    refused(
+        &say_raw(&world.guard, BODY, &signed_for(first)).await,
+        "failed_precondition",
+        "other_guard",
+    );
+    passes(&world, second).await;
+    assert_eq!(std::fs::read_to_string(&world.token_file).unwrap(), token);
+
+    // Ten sam licznik w nowej migawce zostawia instancję.
+    world.chain.gate(ready(2, ALLOW_ANYONE));
+    world.chain.bind(Bound::Ours { sequence: 3 });
+    passes(&world, second).await;
+    assert!(matches!(
+        *world.stage.borrow(),
+        Stage::Serving { instance, sequence: 3, .. } if instance == second
+    ));
+
+    // Wyższy licznik bez stanu bez wiązania między nimi: nowa instancja.
+    world.chain.bind(Bound::Ours { sequence: 5 });
+    let third = served(&mut world, 5).await;
+    assert_ne!(third, second);
+    refused(
+        &say_raw(&world.guard, BODY, &signed_for(second)).await,
+        "failed_precondition",
+        "other_guard",
+    );
+    passes(&world, third).await;
+
+    // Każde inne wiązanie to stan bez wiązania z jego licznikiem, a brak wiązania to 0.
+    for (bound, sequence) in [
+        (Bound::Never, 0),
+        (Bound::Older { sequence: 4 }, 4),
+        (Bound::Conflicting { sequence: 5 }, 5),
+        (
+            Bound::NotServing {
+                sequence: 6,
+                why: binding::NotServing::Revoked,
+            },
+            6,
+        ),
+        (Bound::Unreadable, 0),
+    ] {
+        world.chain.bind(bound);
+        world
+            .until(
+                |stage| matches!(stage, Stage::Unbound { sequence: seen, .. } if *seen == sequence),
+            )
+            .await;
+        unbound(&world, third, sequence).await;
+    }
+    // Powrót tego samego wiązania zostawia instancję: dawne wywołania i tak pilnuje pamięć nonce.
+    world.chain.bind(Bound::Ours { sequence: 5 });
+    assert_eq!(served(&mut world, 5).await, third);
+    passes(&world, third).await;
+    assert!(!world.life.is_finished());
+}
+
+/// Bez żywej migawki przy pierwszym wejściu strażnik dalej wstaje, a wiązanie gdzie indziej przed
+/// pierwszą obsługą to [`Stage::Unbound`] bez tokenu: token powstaje przy pierwszej obsłudze.
+/// Po obsłudze brak migawki zostawia stan, a odmawia ledger.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guard_serves_only_from_a_live_snapshot_with_its_binding() {
+    let chain = FakeChain::new();
+    chain.gone();
+    let files = tempfile::tempdir().unwrap();
+    let token_file = files.path().join("guard-token");
+    let mut world = World::on_chain(files, token_file, chain).await;
+    assert_eq!(world.deliver(delivered(KEY, ago(10), 1)).await, Ok(now()));
+    let handed = world.handed().await;
+    let _previous = handed.latest.send_replace(Ok(header(1)));
+    world
+        .until(|stage| matches!(stage, Stage::Starting { reason } if reason.contains("no live snapshot")))
+        .await;
+    let message = refused(
+        &say_raw(&world.guard, BODY, &signed(BODY)).await,
+        "unavailable",
+        "not_serving",
+    );
+    assert!(message.contains("is starting"), "{message}");
+
+    world.chain.bind(Bound::Elsewhere {
+        sequence: 1,
+        what: "lease",
+    });
+    world
+        .until(|stage| matches!(stage, Stage::Unbound { sequence: 1, .. }))
+        .await;
+    assert!(
+        !world.token_file.exists(),
+        "the token comes only with serving"
+    );
+    unbound(&world, INSTANCE, 1).await;
+
+    world.chain.bind(Bound::Ours { sequence: 2 });
+    let instance = served(&mut world, 2).await;
+    assert!(world.token_file.exists());
+    passes(&world, instance).await;
+
+    // Migawka znika: stan zostaje, a wywołanie odmawia ledger, nie stan.
+    world.chain.gone();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(matches!(
+        *world.stage.borrow(),
+        Stage::Serving { sequence: 2, .. }
+    ));
+    let answer = say_raw(&world.guard, BODY, &signed_for(instance)).await;
+    assert_ne!(answer.status, http::StatusCode::OK);
+    assert!(!world.life.is_finished());
+}
+
+/// Bramka, której nie ma, nie rusza stanu wiązania: bez wiązania strażnik nie przechodzi
+/// w odmowę na zawsze, a odmowa dla dzwoniącego to dalej `unbound`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unbound_guard_never_refuses_for_good() {
+    let mut world = World::new().await;
+    let (_handed, instance) = world.serving(1).await;
+    world.chain.bind(Bound::Unchecked);
+    world
+        .until(|stage| matches!(stage, Stage::Unbound { sequence: 0, .. }))
+        .await;
+    world.chain.gate(GateState::Unready(Unready::Unpinned));
+    unbound(&world, instance, 0).await;
+    assert!(!matches!(*world.stage.borrow(), Stage::Refusing { .. }));
 }

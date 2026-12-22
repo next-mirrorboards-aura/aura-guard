@@ -11,11 +11,19 @@
 //!    (`aura_chain_sdk::secrets::held_proof`), który nadawca sprawdza swoim kluczem stanu.
 //! 3. [`Stage::Starting`]: lekki klient aury biegnie z kluczem stanu, a ledger odświeża korzeń.
 //!    Strażnik przechodzi dalej, gdy zaufany nagłówek aury ma co najmniej wysokość z pakietu
-//!    (FW-309): stary pakiet nie cofa strażnika do aury sprzed swojego podpisu.
-//! 4. [`Stage::Serving`]: strażnik losuje token i 16-bajtową instancję tego uruchomienia
-//!    (FW-321), zapisuje token do pliku, który czyta usługa, i dopiero wtedy obsługuje
-//!    wywołania. Przyjmuje tylko wywołania podpisane dla tej instancji, więc wywołanie
-//!    poprzedniego procesu nie przechodzi po restarcie mimo pustej pamięci nonce.
+//!    (FW-309): stary pakiet nie cofa strażnika do aury sprzed swojego podpisu. Do pierwszej
+//!    żywej migawki ledgera strażnik dalej wstaje (przegląd zagrożeń K18.6, 3).
+//! 4. Obsługa za wiązaniem (FW-316, K18.6): strażnik słucha każdej migawki ledgera do końca
+//!    życia. Wiązanie usługi z jego najmem, usługą manifestu i konfiguracją
+//!    ([`Bound::Ours`]) to [`Stage::Serving`], każde inne to [`Stage::Unbound`], także przed
+//!    pierwszą obsługą. Przy pierwszym wejściu w obsługę strażnik losuje token i zapisuje go do
+//!    pliku, który czyta usługa; token i plik zostają do końca procesu, także bez wiązania.
+//!    Każde wejście w obsługę z wyższym licznikiem wiązania niż licznik bieżącej instancji
+//!    losuje nową 16-bajtową instancję (FW-321), także bez [`Stage::Unbound`] między nimi;
+//!    ten sam licznik po chwili bez migawki zostawia instancję. Strażnik przyjmuje tylko
+//!    wywołania podpisane dla bieżącej instancji, więc wywołanie poprzedniego procesu albo
+//!    poprzedniego wiązania nie przechodzi mimo pustej pamięci nonce. Migawka bez życia nie
+//!    zmienia stanu: odmawia wtedy ledger.
 //! 5. [`Stage::Refusing`]: błąd, którego strażnik sam nie naprawi (stan zaufania, którego nie
 //!    przyjmie, wygasłe zaufanie, plik tokenu, którego nie zapisze), to odmowa wszystkiego do
 //!    końca procesu, bez wyjścia (M5). Proces kończy tylko awaria lekkiego klienta albo
@@ -40,7 +48,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::clock::{Clock, GuardClock};
 use crate::config::Config;
-use crate::ledger::{AuraNode, MirrorboardsNode, ProvenLedger, Serving};
+use crate::gate::Bound;
+use crate::ledger::{AuraNode, Ledger, MirrorboardsNode, ProvenLedger, Published, Serving};
 use crate::ratchet::Ratchet;
 use crate::stage::Stage;
 use crate::state::{StateDir, StateKey};
@@ -154,7 +163,7 @@ pub enum DeliveryRefused {
     },
     /// Strażnik ma już klucz stanu z wcześniejszego pakietu, ale nie obsługuje (L1 przeglądu
     /// S3): pakiet z wysokością, której aura nie osiąga, nie wisi jako sukces. Nowy klucz to nowy
-    /// proces.
+    /// proces. Bez wiązania ([`Stage::Unbound`]) też, bez dowodu trzymania klucza (K18.6, C).
     #[error("the guard already holds a state key and does not serve: {stage}")]
     KeyHeld {
         /// Stan strażnika z powodem.
@@ -191,6 +200,8 @@ pub struct Running {
     pub light: Pin<Box<dyn Future<Output = Result<TrustError, String>> + Send>>,
     /// Koniec odświeżania korzenia: zawsze awaria.
     pub refresh: Pin<Box<dyn Future<Output = String> + Send>>,
+    /// Migawki odświeżania z wiązaniem usługi ([`Ledger::published`]).
+    pub published: watch::Receiver<Option<Published>>,
 }
 
 impl std::fmt::Debug for Running {
@@ -213,8 +224,8 @@ pub struct Started {
     /// Adresat pakietu, którym jest ten strażnik: komórka wypycha go do `serve` razem ze stanem.
     pub addressee: Addressee,
     /// Czy strażnik obsługuje ([`Stage::Serving`]): gotowość sondy zdrowia
-    /// (`korea::server::Server::ready_when`, N5 przeglądu kodu S3). Idzie za stanem, dopóki
-    /// biegnie `life`.
+    /// (`korea::server::Server::ready_when`, N5 przeglądu kodu S3); bez wiązania
+    /// ([`Stage::Unbound`]) strażnik nie jest gotowy. Idzie za stanem, dopóki biegnie `life`.
     pub serving: watch::Receiver<bool>,
 }
 
@@ -419,8 +430,10 @@ impl Start for Nodes {
                     .unwrap_or_else(|_| Err("it ended without a reason".to_owned()))
             }),
         };
+        let published = ledger.published();
         let refreshing = tokio::spawn(ledger.keep_fresh(chain_timeout));
         Running {
+            published,
             light,
             refresh: Box::pin(async move {
                 match refreshing.await {
@@ -431,13 +444,6 @@ impl Start for Nodes {
         }
     }
 }
-
-/// Wiązanie usługi strażnika z jego najmem w katalogu aury (FW-316, K18.3): od K18.6 strażnik
-/// przyjmuje pierwsze wywołanie dopiero z wiązaniem sprawdzonym dowodem z łańcucha, także na
-/// localnecie i na platformie bez TEE. Do K18.6 przepuszcza bez sprawdzenia („localnet bez
-/// wiązania”, tylko od S7 do K18.6, na liście przesunięć K17): to jedyne miejsce, które K18.6
-/// zastępuje sprawdzeniem.
-fn binding_passes_unchecked_until_k18_6(_addressee: &Addressee) {}
 
 /// Życie strażnika: dostawy z `deliveries`, stan do `stage`, zegar `clock`, nagłówki lekkiego
 /// klienta do `latest`, token do `token_file`, lekki klient i odświeżanie z `start`. Kończy się
@@ -477,7 +483,11 @@ pub async fn live<S: Start>(
     stage.send_replace(Stage::Starting {
         reason: "no trusted aura header yet".to_owned(),
     });
-    let Running { light, refresh } = start.start(key, clock.as_clock(), latest);
+    let Running {
+        light,
+        refresh,
+        published,
+    } = start.start(key, clock.as_clock(), latest);
     let mut light = light;
     let mut refresh = refresh;
     let mut held = pin!(answer_held(deliveries, stage.subscribe(), held));
@@ -494,12 +504,7 @@ pub async fn live<S: Start>(
                 ),
                 Err(reason) => reason.clone(),
             };
-            let changed =
-                !matches!(&*stage.borrow(), Stage::Starting { reason: shown } if *shown == reason);
-            if changed {
-                tracing::info!(%reason, "the guard is starting");
-            }
-            stage.send_replace(Stage::Starting { reason });
+            starting(&stage, reason);
             if gate.changed().await.is_err() {
                 // Lekki klient skończył: jego koniec rozstrzyga gałąź `light`.
                 return std::future::pending::<Infallible>().await;
@@ -507,36 +512,9 @@ pub async fn live<S: Start>(
         }
         // Najem i skrót konfiguracji wiąże pakiet: `serve` otwiera go odbiorcą z najmu, usługi
         // i skrótu tego strażnika, więc klucz stanu przyszedł z pakietu dla tej komórki i tej
-        // konfiguracji. Wiązanie usługi z najmem na łańcuchu (FW-316) sprawdzi tu K18.6, zanim
-        // strażnik przyjmie pierwsze wywołanie; do tego `seal_for_cell` odmawia SNP i TDX (H4).
-        binding_passes_unchecked_until_k18_6(&addressee);
-        let token = token();
-        let path = token_file.clone();
-        let written = {
-            let token = token.clone();
-            tokio::task::spawn_blocking(move || token.write(&path)).await
-        };
-        match written {
-            Ok(Ok(())) => {
-                stage.send_replace(Stage::Serving {
-                    instance: instance(),
-                    token,
-                });
-                tracing::info!("the guard serves");
-            }
-            Ok(Err(error)) => refuse(
-                &stage,
-                format!(
-                    "the guard could not write its token to {}: {error}",
-                    token_file.display()
-                ),
-            ),
-            Err(error) => refuse(
-                &stage,
-                format!("the guard could not write its token: {error}"),
-            ),
-        }
-        std::future::pending::<Infallible>().await
+        // konfiguracji. Wywołania strażnik przyjmuje dopiero z wiązaniem usługi z tym najmem na
+        // łańcuchu (FW-316), sprawdzonym dowodem w każdej migawce.
+        follow_binding(&stage, published, &token_file).await
     });
 
     let lasting = tokio::select! {
@@ -552,6 +530,122 @@ pub async fn live<S: Start>(
     tokio::select! {
         never = &mut held => match never {},
         reason = &mut refresh => Ended::Refresh(reason),
+    }
+}
+
+/// Stan strażnika za wiązaniem usługi z migawek `published` (K18.6), do końca życia: wiązanie
+/// z tym strażnikiem to [`Stage::Serving`] z instancją jego licznika, każde inne
+/// [`Stage::Unbound`]; przed pierwszą żywą migawką [`Stage::Starting`]. Token powstaje i idzie do
+/// `token_file` przy pierwszej obsłudze; plik, którego strażnik nie zapisze, to odmowa na zawsze.
+async fn follow_binding(
+    stage: &watch::Sender<Stage>,
+    mut published: watch::Receiver<Option<Published>>,
+    token_file: &Path,
+) -> Infallible {
+    let mut token: Option<GuardToken> = None;
+    // Instancja ostatniej obsługi i licznik jej wiązania.
+    let mut serving: Option<([u8; INSTANCE_LENGTH], u64)> = None;
+    loop {
+        let bound = published
+            .borrow_and_update()
+            .as_ref()
+            .filter(|published| !published.passed())
+            .map(|published| published.gate.bound());
+        match bound {
+            // Bez żywej migawki stan zostaje (odmawia ledger), a przed pierwszą strażnik dalej
+            // wstaje.
+            None => {
+                if serving.is_none() && matches!(*stage.borrow(), Stage::Starting { .. }) {
+                    starting(stage, "no live snapshot of aura yet".to_owned());
+                }
+            }
+            Some(Bound::Ours { sequence }) => {
+                let instance = match serving {
+                    Some((instance, seen)) if seen == sequence => instance,
+                    Some((_, seen)) if seen > sequence => {
+                        // Zapadka ledgera nie przepuszcza niższego licznika; gdyby jednak, to nie
+                        // jest wiązanie, którego instancja obsługuje.
+                        unbound(stage, Bound::Older { sequence });
+                        if published.changed().await.is_err() {
+                            return std::future::pending().await;
+                        }
+                        continue;
+                    }
+                    _ => instance(),
+                };
+                let token = match &token {
+                    Some(token) => token.clone(),
+                    None => match write_token(token_file).await {
+                        Ok(written) => token.insert(written).clone(),
+                        Err(reason) => {
+                            refuse(stage, reason);
+                            return std::future::pending().await;
+                        }
+                    },
+                };
+                let shown = matches!(
+                    &*stage.borrow(),
+                    Stage::Serving { instance: shown, sequence: seen, .. }
+                        if *shown == instance && *seen == sequence
+                );
+                if !shown {
+                    stage.send_replace(Stage::Serving {
+                        instance,
+                        token,
+                        sequence,
+                    });
+                    tracing::info!(binding = sequence, "the guard serves");
+                }
+                serving = Some((instance, sequence));
+            }
+            Some(other) => unbound(stage, other),
+        }
+        if published.changed().await.is_err() {
+            // Odświeżanie skończyło: jego koniec rozstrzyga gałąź `refresh`.
+            return std::future::pending().await;
+        }
+    }
+}
+
+/// Stan [`Stage::Starting`] z powodem `reason`, w dzienniku tylko przy zmianie.
+fn starting(stage: &watch::Sender<Stage>, reason: String) {
+    let changed =
+        !matches!(&*stage.borrow(), Stage::Starting { reason: shown } if *shown == reason);
+    if changed {
+        tracing::info!(%reason, "the guard is starting");
+        stage.send_replace(Stage::Starting { reason });
+    }
+}
+
+/// Stan [`Stage::Unbound`] z wiązania `bound`, w dzienniku tylko przy zmianie.
+fn unbound(stage: &watch::Sender<Stage>, bound: Bound) {
+    let sequence = bound.sequence();
+    let reason = bound.to_string();
+    let changed = !matches!(
+        &*stage.borrow(),
+        Stage::Unbound { sequence: seen, reason: shown } if *seen == sequence && *shown == reason
+    );
+    if changed {
+        tracing::warn!(%reason, "the guard is unbound");
+        stage.send_replace(Stage::Unbound { sequence, reason });
+    }
+}
+
+/// Nowy token zapisany do `token_file`; błąd to powód odmowy na zawsze (L6).
+async fn write_token(token_file: &Path) -> Result<GuardToken, String> {
+    let token = token();
+    let path = token_file.to_owned();
+    let written = {
+        let token = token.clone();
+        tokio::task::spawn_blocking(move || token.write(&path)).await
+    };
+    match written {
+        Ok(Ok(())) => Ok(token),
+        Ok(Err(error)) => Err(format!(
+            "the guard could not write its token to {}: {error}",
+            token_file.display()
+        )),
+        Err(error) => Err(format!("the guard could not write its token: {error}")),
     }
 }
 

@@ -7,6 +7,14 @@
 //! rejestr zamyka każdą z odmową [`Reason::NotServing`] od razu, nie przy następnej migawce
 //! (N1 przeglądu kodu K17 S3), a poza obsługą nie wpisuje nowych.
 //!
+//! Utrata wiązania usługi z tym strażnikiem (FW-316, K18.6) zamyka inaczej: przy przejściu
+//! w [`Stage::Unbound`], przy zmianie instancji strażnika albo przy migawce, której wiązanie nie
+//! wskazuje instancji wywołania (zanim stan za nią nadąży), strumienie w toku kończą się
+//! odmową [`Reason::Moved`] (mogły już zrobić swoje), a wywołania Connect bez strumienia kończą
+//! się normalnie: usługa już je wykonuje, a ucięcie dałoby „wynik nieznany” bez powodu.
+//! Rozpoznanie strumienia to [`crate::response::streams`]. Nowe wywołanie wchodzi tylko z instancją
+//! i wiązaniem bieżącej obsługi i bieżącej migawki.
+//!
 //! Wpis powstaje przed przekazaniem, pod tą samą blokadą co ponowna ocena. Wywołanie ocenione na
 //! bramce innej epoki niż bieżąca rejestr ocenia od razu przy wpisie, a zmiana bramki po wpisie
 //! obejmuje i jego. Wpisów jest najwyżej tyle, ile miejsc wywołań w locie: wpis powstaje po
@@ -21,9 +29,12 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
+use mirrorboards_chain_sdk::call::INSTANCE_LENGTH;
+
+use crate::check::bound_here;
 use crate::gate::{self, GateState};
 use crate::ledger::Published;
-use crate::refusal::{Reason, Refusal};
+use crate::refusal::{CATALOG_VERSION_HEADER, Reason, Refusal};
 use crate::stage::Stage;
 
 /// Najdłuższa przerwa między ocenami bez zmiany migawki: koniec życia mija też na zegarze
@@ -43,6 +54,13 @@ pub(crate) struct Judged {
     pub owner: u64,
     /// Ścieżka żądania, ta sama, którą strażnik przekazuje usłudze.
     pub path: String,
+    /// Instancja strażnika, dla której sprawdzono podpis wywołania (FW-321).
+    pub instance: [u8; INSTANCE_LENGTH],
+    /// Licznik wiązania, do którego należy ta instancja (K18.6).
+    pub binding_sequence: u64,
+    /// Czy wywołanie to strumień ([`crate::response::streams`]): strumień kończy się przy utracie
+    /// wiązania odmową [`Reason::Moved`], a wywołanie Connect bez strumienia biegnie dalej.
+    pub streaming: bool,
 }
 
 /// Odpowiedź w locie: fakty, werdykt i budzik tego, kto na nią czeka.
@@ -164,15 +182,21 @@ impl Future for Closed<'_> {
 pub(crate) struct Registry {
     published: watch::Receiver<Option<Published>>,
     stage: watch::Receiver<Stage>,
+    /// Wersja katalogu, którą strażnik obsługuje: nagłówek odmowy [`Reason::OtherGuard`].
+    catalog_version: u64,
     entries: Mutex<Entries>,
 }
+
+/// Na czym rejestr ocenił ostatnio wszystkie odpowiedzi: epoka bramki migawki i instancja
+/// bieżącej obsługi.
+type Reviewed = (Option<u64>, Option<[u8; INSTANCE_LENGTH]>);
 
 #[derive(Debug, Default)]
 struct Entries {
     next: u64,
     open: HashMap<u64, Arc<Open>>,
-    /// Epoka bramki ostatniej pełnej oceny; `None` przed pierwszą.
-    reviewed: Option<Option<u64>>,
+    /// Ostatnia pełna ocena; `None` przed pierwszą.
+    reviewed: Option<Reviewed>,
 }
 
 /// Wpis odpowiedzi w rejestrze; znika razem z nim.
@@ -207,29 +231,45 @@ impl Drop for Ticket {
 }
 
 impl Registry {
-    /// Rejestr ocen na migawkach z `published`, odpowiedzi tylko w obsłudze ze `stage`.
+    /// Rejestr ocen na migawkach z `published`, odpowiedzi tylko w obsłudze ze `stage`
+    /// strażnika, który obsługuje wersję katalogu `catalog_version`.
     pub(crate) fn new(
         published: watch::Receiver<Option<Published>>,
         stage: watch::Receiver<Stage>,
+        catalog_version: u64,
     ) -> Arc<Self> {
         Arc::new(Self {
             published,
             stage,
+            catalog_version,
             entries: Mutex::new(Entries::default()),
         })
     }
 
-    /// Wpis odpowiedzi wywołania ocenionego jako `judged`. Odmowa poza obsługą, gdy nie ma
-    /// żywej migawki albo gdy bieżąca migawka ma inną epokę bramki i wywołanie na niej nie
-    /// przechodzi.
+    /// Wpis odpowiedzi wywołania ocenionego jako `judged`. Odmowa poza obsługą, dla innej
+    /// instancji niż bieżąca ([`Reason::OtherGuard`], przegląd zagrożeń K18.6, 1), gdy nie ma
+    /// żywej migawki albo gdy bieżąca migawka ma inną epokę bramki, a wywołanie na niej nie
+    /// przechodzi albo jej wiązanie nie wskazuje instancji wywołania.
     pub(crate) fn enter(self: &Arc<Self>, judged: Judged) -> Result<Ticket, Refusal> {
         let mut entries = self
             .entries
             .lock()
             .expect("the registry lock is not poisoned");
-        // Pod blokadą wpisów: przejście w odmowę po tym sprawdzeniu zamknie i ten wpis.
-        if let Some(refusal) = not_serving(&self.stage.borrow()) {
-            return Err(refusal);
+        // Pod blokadą wpisów: przejście w odmowę, utrata wiązania albo nowa instancja po tym
+        // sprawdzeniu zamknie i ten wpis.
+        match &*self.stage.borrow() {
+            Stage::Serving {
+                instance, sequence, ..
+            } => {
+                if *instance != judged.instance || *sequence != judged.binding_sequence {
+                    return Err(Refusal::new(
+                        Reason::OtherGuard,
+                        "the call was signed for another instance of this guard",
+                    )
+                    .with_header(CATALOG_VERSION_HEADER, self.catalog_version));
+                }
+            }
+            stage => return Err(stage.refused().expect("only serving has no refusal")),
         }
         let published = self.published.borrow().clone();
         let current = published.as_ref().map(|published| published.gate.epoch());
@@ -237,6 +277,12 @@ impl Registry {
             alive(published.as_ref())?;
         } else {
             judge(published.as_ref(), &judged)?;
+            let published = alive(published.as_ref())?;
+            bound_here(
+                published.gate.bound(),
+                judged.binding_sequence,
+                self.catalog_version,
+            )?;
         }
         let id = entries.next;
         entries.next += 1;
@@ -260,27 +306,40 @@ impl Registry {
         self.review_on(published);
     }
 
-    /// Ocena na migawce `published`; poza obsługą zamyka wszystko.
+    /// Ocena na migawce `published`. Poza obsługą i poza [`Stage::Unbound`] zamyka wszystko;
+    /// przy utracie wiązania albo nowej instancji zamyka strumienie odmową [`Reason::Moved`],
+    /// a wywołania bez strumienia ocenia dalej tylko bramką.
     fn review_on(&self, published: Option<Published>) {
         let mut entries = self
             .entries
             .lock()
             .expect("the registry lock is not poisoned");
-        if let Some(refusal) = not_serving(&self.stage.borrow()) {
-            for open in entries.open.values() {
-                if !open.has_verdict() {
-                    open.close(refusal.clone());
+        let serving = match &*self.stage.borrow() {
+            Stage::Serving { instance, .. } => Some(*instance),
+            Stage::Unbound { .. } => None,
+            stage => {
+                let refusal = stage.refused().expect("only serving has no refusal");
+                for open in entries.open.values() {
+                    if !open.has_verdict() {
+                        open.close(refusal.clone());
+                    }
                 }
+                return;
             }
-            return;
-        }
+        };
         let current = published.as_ref().map(|published| published.gate.epoch());
-        if entries.reviewed == Some(current) && alive(published.as_ref()).is_ok() {
+        let reviewed = (current, serving);
+        if entries.reviewed == Some(reviewed) && alive(published.as_ref()).is_ok() {
             return;
         }
-        entries.reviewed = Some(current);
+        entries.reviewed = Some(reviewed);
+        let live = alive(published.as_ref()).ok();
         for open in entries.open.values() {
             if open.has_verdict() {
+                continue;
+            }
+            if open.judged.streaming && moved(serving, live, &open.judged) {
+                open.close(Refusal::moved());
                 continue;
             }
             if let Err(refusal) = judge(published.as_ref(), &open.judged) {
@@ -321,11 +380,18 @@ impl Registry {
     }
 }
 
-/// Odmowa odpowiedzi poza obsługą: [`Reason::NotServing`] ze szczegółem stanu bez powodu (N2).
-fn not_serving(stage: &Stage) -> Option<Refusal> {
-    stage
-        .refusal()
-        .map(|detail| Refusal::new(Reason::NotServing, detail))
+/// Czy wywołanie `judged` straciło swoje wiązanie: strażnik nie obsługuje (`serving` to
+/// instancja bieżącej obsługi) albo obsługuje inną instancją, albo żywa migawka `live` ma
+/// wiązanie, które nie wskazuje instancji wywołania (migawka przed stanem, przegląd zagrożeń
+/// K18.6, 1).
+fn moved(
+    serving: Option<[u8; INSTANCE_LENGTH]>,
+    live: Option<&Published>,
+    judged: &Judged,
+) -> bool {
+    serving != Some(judged.instance)
+        || live
+            .is_some_and(|published| published.gate.bound().ours() != Some(judged.binding_sequence))
 }
 
 /// Jedyne miejsce decyzji o odpowiedzi w locie: przechodzi na migawce `published` albo odmowa,
@@ -409,8 +475,19 @@ pub(crate) mod tests {
         })
     }
 
-    /// Migawka w epoce `epoch` w stanie `state`, która żyje jeszcze `life`.
+    /// Migawka w epoce `epoch` w stanie `state` z wiązaniem [`Bound::Ours`] o liczniku 1, która
+    /// żyje jeszcze `life`.
     pub(crate) fn published(epoch: u64, state: GateState, life: Duration) -> Option<Published> {
+        published_bound(epoch, state, Bound::Ours { sequence: 1 }, life)
+    }
+
+    /// Migawka w epoce `epoch` w stanie `state` z wiązaniem `bound`, która żyje jeszcze `life`.
+    fn published_bound(
+        epoch: u64,
+        state: GateState,
+        bound: Bound,
+        life: Duration,
+    ) -> Option<Published> {
         let now = i128::try_from(
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -420,7 +497,7 @@ pub(crate) mod tests {
         .unwrap();
         let life = i128::try_from(life.as_nanos()).unwrap();
         Some(Published {
-            gate: Arc::new(Gate::new(epoch, state, Bound::Ours { sequence: 1 })),
+            gate: Arc::new(Gate::new(epoch, state, bound)),
             expires: Expiry::new(now + life, now),
             clock: Arc::new(SystemTime::now),
         })
@@ -434,6 +511,9 @@ pub(crate) mod tests {
             number,
             owner,
             path: "/xboards.echo.v1.Echo/Say".to_owned(),
+            instance: [0; 16],
+            binding_sequence: 1,
+            streaming: false,
         }
     }
 
@@ -441,11 +521,16 @@ pub(crate) mod tests {
 
     /// Stan obsługi strażnika, bez nadawcy.
     pub(crate) fn serving() -> watch::Receiver<Stage> {
-        watch::channel(Stage::Serving {
-            instance: [0; 16],
+        watch::channel(serving_as([0; 16], 1)).1
+    }
+
+    /// Obsługa instancją `instance` wiązania o liczniku `sequence`.
+    fn serving_as(instance: [u8; 16], sequence: u64) -> Stage {
+        Stage::Serving {
+            instance,
             token: korea::caller::GuardToken::from_bytes(&[7; 32]),
-        })
-        .1
+            sequence,
+        }
     }
 
     fn verdict(ticket: &Ticket) -> Option<Reason> {
@@ -464,7 +549,7 @@ pub(crate) mod tests {
     #[test]
     fn an_entry_of_another_epoch_is_judged_at_once() {
         let (sender, receiver) = watch::channel(published(3, ready(ALLOW_NAMESPACE_99), LONG));
-        let registry = Registry::new(receiver, serving());
+        let registry = Registry::new(receiver, serving(), 1);
 
         // Ta sama epoka: ocena z `before_body` stoi (tu polityka nie wpuściłaby dzwoniącego).
         let ticket = registry.enter(judged(3, 7, 5)).unwrap();
@@ -493,7 +578,7 @@ pub(crate) mod tests {
     #[test]
     fn a_review_closes_what_the_new_gate_does_not_let_in() {
         let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver, serving());
+        let registry = Registry::new(receiver, serving(), 1);
         let member = registry.enter(judged(1, 100, 99)).unwrap();
         let other = registry.enter(judged(1, 7, 5)).unwrap();
 
@@ -533,7 +618,7 @@ pub(crate) mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver, serving());
+        let registry = Registry::new(receiver, serving(), 1);
         let reaped = Arc::new(AtomicUsize::new(0));
         let reap = || {
             let reaped = Arc::clone(&reaped);
@@ -570,7 +655,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_registry_reviews_on_its_own_and_wakes_who_waits() {
         let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
-        let registry = Registry::new(receiver, serving());
+        let registry = Registry::new(receiver, serving(), 1);
         let reviewing = tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let patience = Duration::from_secs(5);
 
@@ -622,14 +707,11 @@ pub(crate) mod tests {
     async fn refusing_closes_every_answer_at_once() {
         let (_sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
         let (stage, stage_seen) = watch::channel(Stage::AwaitingSecrets);
-        let registry = Registry::new(receiver, stage_seen);
+        let registry = Registry::new(receiver, stage_seen, 1);
         let refused = registry.enter(judged(1, 7, 5)).unwrap_err();
         assert_eq!(refused.reason(), Reason::NotServing);
 
-        stage.send_replace(Stage::Serving {
-            instance: [0; 16],
-            token: korea::caller::GuardToken::from_bytes(&[7; 32]),
-        });
+        stage.send_replace(serving_as([0; 16], 1));
         let reviewing = tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let first = registry.enter(judged(1, 7, 5)).unwrap();
         let second = registry.enter(judged(1, 100, 99)).unwrap();
@@ -652,5 +734,167 @@ pub(crate) mod tests {
         let refused = registry.enter(judged(1, 7, 5)).unwrap_err();
         assert_eq!(refused.reason(), Reason::NotServing);
         reviewing.abort();
+    }
+
+    fn streaming(epoch: u64, number: u64, owner: u64) -> Judged {
+        Judged {
+            streaming: true,
+            ..judged(epoch, number, owner)
+        }
+    }
+
+    /// Nowe wywołanie wchodzi tylko z instancją i licznikiem wiązania bieżącej obsługi
+    /// ([`Reason::OtherGuard`] z wersją katalogu), a ocenione na innej epoce tylko, gdy wiązanie
+    /// bieżącej migawki wskazuje jego instancję (przegląd zagrożeń K18.6, 1); poza obsługą bez
+    /// wiązania [`Reason::Unbound`] z licznikiem wiązania.
+    #[test]
+    fn an_entry_needs_the_instance_and_the_binding_of_the_current_run() {
+        let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
+        let (stage, stage_seen) = watch::channel(serving_as([1; 16], 5));
+        let registry = Registry::new(receiver, stage_seen, 3);
+        let of = |instance: [u8; 16], sequence: u64, epoch: u64| Judged {
+            instance,
+            binding_sequence: sequence,
+            ..judged(epoch, 7, 5)
+        };
+        sender.send_replace(published_bound(
+            1,
+            ready(ALLOW_ANYONE),
+            Bound::Ours { sequence: 5 },
+            LONG,
+        ));
+        registry.enter(of([1; 16], 5, 1)).unwrap();
+        for other in [of([2; 16], 5, 1), of([1; 16], 4, 1)] {
+            let refused = registry.enter(other).unwrap_err();
+            assert_eq!(refused.reason(), Reason::OtherGuard);
+            assert_eq!(refused.header(CATALOG_VERSION_HEADER), Some(3));
+        }
+
+        // Migawka przed stanem: wiązanie gdzie indziej albo nowsze z tym strażnikiem.
+        sender.send_replace(published_bound(
+            2,
+            ready(ALLOW_ANYONE),
+            Bound::Elsewhere {
+                sequence: 6,
+                what: "lease",
+            },
+            LONG,
+        ));
+        let refused = registry.enter(of([1; 16], 5, 1)).unwrap_err();
+        assert_eq!(
+            (
+                refused.reason(),
+                refused.header(crate::refusal::BINDING_SEQUENCE_HEADER)
+            ),
+            (Reason::Unbound, Some(6))
+        );
+        sender.send_replace(published_bound(
+            3,
+            ready(ALLOW_ANYONE),
+            Bound::Ours { sequence: 7 },
+            LONG,
+        ));
+        assert_eq!(
+            registry.enter(of([1; 16], 5, 1)).unwrap_err().reason(),
+            Reason::OtherGuard
+        );
+
+        stage.send_replace(Stage::Unbound {
+            sequence: 0,
+            reason: "never".to_owned(),
+        });
+        let refused = registry.enter(of([1; 16], 5, 3)).unwrap_err();
+        assert_eq!(
+            (
+                refused.reason(),
+                refused.header(crate::refusal::BINDING_SEQUENCE_HEADER)
+            ),
+            (Reason::Unbound, Some(0))
+        );
+    }
+
+    /// Utrata wiązania (stan bez wiązania, nowa instancja albo migawka, której wiązanie nie
+    /// wskazuje instancji wywołania) kończy strumienie w toku odmową [`Reason::Moved`],
+    /// a wywołania bez strumienia biegną dalej (K18.6, plan 6).
+    #[test]
+    fn a_lost_binding_moves_the_streams_and_lets_the_unary_calls_end() {
+        let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
+        let (stage, stage_seen) = watch::channel(serving_as([0; 16], 1));
+        let registry = Registry::new(receiver, stage_seen, 1);
+        let stream = registry.enter(streaming(1, 7, 5)).unwrap();
+        let unary = registry.enter(judged(1, 7, 5)).unwrap();
+
+        // Migawka przed stanem: wiązanie wskazuje inny najem, a stan jeszcze obsługuje.
+        sender.send_replace(published_bound(
+            2,
+            ready(ALLOW_ANYONE),
+            Bound::Elsewhere {
+                sequence: 2,
+                what: "lease",
+            },
+            LONG,
+        ));
+        registry.review();
+        assert_eq!(
+            (verdict(&stream), verdict(&unary)),
+            (Some(Reason::Moved), None)
+        );
+
+        // Stan bez wiązania: strumień wpisany przed nim też, wywołanie bez strumienia nie.
+        sender.send_replace(published(3, ready(ALLOW_ANYONE), LONG));
+        let late = registry.enter(streaming(3, 7, 5)).unwrap();
+        stage.send_replace(Stage::Unbound {
+            sequence: 2,
+            reason: "elsewhere".to_owned(),
+        });
+        registry.review();
+        assert_eq!(
+            (verdict(&late), verdict(&unary)),
+            (Some(Reason::Moved), None)
+        );
+
+        // Nowa instancja nowego wiązania przy tym samym najmie (Ours(1) → Ours(3)).
+        stage.send_replace(serving_as([0; 16], 1));
+        let kept = registry.enter(streaming(3, 7, 5)).unwrap();
+        sender.send_replace(published_bound(
+            4,
+            ready(ALLOW_ANYONE),
+            Bound::Ours { sequence: 3 },
+            LONG,
+        ));
+        stage.send_replace(serving_as([9; 16], 3));
+        registry.review();
+        assert_eq!(
+            (verdict(&kept), verdict(&unary)),
+            (Some(Reason::Moved), None)
+        );
+        // Wywołanie bez strumienia ocenia dalej tylko bramka.
+        sender.send_replace(published_bound(
+            5,
+            ready(ALLOW_NAMESPACE_99),
+            Bound::Ours { sequence: 3 },
+            LONG,
+        ));
+        registry.review();
+        assert_eq!(verdict(&unary), Some(Reason::PolicyDenied));
+    }
+
+    /// Przejście w odmowę zamyka strumień i wywołanie bez strumienia jednakowo, z
+    /// [`Reason::NotServing`].
+    #[test]
+    fn refusing_closes_the_streams_with_not_serving() {
+        let (_sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
+        let (stage, stage_seen) = watch::channel(serving_as([0; 16], 1));
+        let registry = Registry::new(receiver, stage_seen, 1);
+        let stream = registry.enter(streaming(1, 7, 5)).unwrap();
+        let unary = registry.enter(judged(1, 7, 5)).unwrap();
+        stage.send_replace(Stage::Refusing {
+            reason: "lapsed".to_owned(),
+        });
+        registry.review();
+        assert_eq!(
+            (verdict(&stream), verdict(&unary)),
+            (Some(Reason::NotServing), Some(Reason::NotServing))
+        );
     }
 }

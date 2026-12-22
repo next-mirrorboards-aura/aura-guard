@@ -1790,6 +1790,8 @@ async fn a_unary_answer_passes_only_whole_uncompressed_and_within_the_limit() {
             json,
             ("aura-caller-identity", "mania/ala"),
             ("trailer-aura-refusal", "x"),
+            // Usługa nie podrobi odmowy `unbound` strażnika (K18.6).
+            ("aura-binding-sequence", "7"),
         ],
         body: at_limit,
     })
@@ -2124,4 +2126,141 @@ async fn an_open_stream_ends_when_the_gate_stops_letting_the_caller_in() {
         guard.stop().await;
         echo.stop().await;
     }
+}
+
+/// Migawka bez wiązania z instancją wywołania odmawia, zanim stan strażnika za nią nadąży
+/// (przegląd zagrożeń K18.6, 1): wiązanie gdzie indziej to `unbound` z licznikiem wiązania
+/// w nagłówku i bez danych najmu, a nowsze wiązanie z tym strażnikiem to `other_guard` z wersją
+/// katalogu. Strażnik nie pyta wtedy łańcucha.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_without_the_binding_of_the_call_refuses_before_the_stage_follows() {
+    use aura_guard::gate::Bound;
+
+    let (chain, echo, guarding) = pair().await;
+    let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    let queries = chain.queries();
+
+    chain.bind(Bound::Elsewhere {
+        sequence: 2,
+        what: "manifest service",
+    });
+    let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
+    let (_, message) = answer.connect_error();
+    refused(&answer, "failed_precondition", "unbound");
+    assert_eq!(message, "unbound: the service is bound to another lease");
+    assert_eq!(answer.headers["aura-binding-sequence"], "2");
+    assert_eq!(answer.headers.get("aura-catalog-version"), None);
+
+    chain.bind(Bound::Never);
+    let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
+    refused(&answer, "failed_precondition", "unbound");
+    assert_eq!(
+        answer.connect_error().1,
+        "unbound: no binding of the service to this lease"
+    );
+    assert_eq!(answer.headers["aura-binding-sequence"], "0");
+
+    chain.bind(Bound::Ours { sequence: 3 });
+    let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
+    refused(&answer, "failed_precondition", "other_guard");
+    assert_eq!(answer.headers["aura-catalog-version"], "1");
+    assert_eq!(answer.headers.get("aura-binding-sequence"), None);
+    assert_eq!(chain.queries(), queries);
+
+    chain.bind(Bound::Ours { sequence: 1 });
+    let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+
+    guarding.stop().await;
+    echo.stop().await;
+}
+
+/// Bez wiązania strażnik odmawia wywołań `unbound` z licznikiem wiązania, a widok jest
+/// `unavailable` z tym samym szczegółem, bez danych najmu (K18.6).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unbound_guard_refuses_calls_and_its_view() {
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let (_unbound, stage) = tokio::sync::watch::channel(aura_guard::stage::Stage::Unbound {
+        sequence: 4,
+        reason: "the binding 4 points to another lease".to_owned(),
+    });
+    let guarding = staged(
+        settings(),
+        chain.clone(),
+        echo.uri(),
+        stage,
+        aura_guard::clock::GuardClock::new(),
+    )
+    .await;
+    let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
+    refused(&answer, "failed_precondition", "unbound");
+    assert_eq!(
+        answer.connect_error().1,
+        "unbound: the service is bound to another lease"
+    );
+    assert_eq!(answer.headers["aura-binding-sequence"], "4");
+
+    let answer = send_raw(
+        &guarding,
+        "/aura.guard.v1.Guard/View",
+        "application/json",
+        b"{}",
+        &[],
+    )
+    .await;
+    let (code, message) = answer.connect_error();
+    assert_eq!(code, "unavailable", "{message}");
+    assert!(
+        message.contains("the service is bound to another lease"),
+        "{message}"
+    );
+    assert!(!message.contains("binding 4"), "{message}");
+    assert_eq!(chain.queries(), 0);
+
+    guarding.stop().await;
+    echo.stop().await;
+}
+
+/// Strumień w toku kończy się odmową `moved`, gdy migawka traci wiązanie z jego instancją
+/// (K18.6): mógł już zrobić swoje.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_in_flight_moves_when_the_binding_is_lost() {
+    use aura_guard::gate::Bound;
+
+    let service = silent_service().await;
+    let chain = FakeChain::new();
+    let guard = guard(settings(), chain.clone(), service.uri()).await;
+    let changing = {
+        let chain = chain.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            chain.bind(Bound::Elsewhere {
+                sequence: 2,
+                what: "lease",
+            });
+        })
+    };
+    let started = std::time::Instant::now();
+    let answer = send_raw(
+        &guard,
+        SAY,
+        "application/connect+json",
+        &enveloped(BODY),
+        &signed(&enveloped(BODY)),
+    )
+    .await;
+    changing.await.unwrap();
+    let text = String::from_utf8_lossy(&answer.body);
+    assert!(text.contains("moved"), "{text}");
+    assert!(text.contains("aborted"), "{text}");
+    assert!(
+        started.elapsed() < settings().stream_timeout,
+        "{:?}",
+        started.elapsed()
+    );
+
+    guard.stop().await;
+    service.stop().await;
 }

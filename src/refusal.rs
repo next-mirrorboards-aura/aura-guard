@@ -79,6 +79,13 @@ pub enum Reason {
     OtherGuard,
     /// Katalog aury nie ma wpisu typu usługi w wersji, którą strażnik obsługuje (FW-311).
     NoCatalogEntry,
+    /// Wiązanie usługi nie wskazuje tego strażnika (FW-316, K18.6): strażnik odmawia przed
+    /// usługą, więc wywołanie się nie wykonało. Odmowa podaje licznik wiązania, które strażnik
+    /// widzi ([`BINDING_SEQUENCE_HEADER`]); dzwoniący nie ponawia sam.
+    Unbound,
+    /// Strumień otwarty przed utratą wiązania albo przed zmianą instancji strażnika (K18.6):
+    /// mógł już zrobić swoje, więc dzwoniący go nie powtarza w ciemno.
+    Moved,
 }
 
 impl Reason {
@@ -115,6 +122,8 @@ impl Reason {
             Self::NotServing => "not_serving",
             Self::OtherGuard => "other_guard",
             Self::NoCatalogEntry => "no_catalog_entry",
+            Self::Unbound => "unbound",
+            Self::Moved => "moved",
         }
     }
 
@@ -135,9 +144,10 @@ impl Reason {
             Self::TargetUnknown | Self::TargetNotHere | Self::PolicyDenied => {
                 ErrorCode::PermissionDenied
             }
-            Self::PolicyUnavailable | Self::OtherGuard | Self::NoCatalogEntry => {
+            Self::PolicyUnavailable | Self::OtherGuard | Self::NoCatalogEntry | Self::Unbound => {
                 ErrorCode::FailedPrecondition
             }
+            Self::Moved => ErrorCode::Aborted,
             Self::ServiceNotHere | Self::RequestNotSupported => ErrorCode::Unimplemented,
             Self::NonceMemoryFull
             | Self::CallsExhausted
@@ -157,9 +167,24 @@ impl Reason {
 /// Nagłówek odmowy [`Reason::OtherGuard`]: wersja katalogu, którą strażnik obsługuje, dziesiętnie.
 pub const CATALOG_VERSION_HEADER: &str = "aura-catalog-version";
 
+/// Nagłówek odmowy [`Reason::Unbound`]: licznik wiązania usługi, które strażnik widzi,
+/// dziesiętnie; 0, gdy nie widzi żadnego. Strażnik zdejmuje każdy nagłówek `aura-*` z odpowiedzi
+/// usługi, więc dzwoniący wierzy w „nie wykonało się” tylko z nim (jak przy
+/// [`CATALOG_VERSION_HEADER`]).
+pub const BINDING_SEQUENCE_HEADER: &str = "aura-binding-sequence";
+
 /// Nagłówek odmowy [`Reason::TimeOutsideWindow`]: czas strażnika w milisekundach od epoki Unix,
 /// dziesiętnie, żeby dzwoniący wiedział, o ile rozjechał się jego zegar.
 pub const GUARD_TIME_HEADER: &str = "aura-guard-time";
+
+/// Szczegół odmowy [`Reason::Unbound`] przy liczniku wiązania `sequence`: bez wiązania albo
+/// z wiązaniem, które wskazuje coś innego niż ten strażnik.
+pub fn unbound_detail(sequence: u64) -> &'static str {
+    match sequence {
+        0 => "no binding of the service to this lease",
+        _ => "the service is bound to another lease",
+    }
+}
 
 /// Odmowa: powód, szczegół bez wartości z żądania i nagłówki z faktami strażnika.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +202,22 @@ impl Refusal {
             detail: detail.into(),
             headers: Vec::new(),
         }
+    }
+
+    /// Odmowa [`Reason::Unbound`], gdy strażnik widzi wiązanie o liczniku `sequence` (0: żadne),
+    /// z [`BINDING_SEQUENCE_HEADER`]. Szczegół nie niesie najmu ani wpisu wiązania.
+    pub fn unbound(sequence: u64) -> Self {
+        Self::new(Reason::Unbound, unbound_detail(sequence))
+            .with_header(BINDING_SEQUENCE_HEADER, sequence)
+    }
+
+    /// Odmowa [`Reason::Moved`], którą strażnik kończy strumień w toku przy utracie wiązania albo
+    /// zmianie instancji.
+    pub fn moved() -> Self {
+        Self::new(
+            Reason::Moved,
+            "the service moved; the stream may have done its work",
+        )
     }
 
     /// Ta odmowa z nagłówkiem `name` o liczbie `value` w każdej postaci odpowiedzi.

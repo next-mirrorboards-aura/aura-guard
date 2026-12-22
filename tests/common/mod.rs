@@ -933,12 +933,14 @@ pub fn settings() -> Settings {
     }
 }
 
-/// Strażnik usługi `service` z łańcuchem `chain` na wolnym porcie, w obsłudze od epoki Unix
-/// z tokenem [`token`], na zegarze ściennym.
+/// Strażnik usługi `service` z łańcuchem `chain` na wolnym porcie, w obsłudze instancją
+/// [`INSTANCE`] wiązania o liczniku 1 (domyślne wiązanie [`FakeChain`]) z tokenem [`token`], na
+/// zegarze ściennym.
 pub async fn guard(settings: Settings, chain: Arc<FakeChain>, service: http::Uri) -> Running {
     let (_serving, stage) = tokio::sync::watch::channel(Stage::Serving {
         instance: INSTANCE,
         token: token(),
+        sequence: 1,
     });
     staged(settings, chain, service, stage, GuardClock::new()).await
 }
@@ -953,6 +955,7 @@ pub async fn clocked(
     let (_serving, stage) = tokio::sync::watch::channel(Stage::Serving {
         instance: INSTANCE,
         token: token(),
+        sequence: 1,
     });
     on_clock(settings, chain, service, stage, clock).await
 }
