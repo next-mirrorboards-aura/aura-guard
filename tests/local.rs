@@ -1,0 +1,216 @@
+//! Gniazdo odczytu aury ([`aura_guard::local`]) i proces strażnika wspólnej usługi: prawdziwa binarka
+//! z węzłami, których nie ma, więc każda odpowiedź jest odmową, a nie starym stanem. Same odczyty
+//! sprawdza `tests/ledger.rs`.
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::locate_request::Service;
+use aura_chain_sdk::proto::aura::guard::v1::{LedgerClient, LocateRequest, ResourcesRequest};
+use aura_guard::local;
+use connectrpc::ErrorCode;
+use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+
+fn client(socket: &Path) -> LedgerClient<SharedHttp2Connection> {
+    let uri: http::Uri = "http://guard".parse().unwrap();
+    LedgerClient::new(
+        Http2Connection::lazy_unix(socket, uri.clone()).shared(8),
+        ClientConfig::new(uri),
+    )
+}
+
+/// Katalog tylko dla strażnika.
+fn private() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    mode(dir.path(), 0o700);
+    dir
+}
+
+fn mode(path: &Path, mode: u32) {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// Gniazdo leży tylko w katalogu, do którego nie wejdzie nikt inny; gniazdo poprzedniego procesu
+/// ustępuje nowemu, a cudzego pliku strażnik nie usuwa.
+#[tokio::test]
+async fn the_socket_is_in_a_directory_of_the_guard_alone() {
+    let dir = private();
+    let path = dir.path().join("guard.sock");
+    drop(local::listen(&path).unwrap());
+    assert!(path.exists(), "the socket of a stopped guard stays");
+    let _listener = local::listen(&path).unwrap();
+    for wrong in [0o710, 0o701, 0o750, 0o705] {
+        mode(dir.path(), wrong);
+        let error = local::listen(&path).unwrap_err();
+        assert!(error.contains("others than the guard may enter"), "{error}");
+    }
+    mode(dir.path(), 0o700);
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"data").unwrap();
+    let error = local::listen(&file).unwrap_err();
+    assert!(error.contains("something other than a socket"), "{error}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"data");
+    assert!(local::listen(Path::new("guard.sock")).is_err());
+}
+
+struct Files {
+    state: tempfile::TempDir,
+    token: tempfile::TempDir,
+    key: tempfile::TempDir,
+    socket: tempfile::TempDir,
+}
+
+/// Proces strażnika instalacji `installation` z plikami `files`.
+fn process(installation: &str, files: &Files) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_aura-guard-shared"));
+    command
+        .env_clear()
+        .envs([
+            ("AURA_GUARD_AURA", "127.0.0.1:9"),
+            ("AURA_GUARD_AURA_RPC", "127.0.0.1:9"),
+            ("AURA_GUARD_CHECKPOINT_HEIGHT", "3"),
+            (
+                "AURA_GUARD_CHECKPOINT_HASH",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            ("AURA_GUARD_CHAIN", "127.0.0.1:9"),
+            ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
+            ("AURA_GUARD_INSTALLATION", installation),
+            ("AURA_GUARD_UPSTREAM", "127.0.0.1:9"),
+            (
+                "AURA_GUARD_WORKLOAD_DIGEST",
+                "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+            ),
+            ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+            ("AURA_GUARD_CATALOG_VERSION", "1"),
+            ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+            (
+                "AURA_SHARED_PLACE",
+                "akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f/echo",
+            ),
+            ("AURA_SHARED_ADDRESS", "localhost:8443"),
+            ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
+        ])
+        .env("AURA_GUARD_STATE", files.state.path())
+        .env(
+            "KOREA_CALLER_GUARD_TOKEN_FILE",
+            files.token.path().join("token"),
+        )
+        .env("AURA_SHARED_STATE_KEY_FILE", files.key.path().join("key"))
+        .env(
+            "AURA_SHARED_LEDGER_SOCKET",
+            files.socket.path().join("guard.sock"),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    command
+}
+
+fn files() -> Files {
+    let files = Files {
+        state: private(),
+        token: private(),
+        key: private(),
+        socket: private(),
+    };
+    let key = files.key.path().join("key");
+    std::fs::write(&key, [7; 32]).unwrap();
+    mode(&key, 0o600);
+    files
+}
+
+/// Proces wstaje bez węzłów, obsługuje gniazdo, odmawia bez żywego stanu i kończy się po sygnale.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_process_of_a_shared_guard_answers_only_from_a_live_state() {
+    let files = files();
+    let mut child = process("aura-localnet", &files).spawn().unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut seen = Vec::new();
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.contains("serving") && line.contains("address") {
+                return;
+            }
+            seen.push(line);
+        }
+        panic!("the guard ended: {seen:?}");
+    });
+    waited.await.unwrap();
+    // Dziennik dalej ma odbiorcę.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+
+    let client = client(&files.socket.path().join("guard.sock"));
+    let resources = |ids: Vec<u64>| {
+        client.resources(ResourcesRequest {
+            ids,
+            ..Default::default()
+        })
+    };
+    let locate = |service: Option<Service>| {
+        client.locate(LocateRequest {
+            service,
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        resources(vec![1]).await.unwrap_err().code,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        locate(Some(Service::Number(7))).await.unwrap_err().code,
+        ErrorCode::Unavailable
+    );
+    // Złe pytania odpadają przed stanem.
+    for ids in [vec![], vec![0], vec![1, 1], (1..=101).collect()] {
+        assert_eq!(
+            resources(ids.clone()).await.unwrap_err().code,
+            ErrorCode::InvalidArgument,
+            "{ids:?}"
+        );
+    }
+    assert_eq!(
+        resources((1..=100).collect()).await.unwrap_err().code,
+        ErrorCode::Unavailable
+    );
+    for service in [
+        None,
+        Some(Service::Number(0)),
+        Some(Service::Name(String::new())),
+    ] {
+        assert_eq!(
+            locate(service.clone()).await.unwrap_err().code,
+            ErrorCode::InvalidArgument,
+            "{service:?}"
+        );
+    }
+
+    let pid = rustix::process::Pid::from_raw(child.id().unwrap().cast_signed()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(30), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ended.success(), "{ended}");
+}
+
+/// Poza localnetem i z kluczem, który czyta ktoś jeszcze, proces kończy się przed obsługą.
+#[tokio::test]
+async fn the_process_does_not_start_where_its_key_is_not_its_own() {
+    let refused = async |installation: &str, files: &Files, part: &str| {
+        let mut child = process(installation, files).spawn().unwrap();
+        let mut said = String::new();
+        let mut stderr = child.stderr.take().unwrap();
+        stderr.read_to_string(&mut said).await.unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(1));
+        assert!(said.contains(part), "{said}");
+    };
+    let files = files();
+    refused("aura-mainnet", &files, "runs only on aura-localnet").await;
+    mode(&files.key.path().join("key"), 0o640);
+    refused("aura-localnet", &files, "others than the guard may use it").await;
+}

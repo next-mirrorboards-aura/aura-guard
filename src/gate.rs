@@ -690,6 +690,8 @@ mod tests {
     fn the_guard_judges_roles_as_unknown_in_one_place() {
         // KP6 zmienia tryb ról strażnika jednym cięciem: jedno użycie w całym strażniku.
         let sources = [
+            include_str!("at.rs"),
+            include_str!("bin/aura-guard-shared.rs"),
             include_str!("check.rs"),
             include_str!("clock.rs"),
             include_str!("config.rs"),
@@ -699,12 +701,14 @@ mod tests {
             include_str!("lib.rs"),
             include_str!("life.rs"),
             include_str!("listens.rs"),
+            include_str!("local.rs"),
             include_str!("nonces.rs"),
             include_str!("quota.rs"),
             include_str!("ratchet.rs"),
             include_str!("refusal.rs"),
             include_str!("registry.rs"),
             include_str!("response.rs"),
+            include_str!("shared.rs"),
             include_str!("stage.rs"),
             include_str!("state.rs"),
             include_str!("trust.rs"),

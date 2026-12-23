@@ -17,9 +17,8 @@ use korea::caller::{Caller, Delegation};
 use mirrorboards_chain_sdk::call::{
     self, CallError, DELEGATION_HEADER, INSTANCE_LENGTH, SIGNATURE_HEADER, VerifiedCall,
 };
-use mirrorboards_chain_sdk::delegation::{self, DelegationError, Issuer};
+use mirrorboards_chain_sdk::delegation::{self, DelegationError, Issuer, UnrevokedDelegation};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
-use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::DelegationKind;
 
 use crate::Settings;
 use crate::clock::Clock;
@@ -104,7 +103,7 @@ pub(crate) async fn before_body<L: Ledger>(
     let request = call::Request {
         chain_id: &settings.chain_id,
         target: &settings.service_identity,
-        lease: &settings.lease,
+        at: settings.here.at(),
         service_type: &settings.service_type,
         guard: call::Guard {
             catalog_version: settings.catalog_version,
@@ -116,7 +115,7 @@ pub(crate) async fn before_body<L: Ledger>(
 
     // Treść podpisu bez łańcucha i bez kryptografii: zły cel, łańcuch, najem, typ, wersja
     // i instancja strażnika, metoda, delegacja albo czas nie kosztują pytania łańcucha ani
-    // sprawdzenia podpisu. Wywołanie podpisane dla innego najmu albo innego uruchomienia
+    // sprawdzenia podpisu. Wywołanie podpisane dla innego miejsca albo innego uruchomienia
     // strażnika odpada tu (FW-321, K18.7 §5), także po restarcie z pustą pamięcią nonce; najem
     // SDK sprawdza przed instancją.
     let screened = call::screen(&signature, &request, millis(clock()))
@@ -176,6 +175,12 @@ pub(crate) async fn before_body<L: Ledger>(
         .unrevoked(revocation, &timestamp(at))
         .map_err(delegation_refusal)?;
     in_window(&call, millis(at))?;
+    let UnrevokedDelegation::Client(client) = authorized else {
+        return Err(Refusal::new(
+            Reason::DelegationInvalid,
+            "this guard does not take calls of services yet",
+        ));
+    };
 
     let service = ask(settings, view.identity(&settings.service_identity))
         .await?
@@ -240,16 +245,7 @@ pub(crate) async fn before_body<L: Ledger>(
         streaming: response::streams(headers),
     };
 
-    let kind = match authorized.kind() {
-        DelegationKind::DELEGATION_KIND_CLIENT => Delegation::Client,
-        DelegationKind::DELEGATION_KIND_UNSPECIFIED => {
-            return Err(Refusal::new(
-                Reason::DelegationInvalid,
-                "the delegation has no known kind",
-            ));
-        }
-    };
-    let caller = Caller::new(&issuer.name, issuer.number, kind).map_err(|_| {
+    let caller = Caller::new(&issuer.name, issuer.number, Delegation::Client).map_err(|_| {
         Refusal::new(
             Reason::IdentityUnknown,
             "the chain gives a name or a number that no identity has",
@@ -260,7 +256,7 @@ pub(crate) async fn before_body<L: Ledger>(
         caller,
         identity: issuer.number,
         call,
-        delegation_ends: authorized.not_after().clone(),
+        delegation_ends: client.not_after().clone(),
         root_expires: view.expires(),
         judged,
     })
@@ -384,6 +380,9 @@ fn delegation_refusal(error: DelegationError) -> Refusal {
         | DelegationError::Identity
         | DelegationError::Kind
         | DelegationError::Key
+        | DelegationError::Scope
+        | DelegationError::Installation
+        | DelegationError::Unbound
         | DelegationError::Window
         | DelegationError::Lifetime => Reason::DelegationInvalid,
     };
@@ -391,8 +390,8 @@ fn delegation_refusal(error: DelegationError) -> Refusal {
 }
 
 /// Odmowa błędu podpisu wywołania. Czas poza oknem podaje czas strażnika, a wywołanie innego
-/// uruchomienia strażnika wersję, którą ten obsługuje (FW-311). Wywołanie innego najmu to osobna
-/// odmowa [`Reason::OtherLease`] bez najmu w szczególe (K18.7 §5).
+/// uruchomienia strażnika wersję, którą ten obsługuje (FW-311). Wywołanie dla innego miejsca to osobna
+/// odmowa [`Reason::OtherLease`] albo [`Reason::OtherPlace`], bez miejsca w szczególe (K18.7 §5).
 fn call_refusal(error: CallError, settings: &Settings, clock: &Clock) -> Refusal {
     let reason = match error {
         CallError::Time => {
@@ -410,6 +409,7 @@ fn call_refusal(error: CallError, settings: &Settings, clock: &Clock) -> Refusal
             .with_header(CATALOG_VERSION_HEADER, settings.catalog_version);
         }
         CallError::Lease => Reason::OtherLease,
+        CallError::Place => Reason::OtherPlace,
         CallError::Target | CallError::ServiceType => Reason::TargetNotHere,
         CallError::Signature
         | CallError::Decode

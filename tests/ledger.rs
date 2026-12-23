@@ -15,18 +15,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aura_chain_sdk::address::Endpoint;
 use aura_chain_sdk::binding::{
-    self, At, Leased, ManifestService, NotServing, Place, Placed, Target,
+    self, At, Leased, ManifestService, NotServing, Place, Placed, SealingKey, Target,
 };
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::mirrorlink;
 use aura_chain_sdk::proto::aura::catalog::v1::Binding;
+use aura_chain_sdk::proto::aura::resource::v1 as resource_v1;
+use aura_chain_sdk::resource::{self, Life};
 use aura_chain_sdk::{catalog, policy};
 use aura_chain_testing::stores::Stores;
 use aura_guard::clock::{Clock, GuardClock};
 use aura_guard::gate::{Bound, GateState, Unready};
 use aura_guard::ledger::{
-    Aura, AuraNode, Expiry, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards, ProvenLedger,
-    Serving, Stale, Standing, View,
+    Aura, AuraNode, Expiry, Found, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards, NotLocated,
+    ProvenLedger, Seen, Serving, Sought, Stale, Standing, View,
 };
 use aura_guard::ratchet::Ratchet;
 use aura_guard::state::StateDir;
@@ -36,7 +38,10 @@ use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{REVOCATIONS_PREFIX, identity_key, name_key, numbers_key};
 use mirrorboards_chain_sdk::proof::Op;
 use mirrorboards_chain_sdk::proof::Proven;
-use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
+use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
+use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
+    Identity, PublicService, SealedService, Service,
+};
 use serde::Deserialize;
 use tokio::sync::watch;
 
@@ -239,6 +244,10 @@ fn binding_of(sequence: u64, target: Option<&Target>, chain_id: &str, key: &[u8]
         address: placed
             .map(|placed| placed.address.to_string())
             .unwrap_or_default(),
+        sealing_key: placed
+            .and_then(|placed| placed.sealing_key)
+            .map(|key| key.to_bytes().to_vec())
+            .unwrap_or_default(),
         guard_config_hash: target
             .map(|target| target.guard_config_hash.to_vec())
             .unwrap_or_default(),
@@ -267,6 +276,8 @@ struct AuraState {
     state: Mutex<State>,
     /// Bajty wpisu wiązania usługi 7 w każdym stanie; bez nich stan dowodzi braku wiązania.
     binding: Mutex<Option<Vec<u8>>>,
+    /// Bajty wpisów zasobów w każdym stanie, po numerze.
+    resources: Mutex<HashMap<u64, Vec<u8>>>,
     /// AppHash nagłówka, gdy test go podmienia.
     app_hash: Mutex<Option<Vec<u8>>>,
     /// Wysokość nagłówka, gdy test ją podmienia.
@@ -292,6 +303,7 @@ impl FakeAura {
         Self(Arc::new(AuraState {
             state: Mutex::new(state("current")),
             binding: Mutex::new(None),
+            resources: Mutex::new(HashMap::new()),
             app_hash: Mutex::new(None),
             height: Mutex::new(None),
             chain_id: Mutex::new(INSTALLATION.to_owned()),
@@ -331,10 +343,30 @@ impl FakeAura {
         *self.0.binding.lock().unwrap() = binding;
     }
 
-    /// Magazyny bieżącego stanu: rekord korzenia, wpisy bramki i wiązanie.
+    /// Aura jest o blok dalej, z tymi samymi wpisami.
+    fn advance(&self) {
+        self.0.state.lock().unwrap().height += 1;
+    }
+
+    /// Każdy stan aury ma zasób `id` z bajtami `entry`.
+    fn resource(&self, id: u64, entry: Vec<u8>) {
+        self.0.resources.lock().unwrap().insert(id, entry);
+    }
+
+    /// Magazyny bieżącego stanu: rekord korzenia, wpisy bramki, wiązanie i zasoby.
     fn stores(&self) -> (State, Stores) {
         let state = self.0.state.lock().unwrap().clone();
-        let mut stores = Stores::of([mirrorlink::STORE_KEY, catalog::STORE_KEY, policy::STORE_KEY]);
+        let mut stores = Stores::of([
+            mirrorlink::STORE_KEY,
+            catalog::STORE_KEY,
+            policy::STORE_KEY,
+            resource::STORE_KEY,
+        ]);
+        for (id, entry) in &*self.0.resources.lock().unwrap() {
+            stores
+                .store(resource::STORE_KEY)
+                .insert(resource::key(*id).to_vec(), entry.clone());
+        }
         if let Some(value) = &state.value {
             stores
                 .store(mirrorlink::STORE_KEY)
@@ -530,7 +562,7 @@ struct Setup {
     clock: TestClock,
     aura: FakeAura,
     node: FakeMirrorboards,
-    ledger: ProvenLedger<FakeAura, FakeMirrorboards>,
+    ledger: Arc<ProvenLedger<FakeAura, FakeMirrorboards>>,
     /// Katalog stanu strażnika z zapadką.
     state: tempfile::TempDir,
 }
@@ -565,18 +597,23 @@ fn setup(age: Duration) -> Setup {
 
 /// To samo dla strażnika usługi `service`.
 fn setup_for(age: Duration, service: &str) -> Setup {
+    setup_with(age, serving(service))
+}
+
+/// To samo dla strażnika, który służy `serving`.
+fn setup_with(age: Duration, serving: Serving) -> Setup {
     let clock = TestClock::at(ROOT_TIME + nanos(age));
     let aura = FakeAura::new(clock.now() - SECOND);
     let node = FakeMirrorboards::new();
     let state = tempfile::tempdir().unwrap();
-    let ledger = ProvenLedger::new(
+    let ledger = Arc::new(ProvenLedger::new(
         aura.clone(),
         node.clone(),
-        serving(service),
+        serving,
         ratchet(state.path()),
         REFRESH,
         clock.clock(),
-    );
+    ));
     Setup {
         clock,
         aura,
@@ -1979,4 +2016,411 @@ async fn a_header_above_the_floor_refreshes_at_once() {
     assert_eq!(aura.headers(), 5);
     assert!(!task.is_finished());
     task.abort();
+}
+
+/// Czas nagłówka aury testów zasobów, w sekundach od epoki Unix.
+const HEADER_TIME: u64 = 1_800_000_004;
+
+/// Bajty zasobu usługi `service`: otwartego albo, z `delete_from`, zamkniętego.
+fn resource_of(service: u64, delete_from: u64, chain_id: &str, client_id: &str) -> Vec<u8> {
+    resource_v1::Resource {
+        owner: 41,
+        payer: 41,
+        r#type: "xboards.echo.v1.Room".to_owned(),
+        service,
+        state: if delete_from == 0 {
+            resource_v1::State::STATE_OPEN
+        } else {
+            resource_v1::State::STATE_CLOSED
+        }
+        .into(),
+        delete_from,
+        description_version: 1,
+        description_hash: vec![6; 32],
+        sequence: 3,
+        mirrorboards_chain_id: chain_id.to_owned(),
+        client_id: client_id.to_owned(),
+        key: echo_key(),
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
+const CLIENT: &str = "07-tendermint-0";
+
+/// Miejsce wspólnej usługi testów pod adresem `address`.
+fn placed_at(address: &str) -> Target {
+    let provider = LEASE.rsplit('/').next().unwrap();
+    Target {
+        at: At::Place(Placed {
+            place: Place::parse(&format!("{provider}/echo")).unwrap(),
+            address: Endpoint::parse(address).unwrap(),
+            sealing_key: None,
+        }),
+        guard_config_hash: CONFIG_HASH,
+    }
+}
+
+const ADDRESS: &str = "echo.provider.example:8443";
+
+/// Strażnik wspólnej usługi `mania/echo` w miejscu [`placed_at`], w stanie z jej wpisem.
+fn shared() -> Setup {
+    let s = setup_with(
+        Duration::from_secs(5),
+        Serving {
+            target: placed_at(ADDRESS),
+            ..serving(ECHO)
+        },
+    );
+    s.aura.to("pinned");
+    with_services(&s);
+    s
+}
+
+/// Pełna nazwa usługi, której wpis jest zapieczętowany.
+const SEALED: &str = "mania/sealed";
+/// Pełna nazwa usługi innej instalacji.
+const FAR: &str = "mania/far";
+
+/// Mirrorboards z usługami, których wektory nie mają: `mania/echo` (7) w instalacji strażnika,
+/// [`SEALED`] (8) i [`FAR`] (9). Korzeń bieżącego stanu aury jest korzeniem tego magazynu.
+fn with_services(s: &Setup) {
+    let public = |installation: &str| {
+        Entry::from(PublicService {
+            installation: installation.to_owned(),
+            r#type: "xboards.echo.v1.Echo".to_owned(),
+            ..Default::default()
+        })
+    };
+    let mut stores = Stores::of([mirrorboards_chain_sdk::identity::STORE_KEY]);
+    let store = stores.store(mirrorboards_chain_sdk::identity::STORE_KEY);
+    store.insert(numbers_key(), 10_u64.to_be_bytes().to_vec());
+    for (number, name, entry) in [
+        (7_u64, ECHO, public(INSTALLATION)),
+        (8, SEALED, Entry::from(SealedService::default())),
+        (9, FAR, public("aura-elsewhere")),
+    ] {
+        let identity = Identity {
+            number,
+            name: name.to_owned(),
+            key: echo_key(),
+            service: Service {
+                entry: Some(entry),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        };
+        store.insert(identity_key(number), identity.encode_to_vec());
+        store.insert(name_key(name), number.to_be_bytes().to_vec());
+    }
+    for key in [
+        numbers_key(),
+        identity_key(7),
+        identity_key(8),
+        identity_key(9),
+        name_key(ECHO),
+        name_key(SEALED),
+        name_key(FAR),
+        name_key(ABSENT),
+    ] {
+        let entry = stores.proven(mirrorboards_chain_sdk::identity::STORE_KEY, &key);
+        s.node.answer(key, entry);
+    }
+    let mut state = s.aura.0.state.lock().unwrap();
+    let mut current =
+        mirrorlink::decode_current_root(&unhex(state.value.as_deref().unwrap())).unwrap();
+    current.root.get_or_insert_default().root = stores.root();
+    state.value = Some(hex::encode(current.encode_to_vec()));
+}
+
+/// Każde życie zasobu z jednego stanu, liczone czasem nagłówka, w kolejności pytania. Wpis z innego
+/// łańcucha albo klienta nie ma życia, choć jego termin minął: nie wolno go ani używać, ani kasować.
+#[tokio::test]
+async fn resources_come_from_one_state_with_their_lives() {
+    let s = shared();
+    for (id, entry) in [
+        (1, resource_of(7, 0, CHAIN_ID, CLIENT)),
+        (2, resource_of(8, 0, CHAIN_ID, CLIENT)),
+        (3, resource_of(7, HEADER_TIME + 1, CHAIN_ID, CLIENT)),
+        (4, resource_of(7, HEADER_TIME, CHAIN_ID, CLIENT)),
+        (5, resource_of(7, 1, "mirrorboards-other", CLIENT)),
+        (6, resource_of(7, 1, CHAIN_ID, "07-tendermint-9")),
+    ] {
+        s.aura.resource(id, entry);
+    }
+    refused(
+        Arc::clone(&s.ledger).resources(&[1]).await,
+        "no root from aura yet",
+    );
+    s.refresh().await.unwrap();
+    let (seen, found) = Arc::clone(&s.ledger)
+        .resources(&[9, 6, 5, 4, 3, 2, 1])
+        .await
+        .unwrap();
+    let height = state("pinned").height;
+    assert_eq!(
+        seen,
+        Seen {
+            aura_chain_id: INSTALLATION.to_owned(),
+            height: u64::try_from(height).unwrap() + 1,
+            time: HEADER_TIME,
+        }
+    );
+    let summary: Vec<_> = found
+        .iter()
+        .map(|found: &Found| (found.id, found.resource.is_some(), found.life, found.here))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (9, false, None, false),
+            (6, true, None, true),
+            (5, true, None, true),
+            (4, true, Some(Life::Deleted), true),
+            (
+                3,
+                true,
+                Some(Life::Closed {
+                    delete_from: HEADER_TIME + 1
+                }),
+                true
+            ),
+            (2, true, Some(Life::Open), false),
+            (1, true, Some(Life::Open), true),
+        ]
+    );
+    // Wpis do podania dalej ma te same bajty, które udowodniono.
+    assert_eq!(
+        found[4].resource.as_ref().unwrap().stored().encode_to_vec(),
+        resource_of(7, HEADER_TIME + 1, CHAIN_ID, CLIENT)
+    );
+    // Drugie pytanie na tej samej migawce nie idzie do węzła, także o zasób, którego nie ma.
+    let asked = s.aura.asked().len();
+    Arc::clone(&s.ledger).resources(&[1, 9]).await.unwrap();
+    assert_eq!(s.aura.asked().len(), asked);
+    // Następna migawka czyta na nowo.
+    s.aura
+        .resource(1, resource_of(7, HEADER_TIME, CHAIN_ID, CLIENT));
+    s.refresh().await.unwrap();
+    let (_, found) = Arc::clone(&s.ledger).resources(&[1]).await.unwrap();
+    assert_eq!(found[0].life, Some(Life::Deleted));
+}
+
+/// Jeden wpis, którego dowód nie dowodzi, odbiera całą odpowiedź, a zły odczyt nie zostaje w pamięci.
+/// Bez żywej migawki odpowiedzi nie ma, także gdy przestaje żyć w trakcie odczytu.
+#[tokio::test(start_paused = true)]
+async fn resources_without_a_proof_or_a_live_state_are_refused() {
+    let s = shared();
+    s.aura.resource(1, resource_of(7, 0, CHAIN_ID, CLIENT));
+    s.refresh().await.unwrap();
+    s.aura.corrupt(Some(resource::STORE_KEY));
+    refused(
+        Arc::clone(&s.ledger).resources(&[1, 2]).await,
+        "invalid proof of a resource",
+    );
+    s.aura.corrupt(None);
+    s.aura.delay(Duration::ZERO);
+    Arc::clone(&s.ledger).resources(&[1, 2]).await.unwrap();
+
+    s.refresh().await.unwrap();
+    s.clock.advance(Duration::from_secs(MAX_AGE));
+    let asked = s.aura.asked().len();
+    assert!(Arc::clone(&s.ledger).resources(&[1]).await.is_err());
+    assert_eq!(s.aura.asked().len(), asked, "a dead state asks nothing");
+}
+
+/// Wspólną usługę strażnik znajduje po numerze i po nazwie, z licznikiem jej wiązania i wysokością,
+/// od której widzi własne wiązanie. Wysokość rośnie dopiero z nowym licznikiem.
+#[tokio::test]
+async fn a_shared_service_is_located_by_its_number_and_its_name() {
+    let s = shared();
+    let bound = |sequence| binding_of(sequence, Some(&placed_at(ADDRESS)), CHAIN_ID, &echo_key());
+    s.refresh().await.unwrap();
+    assert_eq!(
+        s.ledger.locate(&Sought::Number(7)).await,
+        Err(NotLocated::Unbound)
+    );
+    s.aura.bind(Some(bound(4)));
+    s.refresh().await.unwrap();
+    let located = s.ledger.locate(&Sought::Number(7)).await.unwrap();
+    assert_eq!(
+        s.ledger.locate(&Sought::Name(ECHO.to_owned())).await,
+        Ok(located.clone())
+    );
+    let first = u64::try_from(state("pinned").height).unwrap();
+    assert_eq!(
+        (
+            located.number,
+            located.name.as_str(),
+            located.r#type.as_str(),
+            located.address.to_string(),
+            located.sequence,
+            located.bound_since,
+            located.seen.height,
+        ),
+        (
+            7,
+            ECHO,
+            "xboards.echo.v1.Echo",
+            ADDRESS.to_owned(),
+            4,
+            first,
+            first + 1
+        )
+    );
+    assert_eq!(
+        located.place,
+        placed_at(ADDRESS).at.placed().unwrap().place.to_string()
+    );
+    // Brak, wpis zapieczętowany i usługa innej instalacji mówią to samo.
+    for sought in [
+        Sought::Name(ABSENT.to_owned()),
+        Sought::Number(10),
+        Sought::Name(SEALED.to_owned()),
+        Sought::Number(9),
+        Sought::Name(FAR.to_owned()),
+    ] {
+        assert_eq!(
+            s.ledger.locate(&sought).await,
+            Err(NotLocated::Unknown),
+            "{sought:?}"
+        );
+    }
+
+    // Ta sama aura z nowym nagłówkiem nie zmienia wysokości, od której widać wiązanie; nowy licznik
+    // tak.
+    s.aura.advance();
+    s.refresh().await.unwrap();
+    let located = s.ledger.locate(&Sought::Number(7)).await.unwrap();
+    assert_eq!(
+        (located.seen.height, located.bound_since),
+        (first + 2, first)
+    );
+    s.aura.advance();
+    s.aura.bind(Some(bound(5)));
+    s.refresh().await.unwrap();
+    let located = s.ledger.locate(&Sought::Number(7)).await.unwrap();
+    assert_eq!((located.sequence, located.bound_since), (5, first + 2));
+}
+
+/// Usługa, na którą strażnik nie może wskazać: na najmie, bez ważnego wiązania albo pod adresem,
+/// którego nie wolno wołać poza localnetem.
+#[tokio::test]
+async fn a_service_that_does_not_serve_in_a_place_is_not_located() {
+    let key = echo_key();
+    for (own, value, why) in [
+        (target(), ours(1), "runs on a lease"),
+        (
+            placed_at("localhost:8443"),
+            binding_of(1, Some(&placed_at("localhost:8443")), CHAIN_ID, &key),
+            "localhost",
+        ),
+    ] {
+        let s = setup_with(
+            Duration::from_secs(5),
+            Serving {
+                target: own,
+                ..serving(ECHO)
+            },
+        );
+        s.aura.to("pinned");
+        with_services(&s);
+        s.aura.bind(Some(value));
+        s.refresh().await.unwrap();
+        match s.ledger.locate(&Sought::Number(7)).await {
+            Err(NotLocated::NotServing(said)) => assert!(said.contains(why), "{said}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Dowód wiązania, który nie dowodzi, to błąd odczytu, a nie „nie działa”.
+    let s = shared();
+    s.aura.bind(Some(binding_of(
+        1,
+        Some(&placed_at(ADDRESS)),
+        CHAIN_ID,
+        &key,
+    )));
+    s.refresh().await.unwrap();
+    s.aura.corrupt(Some(BINDING));
+    match s.ledger.locate(&Sought::Number(7)).await {
+        Err(NotLocated::Ledger(error)) => {
+            assert!(error.0.contains("invalid proof of the binding"), "{error}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Strażnik wspólnej usługi służy tylko wiązaniu ze swoim miejscem, adresem, kluczem pieczętowania
+/// i skrótem konfiguracji; wiązanie do najmu nie jest jego.
+#[tokio::test]
+async fn a_shared_guard_serves_only_the_binding_of_its_place() {
+    let key = |first: u8| {
+        let mut bytes = [0; 32];
+        (bytes[0], bytes[31]) = (first, 1);
+        Some(SealingKey::from_bytes(&bytes).unwrap())
+    };
+    let with = |change: &dyn Fn(&mut Placed)| {
+        let mut target = placed_at(ADDRESS);
+        let At::Place(placed) = &mut target.at else {
+            unreachable!()
+        };
+        change(placed);
+        target
+    };
+    let own = with(&|placed| placed.sealing_key = key(9));
+    let provider = LEASE.rsplit('/').next().unwrap();
+    let s = setup_with(
+        Duration::from_secs(5),
+        Serving {
+            target: own.clone(),
+            ..serving(ECHO)
+        },
+    );
+    s.aura.to("pinned");
+    let cases = [
+        (own.clone(), None),
+        (
+            with(&|placed| {
+                placed.sealing_key = key(9);
+                placed.place = Place::parse(&format!("{provider}/other")).unwrap();
+            }),
+            Some("place"),
+        ),
+        (
+            with(&|placed| {
+                placed.sealing_key = key(9);
+                placed.address = Endpoint::parse("echo.provider.example:8444").unwrap();
+            }),
+            Some("address"),
+        ),
+        (
+            with(&|placed| placed.sealing_key = key(8)),
+            Some("sealing key"),
+        ),
+        (with(&|_| {}), Some("sealing key")),
+        (
+            Target {
+                guard_config_hash: [5; 32],
+                ..own.clone()
+            },
+            Some("guard configuration"),
+        ),
+        (target(), Some("lease")),
+        (own, None),
+    ];
+    for (sequence, (target, what)) in (1..).zip(cases) {
+        s.aura.bind(Some(binding_of(
+            sequence,
+            Some(&target),
+            CHAIN_ID,
+            &echo_key(),
+        )));
+        s.refresh().await.unwrap();
+        let bound = match what {
+            None => Bound::Ours { sequence },
+            Some(what) => Bound::Elsewhere { sequence, what },
+        };
+        assert_eq!(bound_of(&s).await.0, bound, "{bound}");
+    }
 }

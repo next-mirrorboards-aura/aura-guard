@@ -19,6 +19,7 @@ use aura_chain_sdk::secrets::{
     self, Cell, DeliveredKey, HpkeSecret, Offer, OpenedFor, Recipient, STATE_KEY_SECRET, Secrets,
     SenderKey, SystemRandom, Terms, held_proof, verify_held,
 };
+use aura_guard::Here;
 use aura_guard::clock::{Clock, GuardClock};
 use aura_guard::gate::{Bound, GateState, Unready};
 use aura_guard::ledger::{Floor, Ledger as _};
@@ -656,7 +657,7 @@ async fn start_opens_the_state_directory_before_serving() {
     let started = life::start(config(&tokens.path().join("token")), deliveries).unwrap();
     assert!(matches!(*started.stage.borrow(), Stage::AwaitingSecrets));
     // Strażnik sprawdza podpis wywołania najmem z `AURA_CELL_LEASE` (K18.7 §5).
-    assert_eq!(started.guard.settings().lease, LEASE);
+    assert_eq!(started.guard.settings().here, Here::Lease(LEASE.to_owned()));
     assert_eq!(
         (
             started.addressee.lease.to_string(),

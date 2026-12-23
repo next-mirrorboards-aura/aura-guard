@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::light::Checkpoint;
 use aura_chain_testing::blocks::{Chain, checkpoint, corrupt, validators};
 use aura_chain_testing::node::Node;
 use aura_chain_testing::vectors::staking;
+use aura_guard::Here;
 use aura_guard::clock::Clock;
 use aura_guard::state::{StateDir, StateKey};
 use aura_guard::trust::{
@@ -213,7 +213,7 @@ impl Test {
             Owner {
                 installation: CHAIN.to_owned(),
                 service_identity: SERVICE.to_owned(),
-                lease: Lease::parse(LEASE).unwrap(),
+                here: Here::Lease(LEASE.to_owned()),
             },
             Following {
                 checkpoint,
@@ -276,6 +276,7 @@ impl Test {
             "installation": CHAIN,
             "service_identity": SERVICE,
             "lease": LEASE,
+            "place": "",
             "checkpoint": point(checkpoint),
             "block": block,
             "params": {
@@ -855,6 +856,28 @@ async fn the_trust_state_of_the_guard_of_another_lease_is_not_used() {
     })
     .await;
     assert_eq!(t.file()["lease"], LEASE);
+}
+/// Stan strażnika wspólnej usługi nie jest stanem strażnika komórki, a stan bez miejsca albo z oboma
+/// nie jest niczyj.
+#[tokio::test(start_paused = true)]
+async fn the_trust_state_of_a_guard_in_a_place_is_not_used_on_a_lease() {
+    let root = staking(DAYS_21).root;
+    for (lease, place) in [("", "akash1abc/echo"), ("", ""), (LEASE, "akash1abc/echo")] {
+        let t = Test::new(chain(1..=5, &root), 5, DAYS_21);
+        let others = validators(&["x", "y", "z"]);
+        let mut state = t.state(
+            &block(5, &others, &others, &others, &root),
+            &t.checkpoint(4),
+        );
+        state["lease"] = json!(lease);
+        state["place"] = json!(place);
+        t.write_file(&state);
+        let (follower, mut latest) = t.follower(t.checkpoint(4));
+        with(follower, async {
+            assert_eq!(until(&mut latest, trusted).await, Ok(t.header(4)));
+        })
+        .await;
+    }
 }
 #[tokio::test(start_paused = true)]
 async fn a_new_validator_set_is_saved_at_once() {

@@ -13,7 +13,7 @@ use aura_guard::clock::GuardClock;
 use aura_guard::gate::{Bound, Gate, GateState, Ready};
 use aura_guard::ledger::{Expiry, Floor, Ledger, LedgerError, Published, Stale, Standing, View};
 use aura_guard::stage::Stage;
-use aura_guard::{Guard, Settings};
+use aura_guard::{Guard, Here, Settings};
 use aura_policy::Policies;
 use buffa_types::google::protobuf::Timestamp;
 use bytes::Bytes;
@@ -451,7 +451,7 @@ pub fn random_nonce() -> [u8; call::NONCE_LENGTH] {
 pub struct Signature {
     pub chain_id: String,
     pub target: String,
-    pub lease: String,
+    pub here: Here,
     pub service_type: String,
     pub catalog_version: u64,
     pub instance: [u8; call::INSTANCE_LENGTH],
@@ -469,7 +469,7 @@ impl Signature {
         Self {
             chain_id: CHAIN_ID.to_owned(),
             target: TARGET.to_owned(),
-            lease: LEASE.to_owned(),
+            here: Here::Lease(LEASE.to_owned()),
             service_type: ECHO.to_owned(),
             catalog_version: CATALOG_VERSION,
             instance: INSTANCE,
@@ -488,7 +488,7 @@ impl Signature {
         let request = call::Request {
             chain_id: &self.chain_id,
             target: &self.target,
-            lease: &self.lease,
+            at: self.here.at(),
             service_type: &self.service_type,
             guard: call::Guard {
                 catalog_version: self.catalog_version,
@@ -954,7 +954,7 @@ pub fn settings() -> Settings {
         service_type: ECHO.to_owned(),
         catalog_version: CATALOG_VERSION,
         service_identity: TARGET.to_owned(),
-        lease: LEASE.to_owned(),
+        here: Here::Lease(LEASE.to_owned()),
         nonces_per_identity: aura_guard::nonces::PER_IDENTITY,
         chain_timeout: aura_guard::CHAIN_TIMEOUT,
         body_timeout: aura_guard::BODY_TIMEOUT,

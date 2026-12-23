@@ -50,16 +50,16 @@ use mirrorboards_chain_sdk::call::INSTANCE_LENGTH;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::clock::{Clock, GuardClock};
-use crate::config::Config;
+use crate::config::{Common, Config, SharedConfig};
 use crate::gate::Bound;
 use crate::ledger::{
     AuraNode, Floor, Ledger, MirrorboardsNode, ProvenLedger, Published, Serving, Stale,
 };
 use crate::ratchet::Ratchet;
 use crate::stage::Stage;
-use crate::state::{StateDir, StateKey};
+use crate::state::{StateDir, StateKey, own_dir};
 use crate::trust::{Follower, Following, Header, Owner, ParamsNode, TrustError};
-use crate::{BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Settings, nonces};
+use crate::{BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Here, Settings, nonces};
 
 /// Najwięcej, o ile zegar strażnika może być wcześniejszy niż podpisany czas pakietu (FW-309):
 /// nadawca podpisuje dokładny czas, bez zaokrąglenia w dół, a zegar komórki może trochę odstawać.
@@ -90,9 +90,9 @@ impl Addressee {
     pub fn of(config: &Config) -> Self {
         Self {
             lease: config.lease.clone(),
-            service: config.guard.service_identity.clone(),
-            epoch: config.guard.epoch,
-            config: config.config_hash,
+            service: config.common.guard.service_identity.clone(),
+            epoch: config.epoch,
+            config: config.common.config_hash,
             sender: config.sender,
         }
     }
@@ -253,15 +253,137 @@ impl std::fmt::Debug for Started {
 pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Started, String> {
     let addressee = Addressee::of(&config);
     let Config {
-        guard: envelope,
-        checkpoint,
-        token_file,
+        common,
         lease,
         manifest_service,
         sender: _,
+        epoch: _,
+    } = config;
+    let at = At::Lease(Leased {
+        lease,
+        manifest_service,
+    });
+    let Prepared {
+        guard,
+        stage,
+        stage_seen,
+        clock,
+        latest,
+        token_file,
+        nodes,
+    } = prepare(common, at)?;
+    let (serving, serving_seen) = watch::channel(false);
+    let following = follow_serving(stage_seen.clone(), serving);
+    let life = live(
+        deliveries,
+        addressee.clone(),
+        stage,
+        clock,
+        latest,
+        token_file,
+        nodes,
+    );
+    Ok(Started {
+        guard,
+        life: Box::pin(async move {
+            tokio::select! {
+                ended = life => ended,
+                never = following => match never {},
+            }
+        }),
+        stage: stage_seen,
+        addressee,
+        serving: serving_seen,
+    })
+}
+
+/// Strażnik wspólnej usługi, gotowy do obsługi, i jego życie.
+pub struct StartedShared {
+    /// Serwis strażnika: obsługuje od razu, a do [`Stage::Serving`] odmawia.
+    pub guard: NodeGuard,
+    /// Odczyt aury dla serwera usługi ([`crate::local`]).
+    pub ledger: Arc<ProvenLedger<AuraNode, MirrorboardsNode>>,
+    /// Życie strażnika: kończy się tylko awarią.
+    pub life: Pin<Box<dyn Future<Output = Ended> + Send>>,
+    /// Czy strażnik obsługuje ([`Stage::Serving`]).
+    pub serving: watch::Receiver<bool>,
+}
+
+impl std::fmt::Debug for StartedShared {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StartedShared")
+            .field("guard", &self.guard)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Strażnik wspólnej usługi z konfiguracji `config`: klucz stanu ma od razu z pliku, więc nie czeka na
+/// sekrety. Reszta jest jak przy [`start`].
+pub fn start_shared(config: SharedConfig) -> Result<StartedShared, String> {
+    let SharedConfig {
+        common,
+        placed,
+        state_key_file,
+        ledger_socket: _,
+    } = config;
+    let key = StateKey::from_file(&state_key_file)?;
+    let Prepared {
+        guard,
+        stage,
+        stage_seen,
+        clock,
+        latest,
+        token_file,
+        nodes,
+    } = prepare(common, At::Place(placed))?;
+    let ledger = Arc::clone(&nodes.ledger);
+    let (serving, serving_seen) = watch::channel(false);
+    let following = follow_serving(stage_seen, serving);
+    let life = lead(
+        key,
+        stage,
+        clock.as_clock(),
+        latest,
+        token_file,
+        nodes,
+        |_| std::future::pending(),
+    );
+    Ok(StartedShared {
+        guard,
+        ledger,
+        life: Box::pin(async move {
+            tokio::select! {
+                ended = life => ended,
+                never = following => match never {},
+            }
+        }),
+        serving: serving_seen,
+    })
+}
+
+/// Strażnik złożony z konfiguracji, zanim ma klucz stanu.
+struct Prepared {
+    guard: NodeGuard,
+    stage: watch::Sender<Stage>,
+    stage_seen: watch::Receiver<Stage>,
+    clock: GuardClock,
+    latest: watch::Sender<Result<Header, String>>,
+    token_file: PathBuf,
+    nodes: Nodes,
+}
+
+/// Strażnik z konfiguracji `common`, który działa w `at`: katalog stanu z zapadką, ledger na węzłach
+/// i serwis, który do obsługi odmawia.
+fn prepare(common: Common, at: At) -> Result<Prepared, String> {
+    let Common {
+        guard: envelope,
+        checkpoint,
+        token_file,
         workload_digest: _,
         config_hash,
-    } = config;
+    } = common;
+    let here = Here::of(&at);
     let uri = |address: SocketAddr| -> http::Uri {
         format!("http://{address}")
             .parse()
@@ -278,7 +400,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         service_type: envelope.service_type,
         catalog_version: envelope.catalog_version,
         service_identity: envelope.service_identity,
-        lease: lease.to_string(),
+        here: here.clone(),
         nonces_per_identity: nonces::PER_IDENTITY,
         chain_timeout: envelope.chain_timeout.get(),
         body_timeout: envelope.body_timeout.get(),
@@ -302,10 +424,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
             service_type: settings.service_type.clone(),
             catalog_version: settings.catalog_version,
             target: Target {
-                at: At::Lease(Leased {
-                    lease: lease.clone(),
-                    manifest_service,
-                }),
+                at,
                 guard_config_hash: config_hash,
             },
         },
@@ -320,7 +439,7 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         owner: Owner {
             installation: settings.installation.clone(),
             service_identity: settings.service_identity.clone(),
-            lease,
+            here,
         },
         following: Following {
             checkpoint,
@@ -339,28 +458,14 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         stage_seen.clone(),
         clock.as_clock(),
     );
-    let (serving, serving_seen) = watch::channel(false);
-    let following = follow_serving(stage_seen.clone(), serving);
-    let life = live(
-        deliveries,
-        addressee.clone(),
+    Ok(Prepared {
+        guard,
         stage,
+        stage_seen,
         clock,
         latest,
         token_file,
         nodes,
-    );
-    Ok(Started {
-        guard,
-        life: Box::pin(async move {
-            tokio::select! {
-                ended = life => ended,
-                never = following => match never {},
-            }
-        }),
-        stage: stage_seen,
-        addressee,
-        serving: serving_seen,
     })
 }
 
@@ -503,6 +608,45 @@ pub async fn live<S: Start>(
         }
     };
 
+    let clock_seen = clock.as_clock();
+    let stage_seen = stage.subscribe();
+    lead(
+        key,
+        stage,
+        clock_seen,
+        latest,
+        token_file,
+        start,
+        move |published| {
+            answer_held(
+                deliveries,
+                stage_seen,
+                held,
+                Admission {
+                    addressee,
+                    clock,
+                    floor,
+                    published,
+                },
+            )
+        },
+    )
+    .await
+}
+
+/// Życie strażnika z kluczem stanu `key`: lekki klient i odświeżanie z `start`, stan do `stage`,
+/// nagłówki do `latest`, token do `token_file`. `beside` biegnie obok do końca życia i dostaje migawki
+/// ledgera: w komórce odpowiada na dalsze dostawy sekretów. Kończy się tylko awarią.
+async fn lead<S: Start, B: Future<Output = Infallible>>(
+    key: StateKey,
+    stage: watch::Sender<Stage>,
+    clock: Clock,
+    latest: watch::Sender<Result<Header, String>>,
+    token_file: PathBuf,
+    start: S,
+    beside: impl FnOnce(watch::Receiver<Option<Published>>) -> B,
+) -> Ended {
+    let floor = start.floor();
     let mut gate = latest.subscribe();
     stage.send_replace(Stage::Starting {
         reason: "no trusted aura header yet".to_owned(),
@@ -511,20 +655,10 @@ pub async fn live<S: Start>(
         light,
         refresh,
         published,
-    } = start.start(key, clock.as_clock(), latest);
+    } = start.start(key, clock, latest);
     let mut light = light;
     let mut refresh = refresh;
-    let mut held = pin!(answer_held(
-        deliveries,
-        stage.subscribe(),
-        held,
-        Admission {
-            addressee,
-            clock,
-            floor: floor.clone(),
-            published: published.clone(),
-        },
-    ));
+    let mut beside = pin!(beside(published.clone()));
 
     let progress = pin!(async {
         // Do pierwszego zaufanego nagłówka powód daje lekki klient. Wysokości pilnuje próg
@@ -549,7 +683,7 @@ pub async fn live<S: Start>(
 
     let lasting = tokio::select! {
         never = progress => match never {},
-        never = &mut held => match never {},
+        never = &mut beside => match never {},
         ended = &mut light => match ended {
             Ok(error) => error,
             Err(reason) => return Ended::Light(reason),
@@ -558,7 +692,7 @@ pub async fn live<S: Start>(
     };
     refuse(&stage, lasting.to_string());
     tokio::select! {
-        never = &mut held => match never {},
+        never = &mut beside => match never {},
         reason = &mut refresh => Ended::Refresh(reason),
     }
 }
@@ -697,8 +831,6 @@ async fn write_token(token_file: &Path) -> Result<GuardToken, String> {
 /// zająć plik tymczasowy tokenu, a strażnik zapisuje token raz na życie (L6) i bez niego odmawia
 /// wszystkiego; katalog stanu trzyma za to dostawca (FW-305), a nie usługa, która czyta token.
 fn token_dir(token_file: &Path, state: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt as _;
-
     let dir = token_file
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
@@ -714,22 +846,7 @@ fn token_dir(token_file: &Path, state: &Path) -> Result<(), String> {
             state.display()
         ));
     }
-    let metadata =
-        std::fs::metadata(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    if metadata.uid() != rustix::process::geteuid().as_raw() {
-        return Err(format!(
-            "the directory {} of the token file belongs to another user than the guard",
-            dir.display()
-        ));
-    }
-    if metadata.mode() & 0o022 != 0 {
-        return Err(format!(
-            "others than the guard may write in the directory {} of the token file (mode {:o})",
-            dir.display(),
-            metadata.mode() & 0o777
-        ));
-    }
-    Ok(())
+    own_dir(&dir, "the token file", 0o022)
 }
 
 /// Usuwa token `token_file` poprzedniego procesu strażnika, zanim ten zacznie czekać na sekrety.
@@ -895,6 +1012,7 @@ mod tests {
     use tokio::sync::watch;
 
     use super::{Nodes, Start, forget_token, token_dir};
+    use crate::Here;
     use crate::clock::GuardClock;
     use crate::ledger::{AuraNode, Ledger as _, MirrorboardsNode, ProvenLedger, Serving};
     use crate::ratchet::Ratchet;
@@ -940,7 +1058,7 @@ mod tests {
             owner: Owner {
                 installation: "aura-test".to_owned(),
                 service_identity: "mania/echo".to_owned(),
-                lease,
+                here: Here::Lease(lease.to_string()),
             },
             following: Following {
                 checkpoint: Checkpoint {

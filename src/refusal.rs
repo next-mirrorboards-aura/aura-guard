@@ -32,6 +32,7 @@ pub fn error_code(reason: Reason) -> ErrorCode {
         Reason::PolicyUnavailable
         | Reason::OtherGuard
         | Reason::OtherLease
+        | Reason::OtherPlace
         | Reason::NoCatalogEntry
         | Reason::Unbound => ErrorCode::FailedPrecondition,
         Reason::Moved => ErrorCode::Aborted,

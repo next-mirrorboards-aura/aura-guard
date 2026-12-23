@@ -46,8 +46,10 @@ use aura_chain_sdk::mirrorlink::{self, Aged, CurrentRootError};
 
 use crate::clock::Clock;
 use crate::trust::{Header, Latest};
+use aura_chain_sdk::address::{self, Endpoint, Reach};
 use aura_chain_sdk::binding::{self, At, BindingError, Target};
 use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
+use aura_chain_sdk::resource::{self, Life, Resource, ResourceError};
 use aura_chain_sdk::{catalog, policy};
 use aura_policy::Policies;
 use buffa::Message;
@@ -58,6 +60,7 @@ use mirrorboards_chain_sdk::identity::{
     REVOKED_VALUE, STORE_KEY, identity_key, name_key, numbers_key, revocation_key,
 };
 use mirrorboards_chain_sdk::proof::{self, Proven};
+use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, watch};
@@ -430,6 +433,10 @@ fn elsewhere(bound: &Target, own: &Target) -> Option<&'static str> {
         (At::Place(bound), At::Place(own)) if bound.address != own.address => {
             return Some("address");
         }
+        // Koperty kluczy idą do klucza z wiązania, więc usługa kluczy ze starym kluczem już nie służy.
+        (At::Place(bound), At::Place(own)) if bound.sealing_key != own.sealing_key => {
+            return Some("sealing key");
+        }
         (At::Lease(_), At::Place(_)) => return Some("lease"),
         (At::Place(_), At::Lease(_)) => return Some("place"),
         (At::Lease(_), At::Lease(_)) | (At::Place(_), At::Place(_)) => {}
@@ -477,6 +484,9 @@ struct Current {
     last_root: Option<(String, u64)>,
     /// Korzeń z bramką do odczytów albo powód, dla którego go nie ma.
     snapshot: Result<Arc<Snapshot>, String>,
+    /// Licznik ostatniego wiązania usługi z tym strażnikiem i wysokość stanu aury, na której strażnik
+    /// zobaczył je pierwszy raz.
+    bound_since: Option<(u64, u64)>,
     /// Epoka bramki ostatniej migawki: rośnie przy każdej zmianie stanu bramki, także przy
     /// pierwszej migawce po okresie bez migawki.
     epoch: u64,
@@ -587,6 +597,8 @@ struct Snapshot {
 struct Anchor {
     /// Wysokość nagłówka aury, z którego jest korzeń.
     aura_height: u64,
+    /// Nagłówek aury: dowodzi wpisów, o które pyta sąsiad strażnika.
+    header: Header,
     /// Przypięty klient, z którego jest korzeń.
     client_id: String,
     /// Wysokość nagłówka Mirrorboards; dowody są z wysokości o jeden niższej.
@@ -597,6 +609,8 @@ struct Anchor {
     /// Koniec życia: wcześniejszy z czasów nagłówków aury i Mirrorboards + limit wieku.
     expires: Expiry,
     reads: Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>,
+    /// Zasoby aury przeczytane na nagłówku `header`.
+    resources: Mutex<HashMap<u64, Option<Arc<Resource>>>>,
 }
 
 impl Anchor {
@@ -647,6 +661,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 aura_height,
                 last_root: None,
                 snapshot: Err("no root from aura yet".to_owned()),
+                bound_since: None,
                 epoch: 0,
             }),
             content: Mutex::new(None),
@@ -849,6 +864,15 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 });
                 if changed {
                     current.epoch += 1;
+                }
+                match bound.ours() {
+                    None => current.bound_since = None,
+                    Some(sequence)
+                        if current.bound_since.is_none_or(|(seen, _)| seen != sequence) =>
+                    {
+                        current.bound_since = Some((sequence, anchor.state_height()));
+                    }
+                    Some(_) => {}
                 }
                 current.aura_height = aura_height;
                 current.last_root = Some((anchor.client_id.clone(), anchor.height));
@@ -1266,13 +1290,276 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
 
         Ok(Anchor {
             aura_height: header.height,
+            header: header.clone(),
             client_id,
             height: root.revision_height,
             time: root.timestamp,
             root: root.root,
             expires: Expiry::new(expires, now),
             reads: Mutex::new(HashMap::new()),
+            resources: Mutex::new(HashMap::new()),
         })
+    }
+}
+
+/// Stan aury, z którego jest odpowiedź dla sąsiada strażnika: nagłówek, który go dowodzi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seen {
+    /// Chain-id aury.
+    pub aura_chain_id: String,
+    /// Wysokość nagłówka.
+    pub height: u64,
+    /// Czas nagłówka w sekundach od epoki Unix.
+    pub time: u64,
+}
+
+/// Zasób na stanie [`Seen`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    /// Numer zasobu.
+    pub id: u64,
+    /// Wpis; `None`, gdy dowód dowodzi, że takiego zasobu nie ma.
+    pub resource: Option<Arc<Resource>>,
+    /// Życie zasobu z wpisu. `None` przy wpisie z innego łańcucha Mirrorboards albo klienta niż
+    /// dzisiejszy: nic nie mówi, dopóki właściciel go nie zapisze ponownie, więc danych nie wolno ani
+    /// używać, ani kasować.
+    pub life: Option<Life>,
+    /// Czy wpis wskazuje usługę za tym strażnikiem.
+    pub here: bool,
+}
+
+/// O którą usługę pyta sąsiad strażnika.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sought {
+    /// Numer tożsamości.
+    Number(u64),
+    /// Pełna nazwa tożsamości.
+    Name(String),
+}
+
+/// Wspólna usługa, która działa, na stanie `seen`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Located {
+    /// Stan, z którego jest odpowiedź.
+    pub seen: Seen,
+    /// Numer tożsamości usługi.
+    pub number: u64,
+    /// Jej pełna nazwa.
+    pub name: String,
+    /// Typ usługi z jej wpisu.
+    pub r#type: String,
+    /// Miejsce, `provider/nazwa`.
+    pub place: String,
+    /// Adres strażnika usługi.
+    pub address: Endpoint,
+    /// Licznik wiązania.
+    pub sequence: u64,
+    /// Wysokość stanu aury, od której ten strażnik widzi obecne wiązanie własnej usługi.
+    pub bound_since: u64,
+}
+
+/// Czemu strażnik nie poda miejsca usługi.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotLocated {
+    /// Stanu nie da się teraz przeczytać.
+    #[error(transparent)]
+    Ledger(#[from] LedgerError),
+    /// W tej aurze nie ma takiej usługi.
+    #[error("no such service in this aura")]
+    Unknown,
+    /// Usługi nic nie obsługuje pod adresem, na który strażnik może wskazać.
+    #[error("nothing serves the service: {0}")]
+    NotServing(String),
+    /// Usługa za tym strażnikiem sama nie działa, więc nie ma w czyim imieniu wołać.
+    #[error("the service behind this guard is not bound to it")]
+    Unbound,
+}
+
+/// Najwięcej zasobów w jednym pytaniu.
+pub const RESOURCES_PER_QUESTION: usize = 100;
+
+/// Odczyty aury dla tego, kto stoi obok strażnika ([`crate::local`]): każdy z jednej żywej migawki.
+impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
+    /// Zasoby o numerach `ids` w ich kolejności, wszystkie z jednego stanu. Jeden nieudany odczyt to
+    /// błąd całej odpowiedzi.
+    pub async fn resources(
+        self: Arc<Self>,
+        ids: &[u64],
+    ) -> Result<(Seen, Vec<Found>), LedgerError> {
+        let snapshot = self.snapshot()?;
+        let seen = self.seen(&snapshot.anchor)?;
+        let mut reading = tokio::task::JoinSet::new();
+        for (index, id) in ids.iter().copied().enumerate() {
+            let (ledger, anchor) = (Arc::clone(&self), Arc::clone(&snapshot.anchor));
+            reading.spawn(async move { (index, ledger.resource(&anchor, id).await) });
+        }
+        let mut entries = vec![None; ids.len()];
+        while let Some(read) = reading.join_next().await {
+            let (index, read) = read.map_err(|_| error("the read of a resource stopped"))?;
+            entries[index] = read?;
+        }
+        // Odczyty trwały: migawka mogła w tym czasie przestać żyć albo spaść poniżej progu.
+        self.still(&snapshot.anchor)?;
+        let found = ids
+            .iter()
+            .zip(entries)
+            .map(|(&id, entry)| {
+                let here = entry
+                    .as_ref()
+                    .is_some_and(|entry| Some(entry.entry().service) == snapshot.service);
+                let life = entry.as_ref().and_then(|entry| {
+                    entry
+                        .life(&self.chain_id, &snapshot.anchor.client_id, seen.time)
+                        .ok()
+                });
+                Found {
+                    id,
+                    resource: entry,
+                    life,
+                    here,
+                }
+            })
+            .collect();
+        Ok((seen, found))
+    }
+
+    /// Miejsce, w którym teraz działa wspólna usługa `sought` w aurze strażnika: tożsamość z korzenia
+    /// Mirrorboards i wiązanie z jej bieżącego klucza, oba z jednej migawki.
+    pub async fn locate(&self, sought: &Sought) -> Result<Located, NotLocated> {
+        let snapshot = self.snapshot()?;
+        let anchor = &snapshot.anchor;
+        let seen = self.seen(anchor)?;
+        let bound_since = {
+            let current = self.current.lock().expect("the root lock is not poisoned");
+            current.bound_since.ok_or(NotLocated::Unbound)?.1
+        };
+        let reader = Reader {
+            anchor: Arc::clone(anchor),
+            mirrorboards: Arc::clone(&self.mirrorboards),
+            clock: Arc::clone(&self.clock),
+        };
+        let identity = match sought {
+            Sought::Number(number) => reader.identity_by_number(*number).await?,
+            Sought::Name(name) => reader.identity(name).await?,
+        }
+        .ok_or(NotLocated::Unknown)?;
+        let public = match identity
+            .service
+            .as_option()
+            .and_then(|service| service.entry.as_ref())
+        {
+            Some(Entry::Public(public)) if public.installation == self.installation => public,
+            Some(Entry::Public(_) | Entry::Sealed(_)) | None => return Err(NotLocated::Unknown),
+        };
+        let not_serving = |why: &str| NotLocated::NotServing(why.to_owned());
+        let height = below(&anchor.header)?;
+        let number = identity.number;
+        let proven = self
+            .aura
+            .proven(catalog::STORE_KEY, &binding::key(number), height)
+            .await?;
+        let app_hash = anchor.header.app_hash.clone();
+        let binding =
+            tokio::task::spawn_blocking(move || binding::proven(&app_hash, number, &proven))
+                .await
+                .map_err(|_| error("the check of a proof stopped"))?;
+        let binding = match binding {
+            Ok(binding) => binding.ok_or_else(|| not_serving("it was never bound"))?,
+            Err(BindingError::Proof(invalid)) => {
+                return Err(error(format!(
+                    "the aura node gave an invalid proof of the binding: {invalid}"
+                ))
+                .into());
+            }
+            Err(BindingError::Undecodable) => {
+                return Err(not_serving("its binding cannot be read"));
+            }
+        };
+        let serving = binding
+            .serving(&self.chain_id, &identity.key)
+            .map_err(|why| not_serving(&why.to_string()))?;
+        let At::Place(placed) = &serving.target().at else {
+            return Err(not_serving(
+                "it runs on a lease, and a guard leads no calls there yet",
+            ));
+        };
+        address::check_host(placed.address.host(), Reach::of(&self.installation))
+            .map_err(|refused| not_serving(&refused.to_string()))?;
+        self.still(anchor)?;
+        Ok(Located {
+            seen,
+            number,
+            name: identity.name,
+            r#type: public.r#type.clone(),
+            place: placed.place.to_string(),
+            address: placed.address.clone(),
+            sequence: serving.sequence(),
+            bound_since,
+        })
+    }
+
+    /// Zasób `id` na nagłówku migawki `anchor`, z dowodem.
+    async fn resource(
+        &self,
+        anchor: &Anchor,
+        id: u64,
+    ) -> Result<Option<Arc<Resource>>, LedgerError> {
+        let known = |reads: &Mutex<HashMap<_, Option<Arc<Resource>>>>| {
+            let reads = reads.lock().expect("the resources lock is not poisoned");
+            reads.get(&id).cloned()
+        };
+        if let Some(read) = known(&anchor.resources) {
+            return Ok(read);
+        }
+        let height = below(&anchor.header)?;
+        let proven = self
+            .aura
+            .proven(resource::STORE_KEY, &resource::key(id), height)
+            .await?;
+        let app_hash = anchor.header.app_hash.clone();
+        let read = tokio::task::spawn_blocking(move || resource::proven(&app_hash, id, &proven))
+            .await
+            .map_err(|_| error("the check of a proof stopped"))?
+            .map_err(|failure| match failure {
+                ResourceError::Proof(invalid) => {
+                    tracing::warn!(%invalid, height, "the aura node gave a resource its proof does not prove");
+                    error(format!(
+                        "the aura node gave an invalid proof of a resource: {invalid}"
+                    ))
+                }
+                ResourceError::Undecodable => error(failure.to_string()),
+            })?
+            .map(Arc::new);
+        let mut reads = anchor
+            .resources
+            .lock()
+            .expect("the resources lock is not poisoned");
+        if reads.len() < READS_PER_ROOT {
+            reads.insert(id, read.clone());
+        }
+        Ok(read)
+    }
+
+    /// Stan aury z nagłówka migawki.
+    fn seen(&self, anchor: &Anchor) -> Result<Seen, LedgerError> {
+        Ok(Seen {
+            aura_chain_id: self.installation.clone(),
+            height: anchor.aura_height,
+            // W dół: moment w tej samej sekundzie, w której jest `delete_from`, jeszcze go nie minął.
+            time: u64::try_from(anchor.header.time.div_euclid(1_000_000_000))
+                .map_err(|_| error("an aura header from before 1970"))?,
+        })
+    }
+
+    /// Błąd, gdy migawka `anchor` już nie żyje według [`liveness`].
+    fn still(&self, anchor: &Anchor) -> Result<(), LedgerError> {
+        liveness(
+            &anchor.expires,
+            anchor.state_height(),
+            self.floor.height(),
+            self.now(),
+        )
+        .map_err(|stale| error(stale.to_string()))
     }
 }
 

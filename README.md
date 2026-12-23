@@ -119,14 +119,15 @@ klienta: strażnik odmawia odtąd każdego wywołania (`not_serving`) z poleceni
 powyżej ostatniego nagłówka ([Życie strażnika](#życie-strażnika)).
 
 **Stan zaufania** `trust.state` w katalogu stanu (FW-302): etykieta wersji
-`aura-guard trust state v3\0`, tag HMAC-SHA256 kluczem stanu nad etykietą
-i stanem, potem stan w JSON: instalacja, usługa, najem, punkt z koperty, od którego strażnik zszedł, ostatni
+`aura-guard trust state v4\0`, tag HMAC-SHA256 kluczem stanu nad etykietą
+i stanem, potem stan w JSON: instalacja, usługa, najem albo miejsce, punkt z koperty, od którego strażnik zszedł, ostatni
 zapisany zaufany blok (nagłówek, commit, zbiór walidatorów i zbiór następny) i dowód parametrów
 staking na wysokości o jeden niższej. Przed sprawdzeniem tagu strażnik niczego z pliku nie czyta.
 Plik bez ważnego tagu (inny klucz, inna wersja formatu, cudza treść, plik dłuższy niż limit)
 strażnik pomija z błędem w dzienniku i wchodzi od punktu; stan innej instalacji pomija
-z ostrzeżeniem. Pod tagiem (format v3) leży, czyj to stan: instalacja, usługa i najem komórki
-(`AURA_CELL_LEASE`); stan strażnika innej usługi albo innego najmu z tym samym kluczem strażnik
+z ostrzeżeniem. Pod tagiem (format v4) leży, czyj to stan: instalacja, usługa i najem komórki
+(`AURA_CELL_LEASE`) albo miejsce wspólnej usługi (`AURA_SHARED_PLACE`); stan strażnika innej usługi
+albo innego miejsca z tym samym kluczem strażnik
 pomija z błędem i wchodzi od punktu. Zapis jest atomowy, co 64 bloki i przy każdej zmianie zbioru walidatorów;
 błąd zapisu i stan dłuższy, niż strażnik by otworzył (limit liczony z 10 000 walidatorów), to
 tylko ostrzeżenie. Zapisany stan starszy niż połowa okresu zaufania daje ostrzeżenie: restart po
@@ -195,7 +196,8 @@ Obok bramki każda migawka niesie wiązanie usługi z najmem (FW-316, K18.6): wp
 co przypięcie, sprawdzony bieżącym kluczem tożsamości usługi i łańcuchem Mirrorboards strażnika
 z tego samego korzenia (`Binding::serving`). Wiązanie wskazuje tego strażnika (`Bound::Ours`),
 gdy ma jego najem (`AURA_CELL_LEASE`), jego usługę manifestu (`AURA_CELL_MANIFEST_SERVICE`) i skrót
-jego konfiguracji; każde inne (inny najem, usługa manifestu albo konfiguracja, odwołanie, inny
+jego konfiguracji, a u strażnika wspólnej usługi jego miejsce, adres, klucz pieczętowania i skrót;
+każde inne (inny najem, usługa manifestu albo konfiguracja, odwołanie, inny
 klucz, inny łańcuch, brak wiązania, wpis nieczytelny) to fakt, który działa od razu. Błąd węzła
 albo dowodu wiązania to błąd odświeżenia, jak przy bramce. Bez tożsamości usługi strażnik wiązania
 nie ocenia, a dawne wiązanie nie obowiązuje. Zmiana wiązania podnosi epokę bramki.
@@ -360,7 +362,7 @@ protokole, bez podpisu i bez przydziałów: chain-id aury i Mirrorboards, wysoko
 ma bieżący korzeń, wysokość stanu Mirrorboards, który tym korzeniem czyta, i czas nagłówka tego
 korzenia. To jawne wysokości bez treści stanu, z pamięci strażnika: pytanie nie idzie do węzłów.
 Od K18.7 (§3) widok podaje też usługę (numer tożsamości z wpisu o nazwie z koperty, przeczytany
-z dowodem na tym korzeniu, i jej nazwę), najem (`AURA_CELL_LEASE`), licznik wiązania, według
+z dowodem na tym korzeniu, i jej nazwę), najem (`AURA_CELL_LEASE`) albo miejsce (`AURA_SHARED_PLACE`), licznik wiązania, według
 którego strażnik obsługuje, licznik przypięcia gotowej bramki polityki z `policy_ready` (gotowa
 bramka; odpięcie z dowodem, bo wpis zostaje z `policy` 0, wtedy licznik odpięcia; albo dowód, że
 wpisu nigdy nie było, wtedy licznik 0) i `service_listens`: czy program pod
@@ -389,9 +391,9 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
 2. Nagłówki `Aura-Delegation` i `Aura-Signature`: po jednym, base64 standardowy z dopełnieniem,
    w postaci kanonicznej (`mirrorboards_chain_sdk::call`).
 3. Treść podpisu bez łańcucha i bez kryptografii (`call::screen`, treść
-   `mirrorboards/identity/call/v3`): chain-id, cel równy tożsamości usługi strażnika
+   `mirrorboards/identity/call/v4`): chain-id, cel równy tożsamości usługi strażnika
    (`AURA_GUARD_SERVICE_IDENTITY`), najem komórki (`AURA_CELL_LEASE`; inny to `other_lease`,
-   sprawdzany przed instancją, K18.7 §5), typ usługi, wersja katalogu
+   sprawdzany przed instancją, K18.7 §5) albo miejsce wspólnej usługi (inne to `other_place`), typ usługi, wersja katalogu
    i instancja tego uruchomienia strażnika (inna to `other_guard` z nagłówkiem
    `aura-catalog-version`), metoda ze ścieżki, SHA-256 delegacji z nagłówka, czas od 60 s wstecz
    do 5 s naprzód (`time_outside_window` z czasem strażnika w ms w nagłówku `aura-guard-time`).
@@ -529,7 +531,7 @@ z żądania.
 | `delegation_invalid`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_revoked` | `unauthenticated` |
 | `identity_unknown`, `signature_invalid`, `time_outside_window`, `nonce_used` | `unauthenticated` |
 | `target_unknown`, `target_not_here`, `policy_denied` | `permission_denied` |
-| `policy_unavailable`, `other_guard`, `other_lease`, `no_catalog_entry`, `unbound` | `failed_precondition` |
+| `policy_unavailable`, `other_guard`, `other_lease`, `other_place`, `no_catalog_entry`, `unbound` | `failed_precondition` |
 | `moved` | `aborted` |
 | `service_not_here`, `request_not_supported` | `unimplemented` |
 | `body_too_large`, `nonce_memory_full`, `calls_exhausted`, `bodies_exhausted`, `answer_too_large` | `resource_exhausted` |
@@ -575,7 +577,7 @@ poprawka: jedna wartość ma jeden skrót konfiguracji. Test
 | `AURA_GUARD_SERVICE_IDENTITY` | pełna nazwa tożsamości usługi, np. `mania/echo`: jedyny cel, który strażnik przyjmuje |
 | `AURA_GUARD_STATE` | trwały katalog stanu strażnika, który musi istnieć: zapadka `ratchet.json` i stan zaufania `trust.state`; bez niego strażnik nie wstaje |
 | `AURA_GUARD_SENDER` | klucz podpisu jedynego nadawcy sekretów (Ed25519, 64 małe cyfry szesnastkowe, punkt w jedynym zapisie spoza małego podgrupowania); w skrócie konfiguracji, więc podmieniony klucz nie otworzy pakietu uczciwego nadawcy |
-| `AURA_GUARD_EPOCH` | epoka klucza pakietów sekretów (FW-208), którą komórka przyjmuje |
+| `AURA_GUARD_EPOCH` | epoka klucza pakietów sekretów (FW-208), którą komórka przyjmuje; jak nadawca, wymagana w komórce, a odmawiana we wspólnej usłudze |
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
 | `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury w tle i odświeżeń lekkiego klienta; domyślnie `3s` |
 | `AURA_GUARD_LIGHT_TIMEOUT` | termin jednej aktualizacji lekkiego klienta z bisekcją; domyślnie `30s` |
@@ -600,12 +602,37 @@ w zmiennej z jego przedrostkiem; pozostałych zmiennych procesu nie czyta.
 Sondę zdrowia `grpc.health.v1.Health` strażnik obsługuje bez podpisu od startu; mówi `SERVING`
 tylko w stanie `Serving`, a od zamykania `NOT_SERVING` (`korea::server::Server::ready_when`).
 
-Strażnika uruchamia `aura-cell` w komórce (S4), także na localnecie; `aura-guard` to sama
-biblioteka, bez własnej binarki.
+Strażnika usługi na najmie uruchamia `aura-cell` w komórce (S4), także na localnecie.
+
+### Wspólna usługa
+
+Usługę, którą provider prowadzi dla wielu organizacji poza najmem (AF-Q313), prowadzi ten sam strażnik
+w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
+
+- Miejsce i adres są w kopercie `aura_shared` i muszą być te same co w wiązaniu usługi. Skrót
+  konfiguracji ich nie obejmuje.
+- Klucz stanu jest w pliku, który daje provider. Strażnik nie bierze pakietów, więc
+  `AURA_GUARD_SENDER` i `AURA_GUARD_EPOCH` to odmowa startu. Dlatego działa tylko na `aura-localnet`:
+  gdzie indziej klucz da usługa kluczy.
+- Serwer usługi pyta strażnika o aurę na gnieździe uniksowym (`aura.guard.v1.Ledger`): `Resources`
+  daje do 100 wpisów zasobów z jednego stanu z ich życiem, a `Locate` miejsce innej wspólnej usługi.
+  Gniazdo leży w katalogu, do którego wchodzi tylko użytkownik strażnika, więc serwer działa jako ten
+  sam użytkownik. Bez żywego stanu odpowiedź to `unavailable`, nigdy stary stan.
+
+| Zmienna | Znaczenie |
+|---|---|
+| `AURA_SHARED_PLACE` | miejsce usługi, `provider/nazwa` |
+| `AURA_SHARED_ADDRESS` | adres `host:port`, pod którym łączą się dzwoniący |
+| `AURA_SHARED_SEALING_KEY` | klucz pieczętowania z wiązania usługi kluczy, 64 małe cyfry szesnastkowe; inna usługa go nie podaje |
+| `AURA_SHARED_STATE_KEY_FILE` | plik klucza stanu: 32 bajty, zwykły plik użytkownika strażnika, bez praw dla innych |
+| `AURA_SHARED_LEDGER_SOCKET` | ścieżka gniazda odczytu aury, w katalogu 0700 użytkownika strażnika |
 
 ## Układ
 
 - `src/life.rs`: życie strażnika: dostawa sekretów, start, token i stany (`Stage` w `src/stage.rs`).
+- `src/at.rs`: gdzie działa strażnik: najem albo miejsce.
+- `src/shared.rs`, `src/bin/aura-guard-shared.rs`: proces strażnika wspólnej usługi.
+- `src/local.rs`: gniazdo odczytu aury (`Resources`, `Locate`) na migawkach z `src/ledger.rs`.
 - `src/clock.rs`: zegar strażnika z dolną granicą od przyjęcia sekretów.
 - `src/config.rs`: koperty strażnika, punkt kontrolny, limity i odmowa nieznanych zmiennych.
 - `src/quota.rs`: przydziały w locie (wywołania i bajty ciał) na tożsamość i dla strażnika.

@@ -34,13 +34,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::comet::{CometError, Fetch, Source};
 use aura_chain_sdk::light::{
     self, Checkpoint, LightError, MAX_VALIDATORS, STAKING_PARAMS_KEY, STAKING_STORE, TrustPeriod,
     Trusted, UnbondingError,
 };
 use connectrpc::client::{Http2Connection, SharedHttp2Connection};
+use mirrorboards_chain_sdk::at::At;
 use mirrorboards_chain_sdk::proof::{Op, Proven};
 use serde::{Deserialize, Serialize};
 use tendermint::Time;
@@ -48,6 +48,7 @@ use tendermint_light_client_verifier::types::LightBlock;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::Here;
 use crate::clock::Clock;
 use crate::state::{StateDir, StateError, StateKey, TAG_BYTES};
 
@@ -56,10 +57,10 @@ pub const TRUST_FILE: &str = "trust.state";
 
 /// Początek pliku stanu zaufania i zarazem początek treści pod tagiem: wersja formatu. Plik
 /// innej wersji nie ma ważnego tagu, więc strażnik go pomija.
-pub const TRUST_LABEL: &[u8] = b"aura-guard trust state v3\0";
+pub const TRUST_LABEL: &[u8] = b"aura-guard trust state v4\0";
 
-/// Strażnik, do którego należy stan zaufania: instalacja (chain-id aury), usługa i najem komórki.
-/// Wszystkie trzy leżą pod tagiem pliku, więc stan strażnika jednej usługi albo jednego najmu nie
+/// Strażnik, do którego należy stan zaufania: instalacja (chain-id aury), usługa i miejsce strażnika.
+/// Wszystkie trzy leżą pod tagiem pliku, więc stan strażnika jednej usługi albo jednego miejsca nie
 /// przejdzie za stan innego z tym samym kluczem stanu (L3 przeglądu planu K17 S3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
@@ -67,8 +68,8 @@ pub struct Owner {
     pub installation: String,
     /// Pełna nazwa tożsamości usługi za strażnikiem.
     pub service_identity: String,
-    /// Najem komórki strażnika.
-    pub lease: Lease,
+    /// Gdzie działa strażnik.
+    pub here: Here,
 }
 
 /// Najwięcej bajtów jednego walidatora w JSON zbioru zapisanego bloku: adres, klucz z typem, moc
@@ -216,7 +217,7 @@ struct Accepted {
 }
 
 /// Stan zaufania pod tagiem pliku [`TRUST_FILE`]: strażnik, do którego należy ([`Owner`];
-/// najem tekstem `owner/dseq/gseq/oseq/provider`), punkt z koperty, od którego strażnik zszedł,
+/// z `lease` i `place` wypełnione jest dokładnie jedno), punkt z koperty, od którego strażnik zszedł,
 /// i ostatni zapisany zaufany blok z dowodem parametrów staking na wysokości o jeden niższej.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -224,6 +225,7 @@ struct Saved {
     installation: String,
     service_identity: String,
     lease: String,
+    place: String,
     checkpoint: Point,
     block: LightBlock,
     params: SavedProof,
@@ -728,10 +730,11 @@ impl<F: Fetch, P: Params> Follower<F, P> {
             );
             return Ok(None);
         }
-        if saved.lease != self.owner.lease.to_string() {
+        if At::of(&saved.lease, &saved.place) != Some(self.owner.here.at()) {
             tracing::error!(
-                saved = saved.lease,
-                "the trust state is of the guard of another lease; the guard enters at its checkpoint"
+                lease = saved.lease,
+                place = saved.place,
+                "the trust state is of a guard that runs elsewhere; the guard enters at its checkpoint"
             );
             return Ok(None);
         }
@@ -761,10 +764,12 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         {
             return saved;
         }
+        let (lease, place) = self.owner.here.at().fields();
         let state = Saved {
             installation: self.owner.installation.clone(),
             service_identity: self.owner.service_identity.clone(),
-            lease: self.owner.lease.to_string(),
+            lease: lease.to_owned(),
+            place: place.to_owned(),
             checkpoint: Point::of(&self.following.checkpoint),
             block: accepted.trusted.block().clone(),
             params: SavedProof::from(&accepted.params),
@@ -960,6 +965,8 @@ mod tests {
                 u32::MAX,
                 "a".repeat(255)
             ),
+            // Miejsce jest krótsze od najmu, a wypełnione jest tylko jedno z nich.
+            place: String::new(),
             checkpoint: Point {
                 height: i64::MAX as u64,
                 hash: [0xff; 32],

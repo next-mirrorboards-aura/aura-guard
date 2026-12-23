@@ -33,7 +33,7 @@ use crate::registry::Registry;
 use crate::response::{self, Held};
 use crate::stage::Stage;
 use crate::{
-    ENVELOPE, MAX_BODY_BYTES, MAX_MESSAGE_BYTES, SERVICE_STREAM_WINDOW, Settings,
+    ENVELOPE, Here, MAX_BODY_BYTES, MAX_MESSAGE_BYTES, SERVICE_STREAM_WINDOW, Settings,
     service_connection_window,
 };
 
@@ -149,7 +149,7 @@ impl<L: Ledger> Guard<L> {
             stage: stage.clone(),
             catalog_version: settings.catalog_version,
             service_name: settings.service_identity.clone(),
-            lease: settings.lease.clone(),
+            here: settings.here.clone(),
             listens,
         })))
         .with_compression(connectrpc::CompressionRegistry::new())
@@ -243,7 +243,7 @@ where
 
 /// Widok strażnika dla `aura.guard.v1.Guard`: odpowiada zawsze, gdy strażnik ma żywy korzeń,
 /// w każdym stanie (także bez wiązania, [`Stage::Unbound`]); bez korzenia `unavailable` z powodem
-/// (K18.7 §3, kontrakt `ViewResponse`). Podaje usługę, najem, przypięcie bramki i to, czy program
+/// (K18.7 §3, kontrakt `ViewResponse`). Podaje usługę, jej miejsce, przypięcie bramki i to, czy program
 /// słucha; instancję i licznik wiązania tylko w [`Stage::Serving`], poza nim pustą instancję
 /// i licznik 0. Widok nie jest uwierzytelniony: dzwoniący bierze z niego tylko to, na co czeka.
 struct View<L> {
@@ -253,8 +253,8 @@ struct View<L> {
     catalog_version: u64,
     /// Pełna nazwa tożsamości usługi z koperty.
     service_name: String,
-    /// Najem komórki w jedynej formie (`AURA_CELL_LEASE`).
-    lease: String,
+    /// Gdzie działa strażnik.
+    here: Here,
     /// Wynik ostatniej próby połączenia z programem ([`crate::listens::follow`]).
     listens: tokio::sync::watch::Receiver<bool>,
 }
@@ -279,6 +279,7 @@ impl<L: Ledger> GuardService for View<L> {
             } if standing.ours == Some(*sequence) => (instance.to_vec(), *sequence),
             _ => (Vec::new(), 0),
         };
+        let (lease, place) = self.here.at().fields();
         Ok(ViewResponse {
             installation: standing.installation,
             aura_height: standing.aura_height,
@@ -289,7 +290,8 @@ impl<L: Ledger> GuardService for View<L> {
             guard_instance: instance,
             service: standing.service,
             service_name: self.service_name.clone(),
-            lease: self.lease.clone(),
+            lease: lease.to_owned(),
+            place: place.to_owned(),
             binding_sequence,
             pin_sequence: standing.pin_sequence,
             service_listens: *self.listens.borrow(),

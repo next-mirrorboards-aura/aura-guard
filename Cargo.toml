@@ -12,7 +12,7 @@ aura-policy = { workspace = true }
 buffa = { workspace = true }
 buffa-types = { workspace = true }
 bytes = { workspace = true }
-connectrpc = { workspace = true, features = ["client"] }
+connectrpc = { workspace = true, features = ["client", "server"] }
 getrandom = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
@@ -42,7 +42,7 @@ futures = { workspace = true }
 http-body-util = { workspace = true, features = ["channel"] }
 k256 = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "test-util", "time"] }
 tendermint-testgen = { workspace = true }
 tracing-subscriber = { workspace = true }
 xboards-echo-api = { workspace = true }

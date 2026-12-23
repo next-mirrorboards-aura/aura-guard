@@ -5,6 +5,7 @@ mod common;
 
 use aura_chain_sdk::proto::aura::guard::v1::{GuardClient, ViewRequest};
 use aura_guard::ledger::Standing;
+use aura_guard::{Here, Settings};
 use bytes::Bytes;
 use common::*;
 use connectrpc::client::{ClientConfig, Http2Connection, HttpClient, full_body};
@@ -2461,19 +2462,19 @@ async fn a_call_signed_for_another_lease_is_refused_before_the_chain() {
     let (chain, echo, guard) = pair().await;
     let delegation = delegation();
     let header = ("aura-delegation", call::encode_header(&delegation));
-    let other = LEASE.replace("/1/1/1/", "/2/1/1/");
+    let other = Here::Lease(LEASE.replace("/1/1/1/", "/2/1/1/"));
     for signature in [
         Signature {
-            lease: other.clone(),
+            here: other.clone(),
             ..Signature::new()
         },
         Signature {
-            lease: other.clone(),
+            here: other.clone(),
             instance: [0; call::INSTANCE_LENGTH],
             ..Signature::new()
         },
         Signature {
-            lease: other.clone(),
+            here: other.clone(),
             catalog_version: CATALOG_VERSION + 1,
             ..Signature::new()
         },
@@ -2492,6 +2493,21 @@ async fn a_call_signed_for_another_lease_is_refused_before_the_chain() {
         assert_eq!(message, "other_lease: the call is signed for another lease");
         assert!(!message.contains("akash"), "{message}");
     }
+    // Podpis dla wspólnej usługi nie wejdzie do komórki: miejsca poza najmem ona nie ma.
+    let place = Signature {
+        here: Here::Place(PLACE.to_owned()),
+        ..Signature::new()
+    };
+    let answer = say_raw(
+        &guard,
+        BODY,
+        &[
+            header,
+            ("aura-signature", place.header(SAY, &delegation, BODY)),
+        ],
+    )
+    .await;
+    refused(&answer, "failed_precondition", "other_lease");
     assert_eq!(chain.queries(), 0);
     // Ten sam najem przechodzi.
     let answer = say_raw(&guard, BODY, &signed(BODY)).await;
@@ -2566,4 +2582,101 @@ async fn asking_for_the_view_opens_no_connection_to_the_program() {
 
     guarding.stop().await;
     counting.abort();
+}
+
+/// Miejsce wspólnej usługi w testach.
+const PLACE: &str = "akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f/echo";
+
+/// Strażnik wspólnej usługi przyjmuje tylko podpis dla swojego miejsca, a inne (także każdy najem)
+/// odrzuca przed łańcuchem odmową `other_place`. Widok podaje miejsce zamiast najmu.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_guard_takes_calls_for_its_place_only() {
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let here = Here::Place(PLACE.to_owned());
+    let guard = guard(
+        Settings {
+            here: here.clone(),
+            ..settings()
+        },
+        chain.clone(),
+        echo.uri(),
+    )
+    .await;
+    let delegation = delegation();
+    let say = async |here: Here| {
+        let signature = Signature {
+            here,
+            ..Signature::new()
+        };
+        say_raw(
+            &guard,
+            BODY,
+            &[
+                ("aura-delegation", call::encode_header(&delegation)),
+                ("aura-signature", signature.header(SAY, &delegation, BODY)),
+            ],
+        )
+        .await
+    };
+    for other in [
+        Here::Place(PLACE.replace("/echo", "/other")),
+        Here::Lease(LEASE.to_owned()),
+    ] {
+        let answer = say(other).await;
+        refused(&answer, "failed_precondition", "other_place");
+        assert_eq!(
+            answer.connect_error().1,
+            "other_place: the call is signed for another place"
+        );
+    }
+    assert_eq!(chain.queries(), 0);
+    assert_eq!(say(here).await.status, http::StatusCode::OK);
+
+    chain.stand(Standing {
+        installation: INSTALLATION.to_owned(),
+        aura_height: 41,
+        chain_id: CHAIN_ID.to_owned(),
+        mirrorboards_height: 17,
+        mirrorboards_time: 1,
+        service: 2,
+        pin_sequence: 0,
+        policy_ready: true,
+        ours: Some(1),
+    });
+    let view = GuardClient::new(
+        HttpClient::plaintext(),
+        ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
+    )
+    .view(ViewRequest::default())
+    .await
+    .unwrap()
+    .into_owned();
+    assert_eq!((view.lease.as_str(), view.place.as_str()), ("", PLACE));
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
+/// Dzwoniący z przestrzeni `mania` ma swój numer, nie numer organizacji: ona jest właścicielem jej
+/// zasobów, on nie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_in_a_namespace_comes_with_its_own_number() {
+    let service = headers_service().await;
+    let guarding = guard(settings(), FakeChain::new(), service.uri()).await;
+    let now = now_ms() as i64 / 1000;
+    let delegation = delegation_of(2, &[0x55; 32], now - 3600, now + 3600);
+    let answer = say_raw(&guarding, BODY, &signed_with(&delegation, BODY)).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    let seen = String::from_utf8(answer.body.to_vec()).unwrap();
+    for line in [
+        "aura-caller-identity: mania/echo",
+        "aura-caller-number: 2",
+        "aura-caller-namespace: mania",
+    ] {
+        assert!(seen.lines().any(|seen| seen == line), "{line} in {seen}");
+    }
+
+    guarding.stop().await;
+    service.stop().await;
 }

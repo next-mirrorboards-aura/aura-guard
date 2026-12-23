@@ -11,7 +11,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use aura_chain_sdk::binding::ManifestService;
+use aura_chain_sdk::address::{Endpoint, LOCALNET, Reach};
+use aura_chain_sdk::binding::{ManifestService, Place, Placed, SealingKey};
 use aura_chain_sdk::cell::guard_config::{GUARD_CONFIG_PREFIXES, GuardConfig};
 use aura_chain_sdk::cell::guard_envelope::{self, DEFAULT_CALLS_PER_IDENTITY, DEFAULT_MAX_CALLS};
 use aura_chain_sdk::cell::lease::Lease;
@@ -21,39 +22,45 @@ use korea::caller::CallerEnvelope;
 use korea::envelope::{Envelope, NonZeroDuration, Variables};
 use korea::server::ServerEnvelope;
 
-/// Konfiguracja strażnika, sprawdzona w całości.
+/// Konfiguracja, którą ma każdy strażnik, sprawdzona w całości.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Config {
+pub struct Common {
     /// Koperta strażnika.
     pub guard: GuardEnvelope,
     /// Punkt kontrolny instalacji z koperty.
     pub checkpoint: Checkpoint,
     /// Plik tokenu strażnika, który czyta usługa za nim.
     pub token_file: PathBuf,
-    /// Najem komórki strażnika.
-    pub lease: Lease,
-    /// Usługa manifestu najmu, w której żyje komórka strażnika.
-    pub manifest_service: ManifestService,
-    /// Jedyny nadawca sekretów, którego pakiet komórka przyjmuje.
-    pub sender: SenderKey,
     /// Skrót programu i jego ustawień z koperty (K18.7 §2).
     pub workload_digest: [u8; 32],
     /// Skrót jawnej konfiguracji strażnika (FW-306): podane zmienne kopert strażnika.
     pub config_hash: [u8; 32],
 }
 
-impl Config {
-    /// Konfiguracja ze zmiennych `variables`: koperty `aura_guard` i `korea_caller` i punkt
-    /// kontrolny. Odmawia, gdy którakolwiek z kopert strażnika ma zmienną, której nie zna, i gdy
-    /// wartość koperty `aura_guard` nie ma swojego jedynego zapisu ([`read_guard`]); z koperty `korea_server` strażnik przyjmuje tylko adres nasłuchu (od aura-cell),
-    /// a reszta jego ustawień serwera to wartości domyślne korea w mierzonym obrazie: najemca
-    /// nie steruje serwerem strażnika, a jego własne `KOREA_SERVER_*` nie są dwuznaczne
-    /// (K17 S6, Q-S6-1).
-    pub fn read(variables: &Variables) -> Result<Self, String> {
+/// Konfiguracja strażnika komórki, sprawdzona w całości.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// To, co ma każdy strażnik.
+    pub common: Common,
+    /// Najem komórki strażnika.
+    pub lease: Lease,
+    /// Usługa manifestu najmu, w której żyje komórka strażnika.
+    pub manifest_service: ManifestService,
+    /// Jedyny nadawca sekretów, którego pakiet komórka przyjmuje.
+    pub sender: SenderKey,
+    /// Epoka klucza pakietów sekretów, którą komórka przyjmuje.
+    pub epoch: u64,
+}
+
+impl Common {
+    /// Koperty `aura_guard` i `korea_caller` ze zmiennych `variables` i punkt kontrolny. Odmawia, gdy
+    /// koperta ma zmienną, której strażnik nie zna (`unknown` niesie też te spoza tych dwóch), i gdy
+    /// wartość koperty `aura_guard` nie ma swojego jedynego zapisu ([`read_guard`]).
+    fn read(variables: &Variables, unknown: Vec<String>) -> Result<Self, String> {
         let unknown: Vec<String> = [
             GuardEnvelope::unknown(variables),
             CallerEnvelope::unknown(variables),
-            server_unknown(variables),
+            unknown,
         ]
         .concat();
         if !unknown.is_empty() {
@@ -64,24 +71,47 @@ impl Config {
         }
         let guard = read_guard(variables)?;
         let caller = CallerEnvelope::read(variables).map_err(|error| error.to_string())?;
-        let cell = CellEnvelope::read(variables).map_err(|error| error.to_string())?;
         let checkpoint = checkpoint(&guard)?;
-        let lease =
-            Lease::parse(&cell.lease).map_err(|error| format!("AURA_CELL_LEASE: {error}"))?;
-        let manifest_service = ManifestService::parse(&cell.manifest_service)
-            .map_err(|error| format!("AURA_CELL_MANIFEST_SERVICE: {error}"))?;
-        let sender = sender(&guard)?;
         let workload_digest = workload_digest(&guard)?;
         let config_hash = config_hash(variables)?;
         Ok(Self {
             guard,
             checkpoint,
             token_file: caller.guard_token_file,
+            workload_digest,
+            config_hash,
+        })
+    }
+}
+
+impl Config {
+    /// Konfiguracja ze zmiennych `variables`: koperty `aura_guard` i `korea_caller` i punkt
+    /// kontrolny. Odmawia, gdy którakolwiek z kopert strażnika ma zmienną, której nie zna, i gdy
+    /// wartość koperty `aura_guard` nie ma swojego jedynego zapisu ([`read_guard`]); z koperty `korea_server` strażnik przyjmuje tylko adres nasłuchu (od aura-cell),
+    /// a reszta jego ustawień serwera to wartości domyślne korea w mierzonym obrazie: najemca
+    /// nie steruje serwerem strażnika, a jego własne `KOREA_SERVER_*` nie są dwuznaczne
+    /// (K17 S6, Q-S6-1).
+    pub fn read(variables: &Variables) -> Result<Self, String> {
+        let common = Common::read(variables, server_unknown(variables))?;
+        let cell = CellEnvelope::read(variables).map_err(|error| error.to_string())?;
+        let lease =
+            Lease::parse(&cell.lease).map_err(|error| format!("AURA_CELL_LEASE: {error}"))?;
+        let manifest_service = ManifestService::parse(&cell.manifest_service)
+            .map_err(|error| format!("AURA_CELL_MANIFEST_SERVICE: {error}"))?;
+        let missing =
+            |name: &str| format!("{name} is missing: a cell takes its secrets from a sender");
+        let sender = common.guard.sender.as_deref();
+        let sender = sender_key(sender.ok_or_else(|| missing("AURA_GUARD_SENDER"))?)?;
+        let epoch = common
+            .guard
+            .epoch
+            .ok_or_else(|| missing("AURA_GUARD_EPOCH"))?;
+        Ok(Self {
+            common,
             lease,
             manifest_service,
             sender,
-            workload_digest,
-            config_hash,
+            epoch,
         })
     }
 }
@@ -128,10 +158,12 @@ pub struct GuardEnvelope {
     /// Klucz podpisu jedynego nadawcy sekretów, którego pakiet komórka przyjmuje (Ed25519,
     /// 64 znaki szesnastkowe). Komórka dev i none bierze go stąd; leży w skrócie konfiguracji, więc
     /// provider, który go podmieni, zmienia skrót, a pakiet uczciwego nadawcy się nie otworzy.
-    /// Komórka z TEE weźmie go z initdata.
-    pub sender: String,
-    /// Epoka klucza pakietów sekretów (FW-208), którą komórka przyjmuje.
-    pub epoch: u64,
+    /// Komórka z TEE weźmie go z initdata. Komórka go wymaga, a strażnik wspólnej usługi, który nie
+    /// bierze pakietów, odmawia.
+    pub sender: Option<String>,
+    /// Epoka klucza pakietów sekretów (FW-208), którą komórka przyjmuje; jak przy nadawcy tylko
+    /// w komórce.
+    pub epoch: Option<u64>,
     /// Katalog stanu strażnika, który musi istnieć: zapadka (`ratchet.json`), czyli to, czego
     /// stan aury nie może cofnąć także po restarcie. Bez niego strażnik nie wstaje.
     pub state: PathBuf,
@@ -204,6 +236,86 @@ fn read_guard(variables: &Variables) -> Result<GuardEnvelope, String> {
     GuardEnvelope::read(variables).map_err(|error| error.to_string())
 }
 
+/// Konfiguracja strażnika wspólnej usługi, sprawdzona w całości. Ten strażnik nie ma komórki ani pakietu
+/// sekretów: klucz stanu daje mu provider w pliku, więc działa tylko na `aura-localnet`, a poza nim
+/// nie wstaje.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedConfig {
+    /// To, co ma każdy strażnik.
+    pub common: Common,
+    /// Miejsce usługi z adresem, który musi stać w jej wiązaniu.
+    pub placed: Placed,
+    /// Plik klucza stanu.
+    pub state_key_file: PathBuf,
+    /// Gniazdo odczytu aury dla serwera usługi ([`crate::local`]).
+    pub ledger_socket: PathBuf,
+}
+
+impl SharedConfig {
+    /// Konfiguracja ze zmiennych `variables`: koperty `aura_guard`, `korea_caller` i `aura_shared`.
+    /// Ustawienia serwera bierze w całości, bo środowisko daje tu provider, nie najemca.
+    pub fn read(variables: &Variables) -> Result<Self, String> {
+        let common = Common::read(variables, SharedEnvelope::unknown(variables))?;
+        let guard = &common.guard;
+        if Reach::of(&guard.installation) != Reach::Localnet {
+            return Err(format!(
+                "a shared guard runs only on {LOCALNET}, not on {:?}: elsewhere its state key comes from the key service",
+                guard.installation
+            ));
+        }
+        if guard.sender.is_some() || guard.epoch.is_some() {
+            return Err(
+                "a shared guard takes no secrets from a sender: leave out AURA_GUARD_SENDER and AURA_GUARD_EPOCH"
+                    .to_owned(),
+            );
+        }
+        let shared = SharedEnvelope::read(variables).map_err(|error| error.to_string())?;
+        let place =
+            Place::parse(&shared.place).map_err(|error| format!("AURA_SHARED_PLACE: {error}"))?;
+        let address = Endpoint::parse(&shared.address)
+            .map_err(|error| format!("AURA_SHARED_ADDRESS: {error}"))?;
+        let sealing_key = shared
+            .sealing_key
+            .as_deref()
+            .map(|key| {
+                if key.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    return Err("AURA_SHARED_SEALING_KEY is not in lower case".to_owned());
+                }
+                SealingKey::from_bytes(&bytes_32("AURA_SHARED_SEALING_KEY", key)?)
+                    .map_err(|error| format!("AURA_SHARED_SEALING_KEY: {error}"))
+            })
+            .transpose()?;
+        Ok(Self {
+            common,
+            placed: Placed {
+                place,
+                address,
+                sealing_key,
+            },
+            state_key_file: shared.state_key_file,
+            ledger_socket: shared.ledger_socket,
+        })
+    }
+}
+
+/// Koperta strażnika wspólnej usługi obok koperty strażnika. Skrót konfiguracji jej nie obejmuje:
+/// miejsce i adres strażnik porównuje z wiązaniem wprost, a dwie ścieżki nic nie znaczą dla dzwoniącego.
+#[derive(Debug, Clone, PartialEq, Eq, korea::Envelope)]
+#[envelope(kind = "aura_shared")]
+pub struct SharedEnvelope {
+    /// Miejsce usługi w jedynej formie `provider/nazwa`.
+    pub place: String,
+    /// Adres `host:port`, pod którym łączą się dzwoniący i który stoi w wiązaniu usługi.
+    pub address: String,
+    /// Klucz pieczętowania z wiązania usługi kluczy (64 małe cyfry szesnastkowe); inna usługa go nie
+    /// ma.
+    pub sealing_key: Option<String>,
+    /// Plik klucza stanu: dokładnie 32 bajty, prawa 0600, właściciel to użytkownik strażnika.
+    pub state_key_file: PathBuf,
+    /// Ścieżka gniazda odczytu aury, w katalogu, do którego nie wejdzie nikt inny.
+    pub ledger_socket: PathBuf,
+}
+
 /// Koperta komórki, z której strażnik bierze tylko najem i usługę manifestu.
 #[derive(Debug, Clone, PartialEq, Eq, korea::Envelope)]
 #[envelope(kind = "aura_cell")]
@@ -216,8 +328,8 @@ pub struct CellEnvelope {
 }
 
 /// Klucz nadawcy z koperty: punkt spoza małego podgrupowania (zapis sprawdza SDK).
-fn sender(envelope: &GuardEnvelope) -> Result<SenderKey, String> {
-    SenderKey::from_bytes(bytes_32("AURA_GUARD_SENDER", &envelope.sender)?)
+fn sender_key(text: &str) -> Result<SenderKey, String> {
+    SenderKey::from_bytes(bytes_32("AURA_GUARD_SENDER", text)?)
         .map_err(|error| format!("AURA_GUARD_SENDER: {error}"))
 }
 
@@ -285,7 +397,7 @@ mod tests {
 
     use aura_chain_sdk::cell::guard_config::GuardConfig;
 
-    use super::{Config, GuardEnvelope, checkpoint, read_guard, workload_digest};
+    use super::{Config, GuardEnvelope, SharedConfig, checkpoint, read_guard, workload_digest};
     use korea::caller::CallerEnvelope;
 
     /// Skrót programu z wektora koperty w SDK (`guard-envelope.json`).
@@ -386,7 +498,10 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(
-            (config.guard.max_calls(), config.guard.calls_per_identity()),
+            (
+                config.common.guard.max_calls(),
+                config.common.guard.calls_per_identity()
+            ),
             (8191, 7)
         );
     }
@@ -585,18 +700,165 @@ mod tests {
     #[test]
     fn the_config_reads_the_envelopes_of_the_guard() {
         let config = Config::read(&variables(&[])).unwrap();
-        assert_eq!(config.checkpoint.height, 3);
+        assert_eq!(config.common.checkpoint.height, 3);
         assert_eq!(
-            config.token_file,
+            config.common.token_file,
             std::path::PathBuf::from("/run/aura-guard/token")
         );
-        assert_eq!(config.guard.service_identity, "mania/echo");
-        assert_eq!(config.guard.epoch, 1);
+        assert_eq!(config.common.guard.service_identity, "mania/echo");
+        assert_eq!(config.epoch, 1);
         assert_eq!(config.lease.to_string(), LEASE);
         assert_eq!(config.manifest_service.as_str(), "echo");
         assert_eq!(hex::encode(config.sender.to_bytes()), SENDER);
-        assert_eq!(config.guard.upstream, "127.0.0.1:8091".parse().unwrap());
-        assert_eq!(hex::encode(config.workload_digest), DIGEST);
+        assert_eq!(
+            config.common.guard.upstream,
+            "127.0.0.1:8091".parse().unwrap()
+        );
+        assert_eq!(hex::encode(config.common.workload_digest), DIGEST);
+    }
+
+    /// Komórka bez nadawcy albo epoki nie wstaje, choć w kopercie są opcjonalne dla strażnika wspólnej
+    /// usługi.
+    #[test]
+    fn a_cell_requires_its_sender_and_epoch() {
+        for name in ["AURA_GUARD_SENDER", "AURA_GUARD_EPOCH"] {
+            let without =
+                Variables::from_pairs(pairs().into_iter().filter(|(other, _)| *other != name));
+            let error = Config::read(&without).unwrap_err();
+            assert!(error.contains(&format!("{name} is missing")), "{error}");
+        }
+    }
+
+    const PLACE: &str = "akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f/echo";
+
+    /// Klucz pieczętowania w jedynym zapisie, zero i ten sam klucz wielkimi literami.
+    const SEALING: &str = "abcdef0000000000000000000000000000000000000000000000000000000001";
+    const UPPER: &str = "ABCDEF0000000000000000000000000000000000000000000000000000000001";
+    const ZERO: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// Zmienne strażnika wspólnej usługi na localnecie, ze zmianami `changes` (`None` usuwa).
+    fn shared(changes: &[(&'static str, Option<&'static str>)]) -> Variables {
+        let mut all: std::collections::BTreeMap<_, _> = pairs()
+            .into_iter()
+            .filter(|(name, _)| {
+                !name.starts_with("AURA_CELL_")
+                    && !["AURA_GUARD_SENDER", "AURA_GUARD_EPOCH"].contains(name)
+            })
+            .chain([
+                ("AURA_GUARD_INSTALLATION", "aura-localnet"),
+                ("AURA_SHARED_PLACE", PLACE),
+                ("AURA_SHARED_ADDRESS", "localhost:8443"),
+                ("AURA_SHARED_STATE_KEY_FILE", "/run/echo/key"),
+                ("AURA_SHARED_LEDGER_SOCKET", "/run/echo/guard/guard.sock"),
+            ])
+            .collect();
+        for (name, value) in changes {
+            match value {
+                Some(value) => all.insert(name, value),
+                None => all.remove(name),
+            };
+        }
+        Variables::from_pairs(all)
+    }
+
+    #[test]
+    fn a_shared_guard_reads_its_place_and_its_files() {
+        let config = SharedConfig::read(&shared(&[])).unwrap();
+        assert_eq!(config.placed.place.to_string(), PLACE);
+        assert_eq!(config.placed.address.to_string(), "localhost:8443");
+        assert_eq!(config.placed.sealing_key, None);
+        assert_eq!(config.state_key_file, std::path::Path::new("/run/echo/key"));
+        assert_eq!(
+            config.ledger_socket,
+            std::path::Path::new("/run/echo/guard/guard.sock")
+        );
+        let keys =
+            SharedConfig::read(&shared(&[("AURA_SHARED_SEALING_KEY", Some(SEALING))])).unwrap();
+        assert_eq!(
+            keys.placed
+                .sealing_key
+                .map(|key| hex::encode(key.to_bytes())),
+            Some(SEALING.to_owned())
+        );
+        // Miejsce i ścieżki nie wchodzą do skrótu konfiguracji: miejsce i adres są w wiązaniu.
+        let moved = SharedConfig::read(&shared(&[("AURA_SHARED_ADDRESS", Some("localhost:9443"))]))
+            .unwrap();
+        assert_eq!(moved.common.config_hash, config.common.config_hash);
+    }
+
+    /// Poza localnetem klucz stanu z pliku providera nie wystarcza: strażnik nie wstaje. Nie wstaje
+    /// też z nadawcą, z niepełną kopertą ani z wartością w innym zapisie.
+    #[test]
+    fn a_shared_guard_refuses_what_it_cannot_keep() {
+        for (name, value, part) in [
+            (
+                "AURA_GUARD_INSTALLATION",
+                Some("aura-mainnet"),
+                "runs only on aura-localnet",
+            ),
+            (
+                "AURA_GUARD_INSTALLATION",
+                Some("aura-localnet-2"),
+                "runs only on aura-localnet",
+            ),
+            (
+                "AURA_GUARD_SENDER",
+                Some(SENDER),
+                "takes no secrets from a sender",
+            ),
+            (
+                "AURA_GUARD_EPOCH",
+                Some("1"),
+                "takes no secrets from a sender",
+            ),
+            ("AURA_SHARED_PLACE", None, "AURA_SHARED_PLACE"),
+            ("AURA_SHARED_PLACE", Some("echo"), "AURA_SHARED_PLACE"),
+            (
+                "AURA_SHARED_SEALING_KEY",
+                Some("09"),
+                "AURA_SHARED_SEALING_KEY",
+            ),
+            // Punkt małego rzędu: wspólny sekret byłby zerem.
+            (
+                "AURA_SHARED_SEALING_KEY",
+                Some(ZERO),
+                "AURA_SHARED_SEALING_KEY",
+            ),
+            (
+                "AURA_SHARED_SEALING_KEY",
+                Some(UPPER),
+                "AURA_SHARED_SEALING_KEY",
+            ),
+            ("AURA_SHARED_ADDRESS", None, "AURA_SHARED_ADDRESS"),
+            (
+                "AURA_SHARED_ADDRESS",
+                Some("localhost"),
+                "AURA_SHARED_ADDRESS",
+            ),
+            (
+                "AURA_SHARED_STATE_KEY_FILE",
+                None,
+                "AURA_SHARED_STATE_KEY_FILE",
+            ),
+            (
+                "AURA_SHARED_LEDGER_SOCKET",
+                None,
+                "AURA_SHARED_LEDGER_SOCKET",
+            ),
+            (
+                "AURA_SHARED_OTHER",
+                Some("x"),
+                "does not know AURA_SHARED_OTHER",
+            ),
+            (
+                "AURA_GUARD_OTHER",
+                Some("x"),
+                "does not know AURA_GUARD_OTHER",
+            ),
+        ] {
+            let error = SharedConfig::read(&shared(&[(name, value)])).unwrap_err();
+            assert!(error.contains(part), "{name}={value:?}: {error}");
+        }
     }
 
     /// Skrót programu jest wymagany, bez wartości domyślnej, i ma jedyny zapis: 64 małe cyfry
@@ -629,10 +891,10 @@ mod tests {
         }
         let other: &'static str = "0123456789abcdef".repeat(4).leak();
         let config = Config::read(&with("AURA_GUARD_WORKLOAD_DIGEST", other)).unwrap();
-        assert_eq!(hex::encode(config.workload_digest), other);
+        assert_eq!(hex::encode(config.common.workload_digest), other);
         assert_ne!(
-            config.config_hash,
-            Config::read(&variables(&[])).unwrap().config_hash
+            config.common.config_hash,
+            Config::read(&variables(&[])).unwrap().common.config_hash
         );
     }
 
@@ -732,7 +994,7 @@ mod tests {
                     ]),
             );
             assert_eq!(
-                Config::read(&variables).unwrap().config_hash,
+                Config::read(&variables).unwrap().common.config_hash,
                 endpoints.config_hash(&case.envelope),
                 "{}",
                 case.name
@@ -746,22 +1008,27 @@ mod tests {
     /// zmieniają, każda zmienna koperty strażnika tak.
     #[test]
     fn the_config_hash_is_of_the_given_variables_of_the_guard() {
-        let hash = Config::read(&variables(&[])).unwrap().config_hash;
+        let hash = Config::read(&variables(&[])).unwrap().common.config_hash;
         assert_eq!(hash, GuardConfig::from_pairs(pairs()).hash());
         assert_eq!(
             Config::read(&with("AURA_CELL_LEASE", OTHER_LEASE))
                 .unwrap()
+                .common
                 .config_hash,
             hash
         );
         assert_eq!(
             Config::read(&with("AURA_CELL_MANIFEST_SERVICE", "other"))
                 .unwrap()
+                .common
                 .config_hash,
             hash
         );
         assert_eq!(
-            Config::read(&with("PATH", "/usr/bin")).unwrap().config_hash,
+            Config::read(&with("PATH", "/usr/bin"))
+                .unwrap()
+                .common
+                .config_hash,
             hash
         );
         for (name, value) in [
@@ -771,7 +1038,7 @@ mod tests {
             ("AURA_GUARD_SERVICE_IDENTITY", "mania/other"),
         ] {
             let config = Config::read(&with(name, value)).unwrap();
-            assert_ne!(config.config_hash, hash, "{name}");
+            assert_ne!(config.common.config_hash, hash, "{name}");
         }
     }
 
@@ -790,8 +1057,11 @@ mod tests {
                     .chain([(OsString::from(name), OsString::from_vec(vec![0xff, 0xfe]))]),
             )
         };
-        let hash = Config::read(&variables(&[])).unwrap().config_hash;
-        assert_eq!(Config::read(&with_raw("FOO")).unwrap().config_hash, hash);
+        let hash = Config::read(&variables(&[])).unwrap().common.config_hash;
+        assert_eq!(
+            Config::read(&with_raw("FOO")).unwrap().common.config_hash,
+            hash
+        );
         let error = Config::read(&with_raw("AURA_GUARD_CHAIN_TIMEOUT")).unwrap_err();
         assert!(error.contains("AURA_GUARD_CHAIN_TIMEOUT"), "{error}");
     }
@@ -936,13 +1206,18 @@ mod tests {
         listed.sort();
         assert_eq!(listed, known);
 
-        // Wymagane to pola koperty strażnika bez wartości domyślnej, poza stałymi operatora;
-        // adresy to jej pola z adresem gniazda.
+        // Wymagane to pola koperty strażnika bez wartości domyślnej, poza stałymi operatora, oraz
+        // nadawca i epoka, których strażnik wspólnej usługi nie ma, a komórka wymaga; adresy to
+        // jej pola z adresem gniazda.
         let required: Vec<String> = GuardEnvelope::FIELDS
             .iter()
             .filter(|field| field.default.is_none() && !field.optional)
             .map(guard)
             .filter(|name| !file.operator.contains_key(name))
+            .chain([
+                "AURA_GUARD_SENDER".to_owned(),
+                "AURA_GUARD_EPOCH".to_owned(),
+            ])
             .collect();
         assert_eq!(sorted(required), file.required);
         let addresses: Vec<String> = GuardEnvelope::FIELDS

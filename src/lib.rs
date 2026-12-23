@@ -54,6 +54,7 @@
 
 use std::time::Duration;
 
+pub mod at;
 mod check;
 pub mod clock;
 pub mod config;
@@ -62,16 +63,19 @@ mod guard;
 pub mod ledger;
 pub mod life;
 pub mod listens;
+pub mod local;
 pub mod nonces;
 pub mod quota;
 pub mod ratchet;
 pub mod refusal;
 mod registry;
 mod response;
+pub mod shared;
 pub mod stage;
 pub mod state;
 pub mod trust;
 
+pub use at::Here;
 pub use guard::{BoxError, Guard, GuardBody};
 
 pub use mirrorboards_chain_sdk::call::MAX_MESSAGE_BYTES;
@@ -140,10 +144,9 @@ pub struct Settings {
     /// Pełna nazwa tożsamości usługi za strażnikiem, np. `mania/echo`: jedyny cel, który
     /// strażnik przyjmuje.
     pub service_identity: String,
-    /// Najem komórki strażnika w jedynej formie `owner/dseq/gseq/oseq/provider`
-    /// (`AURA_CELL_LEASE`): podpis wywołania go obejmuje, a wywołanie podpisane dla innego najmu
-    /// strażnik odrzuca przed instancją (K18.7 §5, FW-321).
-    pub lease: String,
+    /// Gdzie działa strażnik: podpis wywołania to obejmuje, a wywołanie podpisane dla innego najmu
+    /// albo miejsca strażnik odrzuca przed instancją (K18.7 §5, FW-321).
+    pub here: Here,
     /// Przydział żywych wpisów nonce na tożsamość.
     pub nonces_per_identity: usize,
     /// Najdłuższy czas na jedno pytanie łańcucha.
