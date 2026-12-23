@@ -79,7 +79,9 @@ const REQUEST_WINDOW: usize = 16 * KIB;
 const CONNECTION_WINDOW: usize = 2 * STREAMS as usize * REQUEST_WINDOW;
 
 /// Najwięcej małych ramek, które biblioteka HTTP/2 trzyma dla połączenia, zanim strażnik je
-/// przeczyta: na ich narzut daje połowę okna, a ramka z jednym bajtem kosztuje 255.
+/// przeczyta: na ich narzut daje połowę okna, a ramka z jednym bajtem kosztuje 255. Ramek po 128 bajtów
+/// mieści się dwa razy tyle, i wtedy żądanie zajmuje do 73 KiB zamiast 67 z tego rachunku
+/// (zmierzone); różnicę, 2% limitu przy 64 MiB i do 5% przy 256, bierze zapas, który zostawia plan.
 const SMALL_FRAMES: usize = CONNECTION_WINDOW / 2 / 255 + 1;
 
 /// Pamięć jednej małej ramki w buforze biblioteki HTTP/2.

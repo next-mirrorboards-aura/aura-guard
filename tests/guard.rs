@@ -1888,6 +1888,19 @@ async fn a_call_does_not_pass_again_after_the_clock_jumps_ahead_and_back() {
     clock.set(t + 1);
     let again = say_raw(&guard, BODY, &headers).await;
     refused(&again, "resource_exhausted", "call_overtaken");
+    // Próg odmawia od razu po podpisie, nie dopiero po ciele.
+    let early = send_request(
+        &guard,
+        http::Method::POST,
+        SAY,
+        "application/json",
+        endless_body(b"{"),
+        &headers,
+    );
+    let early = tokio::time::timeout(PATIENCE, early)
+        .await
+        .expect("the refusal does not wait for the body");
+    refused(&early, "resource_exhausted", "call_overtaken");
     let later = say_raw(&guard, BODY, &signed_at(&delegation(), t + 1)).await;
     assert_eq!(later.status, http::StatusCode::OK, "{:?}", later.body);
 

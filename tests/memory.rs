@@ -548,8 +548,13 @@ async fn loaded(threads: &'static str, limit: usize) {
     };
 
     let connections = Plan::of(limit, MAX_CALLS).unwrap().connections;
-    // Ciało w jednej ramce, a potem w tylu małych, ile znosi połączenie.
-    for body in [(1, 16 << 10), (1_000 / MOST_STREAMS as usize, 1)] {
+    // Ciało w jednej ramce, a potem w tylu najkrótszych i w tylu 128-bajtowych, ile znosi połączenie:
+    // ostatnie zajmują w bibliotece HTTP/2 najwięcej.
+    for body in [
+        (1, 16 << 10),
+        (1_000 / MOST_STREAMS as usize, 1),
+        (126, 128),
+    ] {
         let refused = burst(&guard, connections, body).await;
         assert_eq!(refused, connections * MOST_STREAMS as usize);
         if let Some(before) = before {

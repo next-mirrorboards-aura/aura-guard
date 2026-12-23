@@ -466,8 +466,10 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    podpis, z braku miejsca albo po końcu okna, zostawia próg czasu: podpis nie późniejszy niż próg
    to `call_overtaken` z czasem strażnika w nagłówku `aura-guard-time`. Taka odmowa nie mówi, czy to
    wywołanie już się wykonało. Próg sprawdza też krok 5, zaraz po podpisie, a rozstrzyga zapis,
-   który odczytuje zegar z pamięcią na wyłączność. Restart zapomina wszystko; powtórkę zatrzymuje
-   wtedy instancja strażnika w podpisie.
+   który odczytuje zegar z pamięcią na wyłączność. Zapisane jest też wywołanie, które odmówi dopiero polityka
+   zmieniona w czasie jego ciała. Restart zapomina wszystko; powtórkę zatrzymuje wtedy instancja strażnika
+   w podpisie. Gdy zegar strażnika ucieknie w przód i wróci, próg z tego czasu zostaje: tożsamości bez wpisów
+   dostają `call_overtaken`, dopóki zegar go nie minie. Restart strażnika zdejmuje próg bezpiecznie.
 10. Przekazanie przez h2c, z odpowiedzią usługi (nagłówkami) w limicie czasu. Strumień (Connect
     z typem treści `application/connect+…`, każde wywołanie gRPC i gRPC-Web) ma
     `AURA_GUARD_STREAM_TIMEOUT`: usługa otwiera strumień od razu, a potem trwa on dowolnie.
@@ -583,7 +585,7 @@ z żądania.
 
 Konfiguracja (`config.rs`): z koperty `korea_server` tylko adres nasłuchu `KOREA_SERVER_LISTEN`
 (w komórce ustawia go aura-cell), a reszta ustawień serwera strażnika (dziennik `info`, zamykanie,
-128 strumieni na połączenie, keepalive) to wartości domyślne korea w mierzonym obrazie: najemca nie
+keepalive) to wartości domyślne korea w mierzonym obrazie: najemca nie
 steruje serwerem strażnika, a `KOREA_SERVER_*` w env usługi należą do usługi (K17 S6). Do tego
 koperta `korea_caller` (`KOREA_CALLER_GUARD_TOKEN_FILE`, plik, do którego strażnik zapisuje token,
 a usługa go czyta) i koperta `aura_guard`. Zmienna z przedrostkiem `AURA_GUARD_`, `KOREA_SERVER_`
@@ -661,9 +663,8 @@ zależy.
 | 256 MiB | 43 | 10 | 115 | 44 160 |
 
 Nagłówki żądania mają najwyżej 4 KiB (nazwy, wartości i 32 bajty na pole); większe dostają 431.
-Brama przed strażnikiem może przepuścić najwyżej 8 KiB nazw i wartości w 100 polach
-(`GATEWAY_HEADERS`, `GATEWAY_FIELDS`): tylko wtedy za duże nagłówki kosztują samo żądanie, a nie
-połączenie, które za bramą dzielą wszyscy.
+Brama przed strażnikiem musi odmawiać nagłówków, które mają więcej niż 8 KiB nazw i wartości albo 100 pól
+(`GATEWAY_HEADERS`, `GATEWAY_FIELDS`).
 
 ### Wspólna usługa
 
