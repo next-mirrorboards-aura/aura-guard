@@ -570,12 +570,12 @@ poprawka: jedna wartość ma jeden skrót konfiguracji. Test
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
 | `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia: Connect, gRPC i gRPC-Web (nagłówki odpowiedzi usługi); domyślnie `10s` |
 | `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na wywołanie Connect bez strumienia, czyli całą akcję; domyślnie `5m` |
+| `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, od 1 do `MOST_CALLS` z SDK (8191, okna HTTP/2 wszystkich wywołań mieszczą się w jednym połączeniu z usługą), nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `DEFAULT_MAX_CALLS` z SDK (128) |
+| `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS`; domyślnie `DEFAULT_CALLS_PER_IDENTITY` z SDK (32) |
 
 Każdy czas koperty (`*_TIMEOUT`, `AURA_GUARD_ROOT_REFRESH`) ma najwyżej dobę i jest zapisany
 w największej jednostce, która go dzieli (`1m`, nie `60s`; reguła SDK). Termin, który i tak
 wyszedłby poza zegar monotoniczny, to błąd aktualizacji lekkiego klienta, nie panika.
-| `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, od 1 do `MOST_CALLS` z SDK (8191, okna HTTP/2 wszystkich wywołań mieszczą się w jednym połączeniu z usługą), nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `DEFAULT_MAX_CALLS` z SDK (128) |
-| `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS`; domyślnie `DEFAULT_CALLS_PER_IDENTITY` z SDK (32) |
 
 Najem komórki strażnik czyta z `AURA_CELL_LEASE` (`owner/dseq/gseq/oseq/provider`), a usługę
 manifestu z `AURA_CELL_MANIFEST_SERVICE` (wymagana, bez wartości domyślnej), tych samych zmiennych
