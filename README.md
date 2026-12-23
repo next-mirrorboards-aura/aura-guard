@@ -662,6 +662,11 @@ zależy.
 | 128 MiB | 18 | 4 | 49 | 18 816 |
 | 256 MiB | 43 | 10 | 115 | 44 160 |
 
+Połączenia do strażnika otwiera brama, z każdego swojego wątku osobno, więc bywa ich więcej niż miejsc.
+Nowe dostaje miejsce najdłużej bezczynnego, a gdy wszystkie mają wywołania w toku, czeka do 5 sekund, aż
+któreś je skończy. Na jednym połączeniu mieści się 16 wywołań (`CALLS_PER_CONNECTION` w SDK); brama musi znać tę liczbę
+z góry, bo wywołania ponad nią na świeżym połączeniu przepadają, zanim strażnik ją ogłosi.
+
 Nagłówki żądania mają najwyżej 4 KiB (nazwy, wartości i 32 bajty na pole); większe dostają 431.
 Brama przed strażnikiem musi odmawiać nagłówków, które mają więcej niż 8 KiB nazw i wartości albo 100 pól
 (`GATEWAY_HEADERS`, `GATEWAY_FIELDS`).

@@ -13,6 +13,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
+use aura_chain_sdk::cell::guard_envelope::CALLS_PER_CONNECTION;
 use korea::server::Limits;
 
 use crate::{MAX_BODY_BYTES, SERVICE_STREAM_WINDOW};
@@ -28,7 +29,8 @@ const USED_PERCENT: usize = 85;
 
 /// To, co nie rośnie z ruchem: procesy z bibliotekami (10 MiB), wolumeny w pamięci (2), stan zaufania
 /// w czasie odświeżenia (3: przy `MAX_VALIDATORS` walidatorach jeden krok lekkiego klienta), odczyty łańcuchów w toku
-/// z wywołaniami, które na nie czekają (4), okna połączeń z węzłami i pamięć odczytów (3).
+/// z wywołaniami, które na nie czekają (4), okna połączeń z węzłami i pamięć odczytów (3). Do 1 MiB na
+/// bufory połączeń, które czekają na miejsce, bierze zapas.
 const FIXED: usize = 22 << 20;
 
 /// Jedno wywołanie w locie: okno odpowiedzi usługi i jedna ramka, której dzwoniący jeszcze nie
@@ -39,8 +41,9 @@ const CALL: usize = SERVICE_STREAM_WINDOW as usize + FRAME;
 const FRAME: usize = 16 * KIB;
 
 /// Strumienie na jedno połączenie od dzwoniącego. Za bramą połączenie dzielą wszyscy, a pełne
-/// Envoy uzupełnia następnym.
-pub const STREAMS: u32 = 16;
+/// Envoy uzupełnia następnym. Liczbę zna z SDK
+/// także polityka trasy u providera, więc brama nie wysyła więcej.
+pub const STREAMS: u32 = CALLS_PER_CONNECTION;
 
 /// Najwięcej bajtów nagłówków jednego żądania, liczonych jak w HTTP/2: nazwa, wartość i 32 bajty na
 /// pole. Za duże dostają 431.
@@ -116,6 +119,11 @@ const FEWEST_UNITS: usize = 16;
 /// Odstęp od otwarcia połączenia do wstępu HTTP/2.
 const PREFACE: Duration = Duration::from_secs(5);
 
+/// Najdłuższe czekanie połączenia ponad [`Plan::connections`] na miejsce. Brama otwiera je z każdego
+/// swojego wątku, więc bywa ich więcej, niż wynikałoby z liczby wywołań; miejsce oddaje wtedy
+/// najdłużej bezczynne albo to, które pierwsze skończy wywołania.
+const WAIT: Duration = Duration::from_secs(5);
+
 /// Czas bez wywołań, po którym połączenie się kończy; dłuższy niż bezczynność połączeń bramy.
 const IDLE: Duration = Duration::from_secs(120);
 
@@ -185,6 +193,7 @@ impl Plan {
         let fits = |bytes: usize| u32::try_from(bytes).expect("the windows of the plan are small");
         Limits {
             connections: self.connections,
+            wait: WAIT,
             streams: NonZeroU32::new(STREAMS).expect("a connection has a stream"),
             stream_window: fits(REQUEST_WINDOW),
             connection_window: fits(CONNECTION_WINDOW),

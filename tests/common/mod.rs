@@ -1072,6 +1072,7 @@ pub fn token() -> GuardToken {
 /// Granice atrap usług za strażnikiem: szerokie, żeby nie zastąpiły granic strażnika.
 pub const SERVICE_LIMITS: korea::server::Limits = korea::server::Limits {
     connections: 64,
+    wait: Duration::from_secs(1),
     streams: std::num::NonZeroU32::new(1024).unwrap(),
     stream_window: 1 << 20,
     connection_window: 16 << 20,
