@@ -13,7 +13,10 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use aura_chain_sdk::binding::{self, ManifestService, NotServing, Target};
+use aura_chain_sdk::address::Endpoint;
+use aura_chain_sdk::binding::{
+    self, At, Leased, ManifestService, NotServing, Place, Placed, Target,
+};
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::mirrorlink;
 use aura_chain_sdk::proto::aura::catalog::v1::Binding;
@@ -197,9 +200,17 @@ const BINDING: &str = "binding";
 
 /// Cel wiązania, które wskazuje strażnika testów.
 fn target() -> Target {
+    target_at(LEASE, MANIFEST_SERVICE)
+}
+
+/// Cel wiązania z najmem `lease` i usługą manifestu `manifest_service`, ze skrótem konfiguracji
+/// strażnika testów.
+fn target_at(lease: &str, manifest_service: &str) -> Target {
     Target {
-        lease: Lease::parse(LEASE).unwrap(),
-        manifest_service: ManifestService::parse(MANIFEST_SERVICE).unwrap(),
+        at: At::Lease(Leased {
+            lease: Lease::parse(lease).unwrap(),
+            manifest_service: ManifestService::parse(manifest_service).unwrap(),
+        }),
         guard_config_hash: CONFIG_HASH,
     }
 }
@@ -213,19 +224,24 @@ fn echo_key() -> Vec<u8> {
 /// Bajty wpisu wiązania usługi 7 z licznikiem `sequence`, wskazującego `target` (`None` to
 /// odwołanie), podpisanego kluczem `key` z łańcucha `chain_id`.
 fn binding_of(sequence: u64, target: Option<&Target>, chain_id: &str, key: &[u8]) -> Vec<u8> {
-    let (lease, manifest_service, guard_config_hash) = target
-        .map(|target| {
-            (
-                target.lease.to_string(),
-                target.manifest_service.as_str().to_owned(),
-                target.guard_config_hash.to_vec(),
-            )
-        })
-        .unwrap_or_default();
+    let leased = target.and_then(|target| target.at.leased());
+    let placed = target.and_then(|target| target.at.placed());
     Binding {
-        lease,
-        manifest_service,
-        guard_config_hash,
+        lease: leased
+            .map(|leased| leased.lease.to_string())
+            .unwrap_or_default(),
+        manifest_service: leased
+            .map(|leased| leased.manifest_service.as_str().to_owned())
+            .unwrap_or_default(),
+        place: placed
+            .map(|placed| placed.place.to_string())
+            .unwrap_or_default(),
+        address: placed
+            .map(|placed| placed.address.to_string())
+            .unwrap_or_default(),
+        guard_config_hash: target
+            .map(|target| target.guard_config_hash.to_vec())
+            .unwrap_or_default(),
         sequence,
         mirrorboards_chain_id: chain_id.to_owned(),
         client_id: "07-tendermint-0".to_owned(),
@@ -1440,16 +1456,21 @@ async fn the_binding_of_the_service_is_read_with_its_proof() {
     )));
 
     let key = echo_key();
-    let other = |change: fn(&mut Target)| {
-        let mut target = target();
-        change(&mut target);
-        target
+    let other_lease = target_at(&LEASE.replace("/1/1/1/", "/2/1/1/"), MANIFEST_SERVICE);
+    let other_service = target_at(LEASE, "other");
+    let other_config = Target {
+        guard_config_hash: [5; 32],
+        ..target()
     };
-    let other_lease =
-        other(|target| target.lease = Lease::parse(&LEASE.replace("/1/1/1/", "/2/1/1/")).unwrap());
-    let other_service =
-        other(|target| target.manifest_service = ManifestService::parse("other").unwrap());
-    let other_config = other(|target| target.guard_config_hash = [5; 32]);
+    let provider = LEASE.rsplit('/').next().unwrap();
+    let place = Target {
+        at: At::Place(Placed {
+            place: Place::parse(&format!("{provider}/echo")).unwrap(),
+            address: Endpoint::parse("echo.provider.example:8443").unwrap(),
+            sealing_key: None,
+        }),
+        guard_config_hash: CONFIG_HASH,
+    };
     let mut other_key = key.clone();
     other_key[1] ^= 1;
     let cases = [
@@ -1496,7 +1517,14 @@ async fn the_binding_of_the_service_is_read_with_its_proof() {
                 why: NotServing::AnotherChain,
             },
         ),
-        (ours(8), Bound::Ours { sequence: 8 }),
+        (
+            binding_of(8, Some(&place), CHAIN_ID, &key),
+            Bound::Elsewhere {
+                sequence: 8,
+                what: "place",
+            },
+        ),
+        (ours(9), Bound::Ours { sequence: 9 }),
         (vec![0xff, 0xff], Bound::Unreadable),
     ];
     for (epoch, (value, bound)) in (2..).zip(cases) {
@@ -1508,17 +1536,17 @@ async fn the_binding_of_the_service_is_read_with_its_proof() {
     }
 
     // Zapadka: niższy licznik, dowód braku i inna treść tego samego licznika po widzianym
-    // wiązaniu 8 to nie wiązanie gdzie indziej.
-    let mut conflicting = Binding::decode_from_slice(&ours(8)).unwrap();
+    // wiązaniu 9 to nie wiązanie gdzie indziej.
+    let mut conflicting = Binding::decode_from_slice(&ours(9)).unwrap();
     conflicting.min_identity_height = 2;
     for (value, bound) in [
-        (Some(ours(7)), Bound::Older { sequence: 7 }),
+        (Some(ours(8)), Bound::Older { sequence: 8 }),
         (None, Bound::Older { sequence: 0 }),
         (
             Some(conflicting.encode_to_vec()),
-            Bound::Conflicting { sequence: 8 },
+            Bound::Conflicting { sequence: 9 },
         ),
-        (Some(ours(8)), Bound::Ours { sequence: 8 }),
+        (Some(ours(9)), Bound::Ours { sequence: 9 }),
     ] {
         s.aura.bind(value);
         s.refresh().await.unwrap();
@@ -1628,10 +1656,10 @@ async fn a_ratchet_that_cannot_be_written_holds_back_only_a_new_binding_of_this_
 
     let elsewhere = binding_of(
         3,
-        Some(&Target {
-            lease: Lease::parse(&LEASE.replace("/1/1/1/", "/2/1/1/")).unwrap(),
-            ..target()
-        }),
+        Some(&target_at(
+            &LEASE.replace("/1/1/1/", "/2/1/1/"),
+            MANIFEST_SERVICE,
+        )),
         CHAIN_ID,
         &echo_key(),
     );

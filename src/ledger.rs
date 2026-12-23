@@ -46,7 +46,7 @@ use aura_chain_sdk::mirrorlink::{self, Aged, CurrentRootError};
 
 use crate::clock::Clock;
 use crate::trust::{Header, Latest};
-use aura_chain_sdk::binding::{self, BindingError, Target};
+use aura_chain_sdk::binding::{self, At, BindingError, Target};
 use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
 use aura_chain_sdk::{catalog, policy};
 use aura_policy::Policies;
@@ -413,9 +413,28 @@ pub struct Serving {
     pub service_type: String,
     /// Wersja wpisu katalogu typu, którą strażnik obsługuje (FW-311).
     pub catalog_version: u64,
-    /// Najem komórki, usługa jej manifestu i skrót konfiguracji strażnika: cel wiązania, które
+    /// Najem komórki z usługą jej manifestu i skrót konfiguracji strażnika: cel wiązania, które
     /// wskazuje ten strażnik (FW-316).
     pub target: Target,
+}
+
+/// Pierwsze, czym cel wiązania `bound` różni się od celu strażnika `own`; `None`, gdy to ten sam.
+fn elsewhere(bound: &Target, own: &Target) -> Option<&'static str> {
+    match (&bound.at, &own.at) {
+        (At::Lease(bound), At::Lease(own)) if bound.lease != own.lease => return Some("lease"),
+        (At::Lease(bound), At::Lease(own)) if bound.manifest_service != own.manifest_service => {
+            return Some("manifest service");
+        }
+        // Strażnik komórki, której usługę przeniesiono do miejsca poza najmem, i odwrotnie.
+        (At::Place(bound), At::Place(own)) if bound.place != own.place => return Some("place"),
+        (At::Place(bound), At::Place(own)) if bound.address != own.address => {
+            return Some("address");
+        }
+        (At::Lease(_), At::Place(_)) => return Some("lease"),
+        (At::Place(_), At::Lease(_)) => return Some("place"),
+        (At::Lease(_), At::Lease(_)) | (At::Place(_), At::Place(_)) => {}
+    }
+    (bound.guard_config_hash != own.guard_config_hash).then_some("guard configuration")
 }
 
 /// Stan łańcucha z kopii nagłówków w aurze i wpisów z dowodem z węzła Mirrorboards.
@@ -1030,17 +1049,10 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             Ok(serving) => serving,
             Err(why) => return Ok(Bound::NotServing { sequence, why }),
         };
-        let target = serving.target();
-        let what = if target.lease != self.target.lease {
-            "lease"
-        } else if target.manifest_service != self.target.manifest_service {
-            "manifest service"
-        } else if target.guard_config_hash != self.target.guard_config_hash {
-            "guard configuration"
-        } else {
-            return Ok(Bound::Ours { sequence });
-        };
-        Ok(Bound::Elsewhere { sequence, what })
+        Ok(match elsewhere(serving.target(), &self.target) {
+            Some(what) => Bound::Elsewhere { sequence, what },
+            None => Bound::Ours { sequence },
+        })
     }
 
     /// Bramka polityki usługi `identity` (z tego samego korzenia; `None`, gdy jej nie ma) na

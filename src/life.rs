@@ -40,7 +40,7 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
-use aura_chain_sdk::binding::Target;
+use aura_chain_sdk::binding::{At, Leased, Target};
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::HPKE_KEY_BYTES;
 use aura_chain_sdk::comet::HttpFetch;
@@ -302,8 +302,10 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
             service_type: settings.service_type.clone(),
             catalog_version: settings.catalog_version,
             target: Target {
-                lease: lease.clone(),
-                manifest_service,
+                at: At::Lease(Leased {
+                    lease: lease.clone(),
+                    manifest_service,
+                }),
                 guard_config_hash: config_hash,
             },
         },
@@ -887,7 +889,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use aura_chain_sdk::binding::{ManifestService, Target};
+    use aura_chain_sdk::binding::{At, Leased, ManifestService, Target};
     use aura_chain_sdk::cell::lease::Lease;
     use aura_chain_sdk::light::Checkpoint;
     use tokio::sync::watch;
@@ -921,8 +923,10 @@ mod tests {
                 service_type: "xboards.echo.v1.Echo".to_owned(),
                 catalog_version: 1,
                 target: Target {
-                    lease: lease.clone(),
-                    manifest_service: ManifestService::parse("echo").unwrap(),
+                    at: At::Lease(Leased {
+                        lease: lease.clone(),
+                        manifest_service: ManifestService::parse("echo").unwrap(),
+                    }),
                     guard_config_hash: [4; 32],
                 },
             },
