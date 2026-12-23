@@ -662,8 +662,8 @@ zależy.
 
 Nagłówki żądania mają najwyżej 4 KiB (nazwy, wartości i 32 bajty na pole); większe dostają 431.
 Brama przed strażnikiem może przepuścić najwyżej 8 KiB nazw i wartości w 100 polach
-(`GATEWAY_HEADERS`, `GATEWAY_FIELDS`): powyżej biblioteka HTTP/2 kończy całe połączenie zamiast
-jednego żądania, a za bramą to połączenie dzielą wszyscy.
+(`GATEWAY_HEADERS`, `GATEWAY_FIELDS`): tylko wtedy za duże nagłówki kosztują samo żądanie, a nie
+połączenie, które za bramą dzielą wszyscy.
 
 ### Wspólna usługa
 

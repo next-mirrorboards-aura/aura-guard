@@ -1,7 +1,7 @@
 //! Strażnik mieści się w limicie, z którego policzył swoje granice (`src/memory.rs`): osobny proces
 //! ze strażnikiem, na jednym wątku jak w komórce i na wielu jak przy usłudze wspólnej, dostaje
-//! najpierw zryw nagłówków na wszystkich strumieniach, potem naraz najwięcej tego, co trzyma, i w tym
-//! czasie śledzi aurę ze zbiorami po [`MAX_VALIDATORS`] walidatorów. Test sprawdza, że nagłówki
+//! najpierw zryw nagłówków na wszystkich strumieniach, z ciałem w jednej ramce i w wielu małych,
+//! potem największe ciała na wszystkich połączeniach i w tym czasie śledzi aurę ze zbiorami po [`MAX_VALIDATORS`] walidatorów. Test sprawdza, że nagłówki
 //! doszły, a strażnik w czasie obciążenia przeszedł przez kolejne bloki. Ile pamięci zajął, mówi jądro, więc samą
 //! granicę sprawdza tylko Linux; gdzie indziej test pilnuje, że strażnik przeżył i odpowiadał.
 
@@ -47,7 +47,7 @@ const LOAD: Duration = Duration::from_secs(5);
 /// Punkt wejścia strażnika.
 const ENTRY: u64 = 3;
 /// Najwyższy blok; każdy zmienia cały zbiór walidatorów.
-const BLOCKS: u64 = 24;
+const BLOCKS: u64 = 48;
 /// Odstęp między blokami.
 const BLOCK_TIME: Duration = Duration::from_millis(500);
 /// Pamięć, którą plan zostawia na procesy z bibliotekami i wolumeny; pomiar zaczyna się po starcie
@@ -421,10 +421,10 @@ impl Drop for Process {
 }
 
 /// Na każdym z `connections` połączeń z `guard` wszystkie strumienie naraz: krótkie nagłówki przy
-/// granicy i początek ciała, bez podpisu. Strażnik w tym czasie stoi, jak przy wyczerpanym czasie
+/// granicy i początek ciała w ramkach `body` po tyle bajtów, bez podpisu. Strażnik w tym czasie stoi, jak przy wyczerpanym czasie
 /// procesora, więc budzi się z całym zrywem. Oddaje, ile żądań sam odrzucił: tyle nagłówków
 /// przyjął, bo za duże odrzuca biblioteka HTTP, bez treści odmowy.
-async fn burst(guard: &Process, connections: usize) -> usize {
+async fn burst(guard: &Process, connections: usize, body: (usize, usize)) -> usize {
     let mut open: Vec<_> = (0..connections)
         .map(|_| {
             let mut stream = TcpStream::connect(&guard.ready).unwrap();
@@ -437,7 +437,7 @@ async fn burst(guard: &Process, connections: usize) -> usize {
     let requests: Vec<u8> = (0..MOST_STREAMS)
         .flat_map(|index| {
             let stream = 1 + 2 * index;
-            let body = frames::frame(0, 0, stream, &[b' '; 16 << 10]);
+            let body = frames::frame(0, 0, stream, &vec![b' '; body.1]).repeat(body.0);
             [frames::headers(stream, &head), body].concat()
         })
         .collect();
@@ -473,16 +473,16 @@ async fn burst(guard: &Process, connections: usize) -> usize {
 }
 
 /// Jeden dzwoniący: do końca obciążenia (`over`) w kółko wywołuje `Say` z największym ciałem i czyta
-/// odpowiedź po `wait`. Zwraca, ile razy przeszedł.
+/// odpowiedź po `wait`. Liczy w `passed`, ile razy przeszedł.
 async fn call(
     uri: http::Uri,
     delegation: Option<Vec<u8>>,
     wait: Duration,
     over: Arc<AtomicBool>,
-) -> usize {
+    passed: Arc<AtomicUsize>,
+) {
     let client = HttpClient::plaintext_http2_only();
     let body = Bytes::from(vec![7; aura_guard::MAX_MESSAGE_BYTES]);
-    let mut passed = 0;
     while !over.load(Ordering::Relaxed) {
         let mut request = http::Request::post(format!("{uri}{}", &SAY[1..]))
             .header("content-type", "application/proto")
@@ -505,12 +505,13 @@ async fn call(
             if let Ok(whole) = answer.into_body().collect().await
                 && whole.to_bytes() == body
             {
-                passed += 1;
+                passed.fetch_add(1, Ordering::Relaxed);
             }
+        } else {
+            // Kto po odmowie ponawia bez przerwy, na zajętej maszynie zabiera czas tym, którzy przeszli.
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    passed
 }
 
 /// Najwięcej pamięci, którą strażnik z limitem `limit` zajął pod obciążeniem ponad to, z czym
@@ -547,17 +548,20 @@ async fn loaded(threads: &'static str, limit: usize) {
     };
 
     let connections = Plan::of(limit, MAX_CALLS).unwrap().connections;
-    let refused = burst(&guard, connections).await;
-    assert_eq!(refused, connections * MOST_STREAMS as usize);
-    if let Some(before) = before {
-        let most = peak.load(Ordering::Relaxed) - before;
-        println!(
-            "a burst of {refused} requests held {} bytes each",
-            most / refused
-        );
+    // Ciało w jednej ramce, a potem w tylu małych, ile znosi połączenie.
+    for body in [(1, 16 << 10), (1_000 / MOST_STREAMS as usize, 1)] {
+        let refused = burst(&guard, connections, body).await;
+        assert_eq!(refused, connections * MOST_STREAMS as usize);
+        if let Some(before) = before {
+            let most = peak.load(Ordering::Relaxed) - before;
+            println!(
+                "a burst of {refused} requests held {} bytes each",
+                most / refused
+            );
+        }
+        // Zamknięte połączenia oddają miejsca.
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
-    // Zamknięte połączenia oddają miejsca.
-    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let entered = guard.height.load(Ordering::Relaxed);
     let over = Arc::new(AtomicBool::new(false));
@@ -566,24 +570,34 @@ async fn loaded(threads: &'static str, limit: usize) {
         .map(|(identity, key)| delegation_of(identity, &key, now - 60, now + 3600));
     // Dwa połączenia zostają na zapas.
     let connections = connections.min(112);
+    // Przy pełnych pulach pojedynczy dzwoniący może dostać same odmowy, ale tożsamość nie.
+    let by_identity: [Arc<AtomicUsize>; 4] = std::array::from_fn(|_| Arc::default());
     let callers = (0..connections - 2).map(|index| {
         let wait = Duration::from_millis(if index % 2 == 0 { 0 } else { 300 });
         let delegation = (index % 4 != 3).then(|| known[index % 4].clone());
-        tokio::spawn(call(guard.uri(), delegation, wait, over.clone()))
+        let passed = by_identity[index % 4].clone();
+        tokio::spawn(call(guard.uri(), delegation, wait, over.clone(), passed))
     });
     let callers: Vec<_> = callers.collect();
-    // Zajęta maszyna potrzebuje więcej czasu na te same bloki, więc obciążenie na nie czeka.
+    // Zajęta maszyna potrzebuje więcej czasu na te same bloki i wywołania, więc obciążenie na nie
+    // czeka.
     tokio::time::sleep(LOAD).await;
     let follows = async {
-        while guard.height.load(Ordering::Relaxed) < entered + 3 {
+        while guard.height.load(Ordering::Relaxed) < entered + 3
+            || by_identity[..3]
+                .iter()
+                .any(|passed| passed.load(Ordering::Relaxed) == 0)
+        {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
     tokio::time::timeout(3 * PATIENCE, follows)
         .await
-        .expect("the guard follows aura under the load");
+        .expect("the guard follows aura and serves every identity under the load");
     over.store(true, Ordering::Relaxed);
-    let passed = futures::future::join_all(callers).await;
+    for caller in callers {
+        caller.await.unwrap();
+    }
     watching.abort();
     let _ = watching.await;
     service.abort();
@@ -594,14 +608,10 @@ async fn loaded(threads: &'static str, limit: usize) {
         guard.child.try_wait().unwrap().is_none(),
         "the guard still runs"
     );
-    // Przy pełnych pulach pojedynczy dzwoniący może dostać same odmowy, ale tożsamość nie.
-    let mut by_identity = [0; 4];
-    for (index, passed) in passed.into_iter().enumerate() {
-        by_identity[index % 4] += passed.unwrap();
-    }
-    assert!(
-        by_identity[..3].iter().all(|passed| *passed > 0) && by_identity[3] == 0,
-        "{by_identity:?}"
+    assert_eq!(
+        by_identity[3].load(Ordering::Relaxed),
+        0,
+        "nobody passes without a signature"
     );
     if let Some(before) = before {
         let peak = peak.load(Ordering::Relaxed);

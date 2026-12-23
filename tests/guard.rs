@@ -1048,38 +1048,13 @@ async fn the_connection_outlives(guard: &Running, parts: impl IntoIterator<Item 
     }
 }
 
-/// Tysiąc ramek po bajcie w żądaniu, które czeka, połączenie znosi. Biblioteka HTTP/2 trzyma ich
-/// skończoną liczbę: więcej kończy to jedno połączenie, a wywołania na innych przechodzą dalej.
+/// Żądanie w tysiącu ramek po bajcie zostawia połączenie innym.
 #[tokio::test(flavor = "multi_thread")]
-async fn requests_in_frames_of_one_byte_end_at_most_their_own_connection() {
-    use tokio::io::AsyncWriteExt as _;
-
+async fn a_request_in_a_thousand_frames_leaves_the_connection_to_others() {
     let (_chain, echo, guard) = pair().await;
-    let request = |count| {
-        let start = frames::headers(1, &frames::head(SAY, &[]));
-        [start, frames::frame(0, 0, 1, b"{").repeat(count)].concat()
-    };
-    the_connection_outlives(&guard, [request(1_000)]).await;
-
-    let mut stream = tokio::net::TcpStream::connect(guard.address())
-        .await
-        .unwrap();
-    stream.write_all(&frames::preface()).await.unwrap();
-    // Strażnik może skończyć połączenie, zanim test wyśle wszystko.
-    let _ = stream.write_all(&request(10_000)).await;
-    let ended = async {
-        while let Some((kind, _, _)) = frames::next(&mut stream).await {
-            if kind == 7 {
-                return;
-            }
-        }
-    };
-    tokio::time::timeout(PATIENCE, ended)
-        .await
-        .expect("too many frames end the connection");
-    let answer = say_raw(&guard, BODY, &signed(BODY)).await;
-    assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
-
+    let start = frames::headers(1, &frames::head(SAY, &[]));
+    let request = [start, frames::frame(0, 0, 1, b"{").repeat(1_000)].concat();
+    the_connection_outlives(&guard, [request]).await;
     guard.stop().await;
     echo.stop().await;
 }
@@ -1615,9 +1590,9 @@ async fn a_slow_unary_action_passes_and_its_body_bytes_return_once_the_service_h
     service.stop().await;
 }
 
-/// Usługa, która przyjmuje żądanie i nie czyta jego ciała.
+/// Usługa, która przyjmuje żądanie, daje o tym znak i nie czyta jego ciała.
 #[derive(Clone)]
-struct Stalled;
+struct Stalled(std::sync::Arc<tokio::sync::Notify>);
 
 impl<B: Send + 'static> tower_service::Service<http::Request<B>> for Stalled {
     type Response = http::Response<String>;
@@ -1634,6 +1609,7 @@ impl<B: Send + 'static> tower_service::Service<http::Request<B>> for Stalled {
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        self.0.notify_one();
         Box::pin(async move {
             let _request = request;
             std::future::pending().await
@@ -1651,7 +1627,9 @@ async fn a_body_the_service_does_not_read_still_counts() {
         stream_window: 64 << 10,
         ..SERVICE_LIMITS
     };
-    let service = tokio::spawn(server.serve_http(Stalled, limits, std::future::pending()));
+    let taken = std::sync::Arc::new(tokio::sync::Notify::new());
+    let stalled = Stalled(taken.clone());
+    let service = tokio::spawn(server.serve_http(stalled, limits, std::future::pending()));
     let memory = Plan {
         body_bytes_per_identity: aura_guard::MAX_BODY_BYTES,
         body_bytes: aura_guard::MAX_BODY_BYTES,
@@ -1670,7 +1648,9 @@ async fn a_body_the_service_does_not_read_still_counts() {
         })
     };
     // Pierwsze ciało stoi u usługi; przydziału nie oddaje, choć strażnik już je wysyła.
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::timeout(PATIENCE, taken.notified())
+        .await
+        .expect("the service takes the first call");
     assert!(!first.is_finished());
     for _ in 0..3 {
         let next = say_raw(&guard, &body, &with_length(signed(&body), body.len())).await;

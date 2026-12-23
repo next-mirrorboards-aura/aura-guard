@@ -27,7 +27,7 @@ const KIB: usize = 1024;
 const USED_PERCENT: usize = 85;
 
 /// To, co nie rośnie z ruchem: procesy z bibliotekami (10 MiB), wolumeny w pamięci (2), stan zaufania
-/// przy `MAX_VALIDATORS` walidatorach w czasie odświeżenia (3), odczyty łańcuchów w toku
+/// w czasie odświeżenia (3: przy `MAX_VALIDATORS` walidatorach jeden krok lekkiego klienta), odczyty łańcuchów w toku
 /// z wywołaniami, które na nie czekają (4), okna połączeń z węzłami i pamięć odczytów (3).
 const FIXED: usize = 22 << 20;
 
@@ -47,9 +47,8 @@ pub const STREAMS: u32 = 16;
 pub const HEADERS: usize = 4 * KIB;
 
 /// Najwięcej bajtów nagłówków jednego żądania (nazwy i wartości), które brama przed strażnikiem może
-/// przepuścić, przy najwyżej [`GATEWAY_FIELDS`] polach. Od czterokrotności [`HEADERS`] albo od bloku
-/// dłuższego niż [`FRAME`] biblioteka HTTP/2 nie odpowiada 431, tylko kończy połączenie, które za
-/// bramą dzielą wszyscy; ta granica trzyma bramę poniżej obu progów.
+/// przepuścić, przy najwyżej [`GATEWAY_FIELDS`] polach. Przy tej granicy strażnik odmawia samemu
+/// żądaniu, a połączenie, które za bramą dzielą wszyscy, żyje dalej.
 pub const GATEWAY_HEADERS: usize = 8 * KIB;
 
 /// Najwięcej pól nagłówków jednego żądania, które brama może przepuścić (domyślnie w Envoyu).
@@ -100,8 +99,9 @@ const BODIES: usize = (3 * MAX_BODY_BYTES).div_ceil(8);
 /// Zapamiętane wywołania na jednostkę.
 const NONCES: usize = 384;
 
-/// Pamięć jednego zapamiętanego wywołania w spisach [`crate::nonces`], gdy każde jest od innej
-/// tożsamości, a węzły drzew są najrzadsze.
+/// Pamięć jednego zapamiętanego wywołania w spisach [`crate::nonces`]: do 266 bajtów z rachunku, gdy
+/// każde jest od innej tożsamości, a węzły drzew są zapełnione najsłabiej (5 z 11 miejsc);
+/// po wielu wymianach wpisów zmierzone 219.
 const NONCE: usize = 272;
 
 /// Jednostka, o którą rośnie strażnik.

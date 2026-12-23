@@ -16,7 +16,7 @@ use connectrpc::client::{ClientBody, ClientTransport, Http2Connection, SharedHtt
 use connectrpc::{
     ConnectError, ConnectRpcService, RequestContext, Router, ServiceRequest, ServiceResult,
 };
-use http::header::{self, HeaderMap, HeaderName};
+use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Request, Response, Uri, Version};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited};
@@ -217,11 +217,13 @@ where
         }
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            // Tylko to, czego potrzebuje odmowa: nagłówki żądania nie żyją dłużej niż jego sprawdzenie.
+            // Tylko to, czego potrzebuje odmowa, w osobnej kopii: wartość z żądania trzyma cały blok
+            // jego nagłówków, a one nie żyją dłużej niż sprawdzenie.
             let headers = request
                 .headers()
                 .get(header::CONTENT_TYPE)
-                .map(|kind| HeaderMap::from_iter([(header::CONTENT_TYPE, kind.clone())]))
+                .and_then(|kind| HeaderValue::from_bytes(kind.as_bytes()).ok())
+                .map(|kind| HeaderMap::from_iter([(header::CONTENT_TYPE, kind)]))
                 .unwrap_or_default();
             match inner.handle(request).await {
                 Ok(response) => Ok(response),
