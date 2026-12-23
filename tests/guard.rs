@@ -598,13 +598,13 @@ async fn a_nonce_passes_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_full_nonce_share_refuses_only_its_identity() {
+async fn a_full_memory_forgets_with_a_threshold_and_refuses_no_other_identity() {
     let chain = FakeChain::new();
     let echo = echo().await;
     let guard = guard(
         aura_guard::Settings {
             memory: Plan {
-                nonces_per_identity: 1,
+                nonces: 1,
                 ..plan()
             },
             ..settings()
@@ -614,17 +614,27 @@ async fn a_full_nonce_share_refuses_only_its_identity() {
     )
     .await;
 
-    assert_eq!(
-        say_raw(&guard, BODY, &signed(BODY)).await.status,
-        http::StatusCode::OK
-    );
-    refused(
-        &say_raw(&guard, BODY, &signed(BODY)).await,
-        "resource_exhausted",
-        "nonce_memory_full",
-    );
+    let (delegation, at) = (delegation(), now_ms());
+    let first = signed_at(&delegation, at - 100);
+    for headers in [&first, &signed_at(&delegation, at - 50)] {
+        let answer = say_raw(&guard, BODY, headers).await;
+        assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
+    }
+    // Pierwsze wywołanie strażnik zapomniał: jego powtórka i nowe wywołanie z tego samego czasu nie
+    // przechodzą, a odmowa mówi, że mogły już przejść, i podaje czas strażnika.
+    for headers in [&first, &signed_at(&delegation, at - 100)] {
+        let answer = say_raw(&guard, BODY, headers).await;
+        refused(&answer, "resource_exhausted", "call_overtaken");
+        assert!(String::from_utf8_lossy(&answer.body).contains("may have passed before"));
+        let guard_time: u64 = answer.headers["aura-guard-time"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(guard_time >= at);
+    }
 
-    // Inna tożsamość ma własny przydział.
+    // Inna tożsamość tego nie czuje.
     let now = now().seconds;
     let zosia = delegation_of(5, &ZOSIA, now - 60, now + 60);
     let answer = say_raw(&guard, BODY, &signed_with(&zosia, BODY)).await;
@@ -846,7 +856,7 @@ async fn a_silent_chain_and_a_slow_body_time_out() {
 /// dostaje odmowę od razu, a dzwoniący, którego widok zna, przechodzi przez cały zalew.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_known_caller_passes_while_strangers_wait_for_the_chain() {
-    let (chain, echo, guard) = pair().await;
+    let (chain, echo, guard) = roomy_pair().await;
     chain.know(1);
     chain.know(2);
     chain.go_silent();
@@ -1038,21 +1048,37 @@ async fn the_connection_outlives(guard: &Running, parts: impl IntoIterator<Item 
     }
 }
 
-/// Żądania w ramkach po bajcie nie zrywają połączenia, które dzwoniący dzielą: ani jedno, które
-/// przychodzi naraz, ani wiele, których ramki przychodzą już po odmowie.
+/// Tysiąc ramek po bajcie w żądaniu, które czeka, połączenie znosi. Biblioteka HTTP/2 trzyma ich
+/// skończoną liczbę: więcej kończy to jedno połączenie, a wywołania na innych przechodzą dalej.
 #[tokio::test(flavor = "multi_thread")]
-async fn requests_in_frames_of_one_byte_leave_the_connection_to_others() {
-    let (_chain, echo, guard) = pair().await;
-    let start = |stream| frames::headers(stream, &frames::head(SAY, &[]));
-    let bytes = |stream, count| frames::frame(0, 0, stream, b"{").repeat(count);
+async fn requests_in_frames_of_one_byte_end_at_most_their_own_connection() {
+    use tokio::io::AsyncWriteExt as _;
 
-    // Tyle ramek mieści bufor bramy (32 KiB).
-    the_connection_outlives(&guard, [[start(1), bytes(1, 3_200)].concat()]).await;
-    let refused = (0..24).flat_map(|round| {
-        let stream = 1 + 2 * round;
-        [start(stream), bytes(stream, 1_000)]
-    });
-    the_connection_outlives(&guard, refused).await;
+    let (_chain, echo, guard) = pair().await;
+    let request = |count| {
+        let start = frames::headers(1, &frames::head(SAY, &[]));
+        [start, frames::frame(0, 0, 1, b"{").repeat(count)].concat()
+    };
+    the_connection_outlives(&guard, [request(1_000)]).await;
+
+    let mut stream = tokio::net::TcpStream::connect(guard.address())
+        .await
+        .unwrap();
+    stream.write_all(&frames::preface()).await.unwrap();
+    // Strażnik może skończyć połączenie, zanim test wyśle wszystko.
+    let _ = stream.write_all(&request(10_000)).await;
+    let ended = async {
+        while let Some((kind, _, _)) = frames::next(&mut stream).await {
+            if kind == 7 {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, ended)
+        .await
+        .expect("too many frames end the connection");
+    let answer = say_raw(&guard, BODY, &signed(BODY)).await;
+    assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
 
     guard.stop().await;
     echo.stop().await;
@@ -1733,6 +1759,271 @@ async fn a_replay_in_the_last_millisecond_of_the_window_is_a_used_nonce() {
     echo.stop().await;
 }
 
+/// Zegar, który stoi na `now`; pierwszy odczyt po [`Stepped::hold`] daje znak i oddaje swój czas
+/// dopiero po następnym znaku albo po pół sekundy.
+struct Stepped {
+    now: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    held: std::sync::Arc<std::sync::Mutex<Option<Hold>>>,
+}
+
+type Hold = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+
+impl Stepped {
+    fn at(now: u64) -> Self {
+        Self {
+            now: std::sync::Arc::new(now.into()),
+            held: std::sync::Arc::default(),
+        }
+    }
+
+    fn set(&self, now: u64) {
+        self.now.store(now, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Zatrzymuje następny odczyt: znak, że nadszedł, i znak, że może oddać czas.
+    fn hold(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, is_reached) = std::sync::mpsc::channel();
+        let (go, may_go) = std::sync::mpsc::channel();
+        *self.held.lock().unwrap() = Some((reached, may_go));
+        (is_reached, go)
+    }
+
+    fn clock(&self) -> aura_guard::clock::Clock {
+        let (now, held) = (self.now.clone(), self.held.clone());
+        std::sync::Arc::new(move || {
+            let read = now.load(std::sync::atomic::Ordering::SeqCst);
+            let hold = held.lock().unwrap().take();
+            if let Some((reached, may_go)) = hold {
+                reached.send(()).unwrap();
+                let _ = may_go.recv_timeout(Duration::from_millis(500));
+            }
+            std::time::UNIX_EPOCH + Duration::from_millis(read)
+        })
+    }
+}
+
+/// Nagłówki wywołania [`BODY`] delegacją `delegation`, podpisanego w chwili `time_ms`.
+fn signed_at(delegation: &[u8], time_ms: u64) -> Vec<(&'static str, String)> {
+    vec![
+        ("aura-delegation", call::encode_header(delegation)),
+        (
+            "aura-signature",
+            Signature {
+                time_ms,
+                ..Signature::new()
+            }
+            .header(SAY, delegation, BODY),
+        ),
+    ]
+}
+
+/// Wywołanie o nagłówkach `headers`, które przeszło sprawdzenia przed ciałem i czeka na znak, żeby
+/// wysłać [`BODY`].
+async fn before_its_body(
+    guard: &std::sync::Arc<Running>,
+    chain: &FakeChain,
+    headers: &[(&'static str, String)],
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Answer>,
+) {
+    let (go, may_go) = tokio::sync::oneshot::channel();
+    let before = chain.queries();
+    let (guard, headers) = (guard.clone(), headers.to_vec());
+    let task = tokio::spawn(async move {
+        send_request(
+            &guard,
+            http::Method::POST,
+            SAY,
+            "application/json",
+            gated_body(BODY, may_go),
+            &headers,
+        )
+        .await
+    });
+    waits_for_its_body(chain, before).await;
+    (go, task)
+}
+
+/// Dwie kopie jednego wywołania na końcu okna: druga odczytuje zegar w ostatniej milisekundzie,
+/// a zanim zapisze swój nonce, inne wywołanie milisekundę później zapomina wpis pierwszej.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_at_the_end_of_the_window_does_not_pass_when_another_call_forgets_the_first() {
+    let t = now_ms() - 1_000;
+    let clock = Stepped::at(t);
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let guard =
+        std::sync::Arc::new(clocked(settings(), chain.clone(), echo.uri(), clock.clock()).await);
+    let headers = signed_at(&delegation(), t);
+    let (go, copy) = before_its_body(&guard, &chain, &headers).await;
+    let first = say_raw(&guard, BODY, &headers).await;
+    assert_eq!(first.status, http::StatusCode::OK, "{:?}", first.body);
+
+    clock.set(t + call::PAST_MS);
+    let (reached, may_go) = clock.hold();
+    go.send(()).unwrap();
+    tokio::task::spawn_blocking(move || reached.recv_timeout(PATIENCE).unwrap())
+        .await
+        .unwrap();
+    clock.set(t + call::PAST_MS + 1);
+    let other = {
+        let guard = guard.clone();
+        let headers = signed_at(&zosia_delegation(), t + call::PAST_MS);
+        tokio::spawn(async move { say_raw(&guard, BODY, &headers).await })
+    };
+    // Kto trzyma pamięć przed zegarem, tego inne wywołanie nie wyprzedzi: czeka na swoją kolej.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let _ = may_go.send(());
+
+    refused(&copy.await.unwrap(), "unauthenticated", "nonce_used");
+    let other = other.await.unwrap();
+    assert_eq!(other.status, http::StatusCode::OK, "{:?}", other.body);
+
+    std::sync::Arc::try_unwrap(guard)
+        .ok()
+        .expect("only the test holds the guard")
+        .stop()
+        .await;
+    echo.stop().await;
+}
+
+/// Zegar, który uciekł i wrócił, nie otwiera drogi wywołaniu zapomnianemu w międzyczasie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_does_not_pass_again_after_the_clock_jumps_ahead_and_back() {
+    let t = now_ms() - 1_000;
+    let clock = Stepped::at(t);
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let guard = clocked(settings(), chain, echo.uri(), clock.clock()).await;
+    let headers = signed_at(&delegation(), t);
+    let first = say_raw(&guard, BODY, &headers).await;
+    assert_eq!(first.status, http::StatusCode::OK, "{:?}", first.body);
+
+    let ahead = t + 5 * call::PAST_MS;
+    clock.set(ahead);
+    let other = say_raw(&guard, BODY, &signed_at(&zosia_delegation(), ahead)).await;
+    assert_eq!(other.status, http::StatusCode::OK, "{:?}", other.body);
+
+    clock.set(t + 1);
+    let again = say_raw(&guard, BODY, &headers).await;
+    refused(&again, "resource_exhausted", "call_overtaken");
+    let later = say_raw(&guard, BODY, &signed_at(&delegation(), t + 1)).await;
+    assert_eq!(later.status, http::StatusCode::OK, "{:?}", later.body);
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
+/// Dwie kopie jednego wywołania przeszły sprawdzenia przed ciałem, a między ich końcami strażnik
+/// zapomniał pierwszą z braku miejsca: druga nie przechodzi.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_does_not_pass_when_the_first_was_forgotten_for_room() {
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let guard = std::sync::Arc::new(
+        guard(
+            Settings {
+                memory: Plan {
+                    nonces: 1,
+                    ..plan()
+                },
+                ..settings()
+            },
+            chain.clone(),
+            echo.uri(),
+        )
+        .await,
+    );
+    let (delegation, at) = (delegation(), now_ms());
+    let headers = signed_at(&delegation, at - 100);
+    let (go, copy) = before_its_body(&guard, &chain, &headers).await;
+    for headers in [&headers, &signed_at(&delegation, at - 50)] {
+        let answer = say_raw(&guard, BODY, headers).await;
+        assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
+    }
+    go.send(()).unwrap();
+    refused(&copy.await.unwrap(), "resource_exhausted", "call_overtaken");
+
+    std::sync::Arc::try_unwrap(guard)
+        .ok()
+        .expect("only the test holds the guard")
+        .stop()
+        .await;
+    echo.stop().await;
+}
+
+/// Miejsce w pamięci zajmuje tylko wywołanie, które przeszło: odmowa polityki, podpisu albo ciała
+/// nie zostawia wpisu ani nie wypiera cudzego.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_call_takes_no_place_and_forgets_nothing() {
+    let chain = FakeChain::new();
+    let echo = echo().await;
+    let guard = guard(
+        Settings {
+            memory: Plan {
+                nonces: 1,
+                ..plan()
+            },
+            ..settings()
+        },
+        chain.clone(),
+        echo.uri(),
+    )
+    .await;
+    let (delegation, at) = (delegation(), now_ms());
+    let first = signed_at(&delegation, at - 100);
+    let answer = say_raw(&guard, BODY, &first).await;
+    assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
+
+    chain.gate(ready(2, ALLOW_NAMESPACE_99));
+    let answer = say_raw(&guard, BODY, &signed_at(&delegation, at - 50)).await;
+    refused(&answer, "permission_denied", "policy_denied");
+    chain.gate(ready(2, ALLOW_ANYONE));
+    let answer = say_raw(&guard, b"{}", &signed_at(&delegation, at - 50)).await;
+    refused(&answer, "unauthenticated", "signature_invalid");
+    let stranger = Signature {
+        key: STRANGER,
+        time_ms: at - 50,
+        ..Signature::new()
+    };
+    let stranger = vec![
+        ("aura-delegation", call::encode_header(&delegation)),
+        ("aura-signature", stranger.header(SAY, &delegation, BODY)),
+    ];
+    refused(
+        &say_raw(&guard, BODY, &stranger).await,
+        "unauthenticated",
+        "signature_invalid",
+    );
+    // Zły podpis nie mówi, gdzie jest próg.
+    let old = Signature {
+        key: STRANGER,
+        time_ms: at - 200,
+        ..Signature::new()
+    };
+    let old = vec![
+        ("aura-delegation", call::encode_header(&delegation)),
+        ("aura-signature", old.header(SAY, &delegation, BODY)),
+    ];
+    refused(
+        &say_raw(&guard, BODY, &old).await,
+        "unauthenticated",
+        "signature_invalid",
+    );
+
+    refused(
+        &say_raw(&guard, BODY, &first).await,
+        "unauthenticated",
+        "nonce_used",
+    );
+    let answer = say_raw(&guard, BODY, &signed_at(&delegation, at - 99)).await;
+    assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replay_is_refused_before_the_chain_and_the_body() {
     let (chain, echo, guard) = pair().await;
@@ -1783,6 +2074,12 @@ async fn hold_body(
             .await
         })
     };
+    waits_for_its_body(chain, before).await;
+    task
+}
+
+/// Czeka, aż wywołanie wysłane po `before` pytaniach łańcucha dojdzie do czekania na ciało.
+async fn waits_for_its_body(chain: &FakeChain, before: usize) {
     let deadline = tokio::time::Instant::now() + PATIENCE;
     while chain.queries() < before + 3 {
         assert!(
@@ -1792,7 +2089,6 @@ async fn hold_body(
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    task
 }
 
 fn zosia_delegation() -> Vec<u8> {

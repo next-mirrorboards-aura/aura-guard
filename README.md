@@ -423,7 +423,7 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
 5. Delegacja (FW-103): numer tożsamości z delegacji służy tylko do pytania łańcucha Mirrorboards.
    Wszystkie pytania łańcucha jednego wywołania idą przez jeden widok kopii (jedna wysokość).
    Odpowiedź, której widok nie ma w pamięci, wymaga miejsca na czekanie, a bez niego odmowa jest od
-   razu (`calls_exhausted`): 16 miejsc wspólnych przed podpisem, 32 po nim, w tym 4 na tożsamość
+   razu (`calls_exhausted`): 16 miejsc wspólnych przed podpisem, 64 po nim, w tym 16 na tożsamość
    (`src/waiting.rs`). Odczyty sprzed podpisu zostają w pamięci dopiero, gdy podpis przejdzie.
    Strażnik sprawdza podpis i treść delegacji kluczem tożsamości z łańcucha, zaraz potem podpis
    wywołania kluczem z delegacji, dopiero wtedy pyta o odwołanie; po nim, na świeżym zegarze,
@@ -460,11 +460,14 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    1 MiB (FW-294): każda koperta, a bez kopert (Connect bez strumienia) całe ciało. Ciało, które
    kończy się w kopercie, to `body_unreadable`. Jego SHA-256 musi się zgadzać z podpisem, a okno
    podpisu i okres delegacji nie mogą się skończyć, zanim ciało dojdzie.
-9. Pamięć nonce: numer tożsamości i nonce raz w oknie (włącznie z jego końcem). Każda tożsamość
-   ma przydział żywych wpisów, a strażnik ich limit ([Pamięć](#pamięć)); pełny odmawia, nie
-   zapomina. Wpisy po terminie
-   wypadają z kolejki wygasania przy kolejnych zapisach, bez przeglądania całej pamięci.
-   Restart zapomina wszystko.
+9. Pamięć nonce (`src/nonces.rs`): jeden podpis przechodzi najwyżej raz. Wpis to numer tożsamości, czas podpisu
+   i nonce. Miejsc jest stała liczba ([Pamięć](#pamięć)); gdy ich brakuje, strażnik zapomina najstarszy podpis
+   tej tożsamości, która ma ich najwięcej, więc kto dzwoni dużo, skraca okno sobie. Zapomniany
+   podpis, z braku miejsca albo po końcu okna, zostawia próg czasu: podpis nie późniejszy niż próg
+   to `call_overtaken` z czasem strażnika w nagłówku `aura-guard-time`. Taka odmowa nie mówi, czy to
+   wywołanie już się wykonało. Próg sprawdza też krok 5, zaraz po podpisie, a rozstrzyga zapis,
+   który odczytuje zegar z pamięcią na wyłączność. Restart zapomina wszystko; powtórkę zatrzymuje
+   wtedy instancja strażnika w podpisie.
 10. Przekazanie przez h2c, z odpowiedzią usługi (nagłówkami) w limicie czasu. Strumień (Connect
     z typem treści `application/connect+…`, każde wywołanie gRPC i gRPC-Web) ma
     `AURA_GUARD_STREAM_TIMEOUT`: usługa otwiera strumień od razu, a potem trwa on dowolnie.
@@ -570,7 +573,7 @@ z żądania.
 | `policy_unavailable`, `other_guard`, `other_lease`, `other_place`, `no_catalog_entry`, `unbound` | `failed_precondition` |
 | `moved` | `aborted` |
 | `service_not_here`, `request_not_supported` | `unimplemented` |
-| `body_too_large`, `nonce_memory_full`, `calls_exhausted`, `bodies_exhausted`, `answer_too_large` | `resource_exhausted` |
+| `body_too_large`, `call_overtaken`, `calls_exhausted`, `bodies_exhausted`, `answer_too_large` | `resource_exhausted` |
 | `answer_not_supported` | `internal` |
 | `body_unreadable` | `invalid_argument` |
 | `body_too_slow` | `deadline_exceeded` |
@@ -645,17 +648,17 @@ Strażnika usługi na najmie uruchamia `aura-cell` w komórce (S4), także na lo
 ### Pamięć
 
 Strażnik wie, ile pamięci ma jego kontener, i z tego liczy, ile trzyma naraz (`src/memory.rs`):
-połączenia, bajty ciał i nonce. Gdy miejsca nie ma, odmawia, zanim pamięci zabraknie. Limit podaje
+połączenia, bajty ciał i nonce. Gdy miejsca na połączenie albo ciało nie ma, odmawia, zanim pamięci zabraknie. Limit podaje
 w bajtach ten, kto uruchamia kontener: `AURA_CELL_GUARD_MEMORY` w komórce, `AURA_SHARED_MEMORY`
 we wspólnej usłudze. Brak wartości, mniej niż 64 MiB albo więcej wywołań w locie, niż ta pamięć
 uniesie, to odmowa startu. Skrót konfiguracji limitu nie obejmuje: żadne sprawdzenie od niego nie
 zależy.
 
-| Pamięć | Ciała 1 MiB naraz | Ciała 1 MiB naraz jednej tożsamości |
-|---|---|---|
-| 64 MiB | 6 | 2 |
-| 128 MiB | 20 | 5 |
-| 256 MiB | 47 | 11 |
+| Pamięć | Ciała 1 MiB naraz | Ciała 1 MiB naraz jednej tożsamości | Połączenia | Zapamiętane wywołania |
+|---|---|---|---|---|
+| 64 MiB | 6 | 2 | 16 | 6144 |
+| 128 MiB | 18 | 4 | 49 | 18 816 |
+| 256 MiB | 43 | 10 | 115 | 44 160 |
 
 Nagłówki żądania mają najwyżej 4 KiB (nazwy, wartości i 32 bajty na pole); większe dostają 431.
 Brama przed strażnikiem może przepuścić najwyżej 8 KiB nazw i wartości w 100 polach
@@ -732,7 +735,8 @@ przed sprawdzeniem nagłówków i treści podpisu, powtórka bez łańcucha i ci
 przed pytaniem o odwołanie, nonce wolny po odmowie), limity czasu (łańcuch, ciało, usługa),
 koniec okna i delegacji w trakcie ciała, limity wywołań w locie (129. obserwator `watch
 --follow` dostaje szybką odmowę, a po zamknięciu jednego strumienia wywołanie przechodzi),
-limit ciał w locie, przydział nonce na tożsamość i kształt odmowy na drucie. Testy
+limit ciał w locie i kształt odmowy na drucie. Ten sam podpis nie przechodzi drugi raz na końcu
+okna, po skoku zegara ani po zapomnieniu z braku miejsca. Testy
 `tests/life.rs` prowadzą życie strażnika przez `life::live` z atrapą lekkiego klienta: odmowy
 dostawy (FW-309, nie sam klucz stanu), start do wysokości z pakietu, token w pliku dopiero
 w obsłudze, odmowę wywołania podpisanego dla wcześniejszego uruchomienia, odmowę na zawsze bez

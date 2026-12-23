@@ -22,10 +22,6 @@ const CALLERS: usize = 64;
 /// strażnik jeszcze nie zna.
 const CALLERS_PER_IDENTITY: usize = 16;
 
-/// Najwięcej wywołań, które naraz czekają na łańcuch.
-#[cfg(test)]
-pub(crate) const PLACES: usize = STRANGERS + CALLERS;
-
 /// Pule strażnika.
 #[derive(Debug)]
 pub(crate) struct Waiting {

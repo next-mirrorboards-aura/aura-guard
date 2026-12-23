@@ -74,27 +74,35 @@ const STREAM: usize = HEADERS_HELD + REQUEST_WINDOW + 8 * KIB;
 /// Okno strumienia od dzwoniącego: tyle bajtów ciała strażnik trzyma, zanim zacznie je czytać.
 const REQUEST_WINDOW: usize = 16 * KIB;
 
-/// Okno połączenia od dzwoniących. Nie wyznacza pamięci: bajty ograniczają okna strumieni
-/// ([`STREAM`]). Połowa okna to zapas biblioteki HTTP/2 na małe ramki; ramki, które przychodzą po
-/// odmowie, zabierają go do końca połączenia, a jego wyczerpanie zrywa połączenie, które za bramą
-/// dzielą wszyscy. Dlatego jest tak duże, jak pozwala protokół w okrągłych liczbach.
-const CONNECTION_WINDOW: u32 = 1 << 30;
+/// Okno połączenia od dzwoniących. Mieści okna wszystkich jego strumieni, więc wywołania, które stoją,
+/// nie zatrzymują ciał innych na tym samym połączeniu. Od niego zależy też, ile małych ramek
+/// trzyma biblioteka HTTP/2 ([`SMALL_FRAMES`]), dlatego jest tylko dwa razy większe, niż musi.
+const CONNECTION_WINDOW: usize = 2 * STREAMS as usize * REQUEST_WINDOW;
+
+/// Najwięcej małych ramek, które biblioteka HTTP/2 trzyma dla połączenia, zanim strażnik je
+/// przeczyta: na ich narzut daje połowę okna, a ramka z jednym bajtem kosztuje 255.
+const SMALL_FRAMES: usize = CONNECTION_WINDOW / 2 / 255 + 1;
+
+/// Pamięć jednej małej ramki w buforze biblioteki HTTP/2.
+const SMALL_FRAME: usize = 256;
 
 /// Bufor gniazda na odbiór i osobno na wysyłkę; jądro Linuksa liczy podwójną wartość.
-const SOCKET_BUFFER: usize = 64 * KIB;
+const SOCKET_BUFFER: usize = 32 * KIB;
 
 /// Jedno połączenie od dzwoniącego: bufory gniazda w obie strony, bufory biblioteki HTTP
 /// i wszystkie strumienie.
-const CONNECTION: usize = 4 * SOCKET_BUFFER + 48 * KIB + STREAMS as usize * STREAM;
+const CONNECTION: usize =
+    4 * SOCKET_BUFFER + 48 * KIB + STREAMS as usize * STREAM + SMALL_FRAMES * SMALL_FRAME;
 
 /// Bajty ciał na jednostkę: trzy ósme największego ciała, w górę.
 const BODIES: usize = (3 * MAX_BODY_BYTES).div_ceil(8);
 
-/// Żywe nonce na jednostkę.
-const NONCES: usize = 512;
+/// Zapamiętane wywołania na jednostkę.
+const NONCES: usize = 384;
 
-/// Pamięć jednego nonce w obu zbiorach, z zapasem na ich wzrost.
-const NONCE: usize = 128;
+/// Pamięć jednego zapamiętanego wywołania w spisach [`crate::nonces`], gdy każde jest od innej
+/// tożsamości, a węzły drzew są najrzadsze.
+const NONCE: usize = 272;
 
 /// Jednostka, o którą rośnie strażnik.
 const UNIT: usize = CONNECTION + BODIES + NONCES * NONCE;
@@ -118,10 +126,8 @@ pub struct Plan {
     pub body_bytes: usize,
     /// Bajty ciał w locie jednej tożsamości; nie mniej niż [`MAX_BODY_BYTES`].
     pub body_bytes_per_identity: usize,
-    /// Żywe nonce całego strażnika.
+    /// Zapamiętane wywołania całego strażnika.
     pub nonces: usize,
-    /// Żywe nonce jednej tożsamości.
-    pub nonces_per_identity: usize,
 }
 
 /// Limit pamięci, w którym strażnik się nie zmieści.
@@ -169,20 +175,17 @@ impl Plan {
             body_bytes,
             body_bytes_per_identity,
             nonces,
-            nonces_per_identity: nonces / 4,
         })
     }
 
-    /// Granice portu strażnika dla korei. Okno połączenia mieści okna wszystkich wywołań, które stoją,
-    /// zanim strażnik zacznie czytać ich ciała ([`crate::waiting`]): za bramą wszyscy
-    /// dzielą kilka połączeń, a stojący nie mogą zatrzymać ciał innych.
+    /// Granice portu strażnika dla korei.
     pub(crate) fn limits(&self) -> Limits {
         let fits = |bytes: usize| u32::try_from(bytes).expect("the windows of the plan are small");
         Limits {
             connections: self.connections,
             streams: NonZeroU32::new(STREAMS).expect("a connection has a stream"),
             stream_window: fits(REQUEST_WINDOW),
-            connection_window: CONNECTION_WINDOW,
+            connection_window: fits(CONNECTION_WINDOW),
             header_list: fits(HEADERS),
             socket_buffer: SOCKET_BUFFER,
             preface: PREFACE,
@@ -212,7 +215,11 @@ mod tests {
     #[test]
     fn everything_the_guard_holds_at_once_fits_in_its_limit() {
         let mut fewer = 0;
-        for (mebibytes, files, files_of_one) in [(64, 6, 2), (128, 20, 5), (256, 47, 11)] {
+        for (mebibytes, files, files_of_one, connections, nonces) in [
+            (64, 6, 2, 16, 6_144),
+            (128, 18, 4, 49, 18_816),
+            (256, 43, 10, 115, 44_160),
+        ] {
             let limit = mebibytes << 20;
             let plan = Plan::of(limit, CALLS).unwrap();
             let sum = FIXED + CALLS * CALL + plan.connections * UNIT;
@@ -224,6 +231,7 @@ mod tests {
                 files_of_one,
                 "{mebibytes}"
             );
+            assert_eq!((plan.connections, plan.nonces), (connections, nonces));
             assert!(plan.connections > fewer);
             fewer = plan.connections;
         }
@@ -247,11 +255,11 @@ mod tests {
         assert!(Plan::of(usize::MAX, 1000).is_ok());
     }
 
-    /// Okno połączenia mieści okna wszystkich wywołań, które stoją przed czytaniem ciała.
+    /// Okno połączenia mieści okna wszystkich jego strumieni i zostaje dość na ciało, które płynie.
     #[test]
     fn calls_that_wait_do_not_stop_the_bodies_of_others() {
         let limits = Plan::of(SMALLEST, CALLS).unwrap().limits();
-        let waiting = u32::try_from(crate::waiting::PLACES).unwrap();
-        assert!(limits.connection_window > waiting * limits.stream_window);
+        let streams = limits.streams.get();
+        assert!(limits.connection_window > streams * limits.stream_window);
     }
 }

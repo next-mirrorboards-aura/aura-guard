@@ -146,7 +146,12 @@ pub(crate) async fn before_body<L: Ledger>(
         .nonces
         .lock()
         .expect("the nonce lock is not poisoned")
-        .used(number, screened.nonce(), millis(clock()));
+        .used(
+            number,
+            screened.nonce(),
+            screened.time_ms(),
+            millis(clock()),
+        );
     if used {
         return Err(nonce_used());
     }
@@ -173,6 +178,15 @@ pub(crate) async fn before_body<L: Ledger>(
     // Podpis wywołania zaraz po delegacji: zły nie kosztuje pytania o odwołanie.
     let call = call::verify(&signature, verified.key(), &request, millis(clock()))
         .map_err(|error| call_refusal(error, settings, clock))?;
+    // Dopiero po podpisie: próg mówi, kto dużo dzwoni. Rozstrzyga zapis po ciele.
+    let overtaken = held
+        .nonces
+        .lock()
+        .expect("the nonce lock is not poisoned")
+        .overtaken(issuer.number, call.time_ms());
+    if overtaken {
+        return Err(call_overtaken(millis(clock())));
+    }
     // Od tego miejsca czeka znana tożsamość, a nie ktoś, kto tylko podał numer.
     view.signed();
     let line = Line::Caller(&held.waiting, issuer.number);
@@ -325,8 +339,9 @@ pub(crate) async fn before_body<L: Ledger>(
     })
 }
 
-/// Kończy sprawdzenie ciałem `body`: skrót z podpisu, okno wywołania, okres delegacji i życie
-/// korzenia, na którym sprawdzono dzwoniącego, na świeżym zegarze, nonce.
+/// Kończy sprawdzenie ciałem `body`: skrót z podpisu, a potem na jednym zegarze, odczytanym
+/// z pamięcią nonce na wyłączność, okno wywołania, okres delegacji, życie korzenia, na którym
+/// sprawdzono dzwoniącego, i zapis nonce.
 pub(crate) fn after_body(
     pending: Pending,
     body: &[u8],
@@ -339,6 +354,8 @@ pub(crate) fn after_body(
         .check_body(body)
         .map_err(|error| call_refusal(error, settings, clock))?;
 
+    // Najpierw blokada, potem zegar: okno i pamięć muszą patrzeć na ten sam czas.
+    let mut nonces = held.nonces.lock().expect("the nonce lock is not poisoned");
     let at = clock();
     in_window(&pending.call, millis(at))?;
     let now = timestamp(at);
@@ -352,25 +369,16 @@ pub(crate) fn after_body(
         )));
     }
 
-    held.nonces
-        .lock()
-        .expect("the nonce lock is not poisoned")
+    nonces
         .remember(
             pending.identity,
             pending.call.nonce(),
-            pending.call.expires_ms(),
+            pending.call.time_ms(),
             millis(at),
         )
         .map_err(|error| match error {
             NonceError::Used => nonce_used(),
-            NonceError::Identity => Refusal::new(
-                Reason::NonceMemoryFull,
-                "the identity has too many calls in the window",
-            ),
-            NonceError::Total => Refusal::new(
-                Reason::NonceMemoryFull,
-                "this guard has too many calls in the window",
-            ),
+            NonceError::Overtaken => call_overtaken(millis(at)),
         })?;
 
     Ok(pending.caller)
@@ -390,6 +398,15 @@ fn in_window(call: &VerifiedCall, now_ms: u64) -> Result<(), Refusal> {
 
 fn nonce_used() -> Refusal {
     Refusal::new(Reason::NonceUsed, "the nonce was used")
+}
+
+/// Odmowa wywołania, o którym strażnik w chwili `now_ms` już nie wie, czy przeszło.
+fn call_overtaken(now_ms: u64) -> Refusal {
+    Refusal::new(
+        Reason::CallOvertaken,
+        "the call may have passed before: it is not signed later than the calls this guard has forgotten",
+    )
+    .with_header(GUARD_TIME_HEADER, now_ms)
 }
 
 /// Bajty nagłówka `name`: dokładnie jeden, w base64 kanonicznym.

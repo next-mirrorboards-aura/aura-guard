@@ -617,7 +617,7 @@ async fn loaded(threads: &'static str, limit: usize) {
 }
 
 /// Bufor gniazda z `src/memory.rs`.
-const SOCKET: usize = 64 << 10;
+const SOCKET: usize = 32 << 10;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_guard_stays_within_the_memory_it_was_given() {

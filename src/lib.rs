@@ -28,7 +28,7 @@
 //!    bajtów ciał tożsamości i w limicie strażnika ([`quota`]); najwyżej tyle bajtów w czasie
 //!    [`Settings::body_timeout`], jego skrót z podpisu, potem znów okno wywołania i okres
 //!    delegacji. Bajty wracają, gdy usługa weźmie ciało;
-//! 9. pamięć nonce z przydziałem na tożsamość ([`nonces`]);
+//! 9. pamięć nonce ([`nonces`]), na tym samym odczycie zegara co ostatnie okna;
 //! 10. przekazanie, z odpowiedzią usługi (nagłówkami) w [`Settings::stream_timeout`] dla strumienia
 //!     (Connect, gRPC, gRPC-Web) albo w [`Settings::unary_timeout`] dla wywołania Connect bez
 //!     strumienia: bez żadnego

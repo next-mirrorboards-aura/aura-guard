@@ -1,92 +1,183 @@
-//! Pamięć nonce: raz na tożsamość w oknie, z przydziałem żywych wpisów na tożsamość; pełny
-//! przydział odmawia tylko tej tożsamości zamiast zapominać jej żywe wpisy.
+//! Pamięć nonce: jeden podpis przechodzi najwyżej raz, także gdy pamięć jest pełna, a zegar skacze;
+//! miejsce oddaje ten, kto ma go najwięcej.
+
+use std::collections::HashSet;
 
 use aura_guard::nonces::{NonceError, Nonces};
+use mirrorboards_chain_sdk::call::{FUTURE_MS, PAST_MS};
 
 const MANIA: u64 = 1;
 const ZOSIA: u64 = 5;
+/// Chwila, w której zaczynają się testy.
+const NOW: u64 = 1_000_000;
+
+fn nonce(number: u64) -> [u8; 16] {
+    u128::from(number).to_be_bytes()
+}
 
 #[test]
-fn a_nonce_is_remembered_until_its_window_ends_inclusive() {
-    let mut nonces = Nonces::new(100, 8);
-    assert_eq!(nonces.remember(MANIA, &[1; 16], 100, 0), Ok(()));
-    assert_eq!(
-        nonces.remember(MANIA, &[1; 16], 100, 50),
-        Err(NonceError::Used)
-    );
+fn a_call_is_remembered_until_its_window_ends_inclusive() {
+    let mut nonces = Nonces::new(100);
+    let end = NOW + PAST_MS;
+    assert_eq!(nonces.remember(MANIA, &nonce(1), NOW, NOW), Ok(()));
     // Podpis przechodzi sprawdzenie czasu także w ostatniej chwili okna: wpis jeszcze żyje.
-    assert_eq!(
-        nonces.remember(MANIA, &[1; 16], 100, 100),
-        Err(NonceError::Used)
-    );
-    assert_eq!(nonces.remember(ZOSIA, &[1; 16], 100, 50), Ok(()));
-    assert_eq!(nonces.remember(MANIA, &[2; 16], 100, 50), Ok(()));
-    // Po końcu okna ten sam podpis i tak nie przejdzie; wpis może wrócić.
-    assert_eq!(nonces.remember(MANIA, &[1; 16], 300, 101), Ok(()));
-}
-
-#[test]
-fn a_full_share_refuses_only_its_identity_and_forgets_only_what_has_expired() {
-    let mut nonces = Nonces::new(100, 2);
-    nonces.remember(MANIA, &[1; 16], 100, 0).unwrap();
-    nonces.remember(MANIA, &[2; 16], 200, 0).unwrap();
-    assert_eq!(
-        nonces.remember(MANIA, &[3; 16], 300, 50),
-        Err(NonceError::Identity)
-    );
-    assert_eq!(nonces.remember(ZOSIA, &[3; 16], 300, 50), Ok(()));
-    assert_eq!(nonces.len(), 3);
-
-    // W chwili 101 pierwszy wpis wygasł: zwalnia miejsce, drugi zostaje.
-    assert_eq!(nonces.remember(MANIA, &[3; 16], 300, 101), Ok(()));
-    assert_eq!(
-        nonces.remember(MANIA, &[2; 16], 300, 101),
-        Err(NonceError::Used)
-    );
-    assert_eq!(nonces.len(), 3);
-}
-
-#[test]
-fn expired_entries_of_every_identity_are_forgotten_on_the_way() {
-    let mut nonces = Nonces::new(100, 4);
-    for identity in 10..20 {
-        nonces.remember(identity, &[1; 16], 100, 0).unwrap();
+    for now in [NOW, end] {
+        assert!(nonces.used(MANIA, &nonce(1), NOW, now));
+        assert_eq!(
+            nonces.remember(MANIA, &nonce(1), NOW, now),
+            Err(NonceError::Used)
+        );
     }
-    assert_eq!(nonces.len(), 10);
+    assert!(!nonces.used(ZOSIA, &nonce(1), NOW, NOW));
+    assert_eq!(nonces.remember(ZOSIA, &nonce(1), NOW, NOW), Ok(()));
+    // Ten sam nonce z innym czasem to inny podpis.
+    assert_eq!(nonces.remember(MANIA, &nonce(1), NOW + 1, NOW), Ok(()));
+    assert_eq!((nonces.len(), nonces.identities()), (3, 2));
 
-    // Każdy zapis po terminie zapomina wygasłe wpisy wszystkich tożsamości.
-    nonces.remember(MANIA, &[1; 16], 300, 101).unwrap();
-    assert_eq!(nonces.len(), 1);
-    assert_eq!(nonces.identities(), 1);
+    assert!(!nonces.used(MANIA, &nonce(1), NOW, end + 1));
+    assert_eq!((nonces.len(), nonces.identities()), (1, 1));
+}
+
+/// Wpis zapomniany po terminie zostawia próg: powtórka z zegarem, który stoi wcześniej, nie przechodzi.
+#[test]
+fn an_expired_call_does_not_pass_again_when_the_clock_goes_back() {
+    for later in [NOW + PAST_MS + 1, NOW + 300_000] {
+        let mut nonces = Nonces::new(100);
+        nonces.remember(MANIA, &nonce(1), NOW, NOW).unwrap();
+        assert!(!nonces.used(ZOSIA, &nonce(9), later, later));
+        assert!(nonces.is_empty());
+        for now in [NOW + PAST_MS, NOW] {
+            assert_eq!(
+                nonces.remember(MANIA, &nonce(1), NOW, now),
+                Err(NonceError::Overtaken)
+            );
+        }
+        // Próg to czas podpisu, a nie wskazanie zegara: późniejszy podpis przechodzi od razu.
+        assert_eq!(nonces.remember(MANIA, &nonce(2), NOW + 1, NOW), Ok(()));
+        assert_eq!(nonces.remember(ZOSIA, &nonce(2), NOW + 1, NOW), Ok(()));
+    }
 }
 
 #[test]
-fn a_lookup_finds_live_nonces_and_remembers_nothing() {
-    let mut nonces = Nonces::new(100, 8);
-    assert!(!nonces.used(MANIA, &[1; 16], 0));
-    assert!(nonces.is_empty());
+fn the_identity_with_the_most_calls_gives_its_place_and_only_it_pays() {
+    let mut nonces = Nonces::new(4);
+    nonces.remember(ZOSIA, &nonce(1), NOW - 50, NOW).unwrap();
+    // Przychodzą nie po kolei: wypada najwcześniejszy podpis, a nie pierwszy przybyły.
+    for time in [NOW - 10, NOW - 30, NOW - 20] {
+        nonces.remember(MANIA, &nonce(1), time, NOW).unwrap();
+    }
+    nonces.remember(MANIA, &nonce(1), NOW, NOW).unwrap();
+    assert_eq!(nonces.len(), 4);
+    assert!(!nonces.used(MANIA, &nonce(1), NOW - 30, NOW));
+    for time in [NOW - 20, NOW - 10, NOW] {
+        assert!(nonces.used(MANIA, &nonce(1), time, NOW));
+    }
 
-    nonces.remember(MANIA, &[1; 16], 100, 0).unwrap();
-    assert!(nonces.used(MANIA, &[1; 16], 100));
-    assert!(!nonces.used(ZOSIA, &[1; 16], 100));
-    assert!(!nonces.used(MANIA, &[1; 16], 101));
-    assert!(nonces.is_empty());
+    // Czas równy progowi to odmowa, o milisekundę późniejszy już nie.
+    assert!(nonces.overtaken(MANIA, NOW - 30));
+    assert!(!nonces.overtaken(MANIA, NOW - 29));
+    assert_eq!(
+        nonces.remember(MANIA, &nonce(2), NOW - 30, NOW),
+        Err(NonceError::Overtaken)
+    );
+    // zosia nic nie straciła, a nowa tożsamość przychodzi bez progu i zabiera miejsce mania.
+    assert!(nonces.used(ZOSIA, &nonce(1), NOW - 50, NOW));
+    assert!(!nonces.overtaken(ZOSIA, NOW - 59_000));
+    assert_eq!(nonces.remember(7, &nonce(1), NOW - 59_000, NOW), Ok(()));
+    assert!(nonces.used(7, &nonce(1), NOW - 59_000, NOW));
+    assert!(nonces.overtaken(MANIA, NOW - 20));
 }
 
-/// Pełna pamięć strażnika odmawia każdemu i nie zapomina żywych, a wygasłe zwalniają miejsce.
+/// Nowy wpis jest najstarszy, a każda tożsamość ma jeden: wypada od razu, więc wywołanie przeszło
+/// raz, a powtórkę zatrzymuje próg wspólny.
 #[test]
-fn a_full_memory_refuses_everyone_and_forgets_no_live_nonce() {
-    let mut nonces = Nonces::new(2, 2);
-    nonces.remember(MANIA, &[1; 16], 100, 0).unwrap();
-    nonces.remember(ZOSIA, &[1; 16], 200, 0).unwrap();
+fn a_call_that_falls_out_at_once_passes_once() {
+    let mut nonces = Nonces::new(2);
+    nonces.remember(MANIA, &nonce(1), NOW - 10, NOW).unwrap();
+    nonces.remember(ZOSIA, &nonce(1), NOW - 5, NOW).unwrap();
+    assert_eq!(nonces.remember(7, &nonce(1), NOW - 100, NOW), Ok(()));
+    assert_eq!((nonces.len(), nonces.identities()), (2, 2));
     assert_eq!(
-        nonces.remember(7, &[1; 16], 300, 50),
-        Err(NonceError::Total)
+        nonces.remember(7, &nonce(1), NOW - 100, NOW),
+        Err(NonceError::Overtaken)
     );
-    assert_eq!(nonces.identities(), 2);
-    assert_eq!(
-        nonces.remember(MANIA, &[1; 16], 300, 50),
-        Err(NonceError::Used)
-    );
-    assert_eq!(nonces.remember(7, &[1; 16], 300, 101), Ok(()));
+    // Próg wspólny dotyczy każdego bez wpisów; ci, którzy je mają, trzymają swój.
+    assert!(nonces.overtaken(8, NOW - 100) && !nonces.overtaken(8, NOW - 99));
+    assert!(!nonces.overtaken(MANIA, NOW - 100));
+}
+
+/// Nikt nie zamyka strażnika przed innymi: ani zalew, ani czasy z przodu okna.
+#[test]
+fn a_flood_signed_ahead_of_the_clock_does_not_stop_another_identity() {
+    let mut nonces = Nonces::new(64);
+    let mut honest = 0;
+    for step in 0..10_000 {
+        let now = NOW + step;
+        for identity in 10..14 {
+            let number = step * 10 + identity;
+            // Ostatni podpis zalewu może nie wyprzedzać jego progu: to jego sprawa.
+            let _ = nonces.remember(identity, &nonce(number), now + FUTURE_MS, now);
+        }
+        if step % 100 == 0 {
+            nonces.remember(MANIA, &nonce(step), now, now).unwrap();
+            honest += 1;
+        }
+        assert!(nonces.len() <= 64);
+    }
+    assert_eq!(honest, 100);
+}
+
+/// Losowe przebiegi przeciw pełnej historii: w żadnej kolejności, przy żadnym miejscu i zegarze,
+/// także cofanym, jeden podpis nie przechodzi dwa razy, a progi nie maleją.
+#[test]
+fn no_signature_passes_twice_in_any_order_on_any_clock() {
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut random = move |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % below
+    };
+    let (mut passed, mut overtaken) = (0, 0);
+    for run in 0..3_000 {
+        let mut nonces = Nonces::new([1, 3, 6][run % 3]);
+        let mut now = NOW;
+        let mut signed = Vec::new();
+        let mut done = HashSet::new();
+        let mut thresholds = [0_u64; 4];
+        for _ in 0..150 {
+            match random(12) {
+                0..=2 => now += random(10_000),
+                // Zegar cofa się albo ucieka.
+                3 => now = NOW + random(4 * PAST_MS),
+                _ => {
+                    let time = now + FUTURE_MS - random(12) * 5_000;
+                    signed.push((random(4), random(3), time));
+                }
+            }
+            let Some(&(identity, number, time)) =
+                signed.get(usize::try_from(random(signed.len().max(1) as u64)).unwrap())
+            else {
+                continue;
+            };
+            if time + PAST_MS < now || time > now + FUTURE_MS {
+                continue;
+            }
+            match nonces.remember(identity, &nonce(number), time, now) {
+                Ok(()) => {
+                    passed += 1;
+                    assert!(done.insert((identity, number, time)), "a call passed twice");
+                }
+                Err(NonceError::Used) => assert!(done.contains(&(identity, number, time))),
+                Err(NonceError::Overtaken) => overtaken += 1,
+            }
+            for (identity, threshold) in (0..).zip(&mut thresholds) {
+                assert!(*threshold == 0 || nonces.overtaken(identity, *threshold));
+                if nonces.overtaken(identity, time) {
+                    *threshold = (*threshold).max(time);
+                }
+            }
+        }
+    }
+    assert!(passed > 10_000 && overtaken > 1_000, "{passed} {overtaken}");
 }

@@ -167,10 +167,7 @@ impl<L: Ledger> Guard<L> {
             inner: Arc::new(Inner {
                 held: check::Held {
                     waiting: Waiting::default(),
-                    nonces: Mutex::new(Nonces::new(
-                        settings.memory.nonces,
-                        settings.memory.nonces_per_identity,
-                    )),
+                    nonces: Mutex::new(Nonces::new(settings.memory.nonces)),
                 },
                 calls: Quota::new(settings.max_calls, settings.calls_per_identity),
                 bodies: Quota::new(

@@ -1420,6 +1420,15 @@ pub fn endless_body(first: &'static [u8]) -> ClientBody {
     BodyExt::boxed(http_body_util::StreamBody::new(chunks))
 }
 
+/// Ciało `body`, które dochodzi, gdy przyjdzie znak z `go`.
+pub fn gated_body(body: &'static [u8], go: tokio::sync::oneshot::Receiver<()>) -> ClientBody {
+    let chunks = futures::stream::once(async move {
+        go.await.expect("the test lets the body go");
+        Ok::<_, connectrpc::ConnectError>(http_body::Frame::data(Bytes::from_static(body)))
+    });
+    BodyExt::boxed(http_body_util::StreamBody::new(chunks))
+}
+
 /// Ciało `body`, które dochodzi po `delay`.
 pub fn late_body(body: &'static [u8], delay: Duration) -> ClientBody {
     let chunks = futures::stream::once(async move {

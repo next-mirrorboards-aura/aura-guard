@@ -42,7 +42,7 @@ pub fn error_code(reason: Reason) -> ErrorCode {
         | Reason::Unbound => ErrorCode::FailedPrecondition,
         Reason::Moved => ErrorCode::Aborted,
         Reason::ServiceNotHere | Reason::RequestNotSupported => ErrorCode::Unimplemented,
-        Reason::NonceMemoryFull
+        Reason::CallOvertaken
         | Reason::CallsExhausted
         | Reason::BodiesExhausted
         | Reason::BodyTooLarge
