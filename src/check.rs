@@ -249,10 +249,10 @@ pub(crate) async fn before_body<L: Ledger>(
             ));
         }
     };
-    let caller = Caller::new(&issuer.name, kind).map_err(|_| {
+    let caller = Caller::new(&issuer.name, issuer.number, kind).map_err(|_| {
         Refusal::new(
             Reason::IdentityUnknown,
-            "the chain gives a name that is not an identity name",
+            "the chain gives a name or a number that no identity has",
         )
     })?;
 

@@ -440,7 +440,7 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
     musi dać nagłówki w limicie otwarcia (przegląd zagrożeń K18.6, 4).
     Strażnik usuwa nagłówki połączenia (także nazwane w `Connection`), `Forwarded`, każdy
     `X-Forwarded-*` i każdy `Aura-*` od dzwoniącego; nazwę z `_` traktuje jak z `-`. Dopisuje
-    `Aura-Caller-Identity`, `Aura-Caller-Namespace`, `Aura-Caller-Delegation`
+    `Aura-Caller-Identity`, `Aura-Caller-Number`, `Aura-Caller-Namespace`, `Aura-Caller-Delegation`
     i `Aura-Guard-Token`, token, który zna tylko on i usługa (`korea::caller`): bez niego usługa
     nie wierzy nagłówkom dzwoniącego, więc ominięcie strażnika nic nie daje. `Accept-Encoding`,
     `Connect-Accept-Encoding` i `Grpc-Accept-Encoding` strażnik nadpisuje na `identity`. Samo

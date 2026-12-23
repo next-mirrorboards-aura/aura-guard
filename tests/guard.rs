@@ -128,6 +128,7 @@ async fn caller_headers_from_the_client_are_replaced() {
     let (_chain, echo, guard) = pair().await;
     let mut extra = HeaderMap::new();
     extra.insert("aura-caller-identity", "zosia".parse().unwrap());
+    extra.insert("aura-caller-number", "9".parse().unwrap());
     extra.insert("aura-caller-namespace", "zosia".parse().unwrap());
     extra.insert("aura-caller-delegation", "CLIENT".parse().unwrap());
     extra.insert("aura-caller-anything", "x".parse().unwrap());
@@ -153,6 +154,7 @@ async fn the_service_gets_the_caller_and_the_body_but_not_the_signature() {
 
     let mut headers = signed(BODY);
     headers.push(("aura-caller-identity", "zosia".to_owned()));
+    headers.push(("aura-caller-number", "9".to_owned()));
     headers.push(("aura-caller-anything", "x".to_owned()));
     headers.push(("aura-anything", "x".to_owned()));
     headers.push(("aura-guard-token", "0".repeat(64)));
@@ -173,6 +175,7 @@ async fn the_service_gets_the_caller_and_the_body_but_not_the_signature() {
     for line in [
         "aura-caller-delegation: CLIENT",
         "aura-caller-identity: mania",
+        "aura-caller-number: 1",
         "aura-caller-namespace: mania",
         token.as_str(),
         "content-type: application/json",
@@ -189,7 +192,7 @@ async fn the_service_gets_the_caller_and_the_body_but_not_the_signature() {
             .iter()
             .filter(|line| line.starts_with("aura-"))
             .count(),
-        4,
+        5,
         "{seen}"
     );
     for prefix in ["aura_", "x-forwarded-", "x_forwarded_", "forwarded:"] {
