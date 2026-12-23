@@ -1,7 +1,7 @@
 //! Życie strażnika (plan K17 S3): od dostawy sekretów przez start do obsługi wywołań.
 //!
 //! 1. [`Stage::AwaitingSecrets`]: strażnik czeka na klucz stanu z pakietu sekretów, który
-//!    otworzyła komórka (`serve`: `open_in_cell` i `Delivered::into_state_key` z SDK; strażnik
+//!    otworzyła komórka (`serve`: `open_in_cell` i `Delivered::for_guard` z SDK; strażnik
 //!    nie trzyma klucza HPKE ani nie widzi pakietu, FW-183). Pakiet podpisany później niż teraz
 //!    na zegarze strażnika plus [`CLOCK_LAG`] to odmowa dostawy (FW-309). Odmowa wraca do
 //!    komórki, a strażnik czeka dalej.
@@ -11,7 +11,8 @@
 //!    (`aura_chain_sdk::secrets::held_proof`), który nadawca sprawdza swoim kluczem stanu.
 //!    Wysokość z pakietu (wysokość stanu aury) podnosi próg ledgera ([`Floor`], FW-309) przy
 //!    przyjęciu i przy każdej następnej dostawie dla tego strażnika; próg nie spada.
-//! 3. [`Stage::Starting`]: lekki klient aury biegnie z kluczem stanu, a ledger odświeża korzeń.
+//! 3. [`Stage::Starting`]: lekki klient aury biegnie z kluczem stanu i punktem kontrolnym z dostawy
+//!    (FW-332, [`crate::trust`]), a ledger odświeża korzeń.
 //!    Do pierwszej żywej migawki ledgera ze stanem aury co najmniej na progu strażnik dalej
 //!    wstaje (FW-309, przegląd zagrożeń K18.6, 3): stary pakiet nie cofa strażnika do aury sprzed
 //!    swojego podpisu. Migawka poniżej progu to [`Stage::Starting`] z wysokością, bez względu na
@@ -43,6 +44,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use aura_chain_sdk::binding::{At, Leased, Target};
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::report_data::HPKE_KEY_BYTES;
+use aura_chain_sdk::checkpoint;
 use aura_chain_sdk::comet::HttpFetch;
 use aura_chain_sdk::secrets::{DeliveredKey, SenderKey};
 use korea::caller::GuardToken;
@@ -193,11 +195,12 @@ pub trait Start: Send + 'static {
     /// [`Self::start`].
     fn floor(&self) -> Floor;
 
-    /// Uruchamia lekkiego klienta aury z kluczem `key` na zegarze `clock`, z nagłówkami do
-    /// `latest`, i odświeżanie korzenia.
+    /// Uruchamia lekkiego klienta aury z kluczem `key` i punktem z dostawy `delivered` na zegarze
+    /// `clock`, z nagłówkami do `latest`, i odświeżanie korzenia.
     fn start(
         self,
         key: StateKey,
+        delivered: Option<checkpoint::Delivered>,
         clock: Clock,
         latest: watch::Sender<Result<Header, String>>,
     ) -> Running;
@@ -342,6 +345,7 @@ pub fn start_shared(config: SharedConfig) -> Result<StartedShared, String> {
     let following = follow_serving(stage_seen, serving);
     let life = lead(
         key,
+        None,
         stage,
         clock.as_clock(),
         latest,
@@ -379,6 +383,7 @@ fn prepare(common: Common, at: At) -> Result<Prepared, String> {
     let Common {
         guard: envelope,
         checkpoint,
+        operator,
         token_file,
         workload_digest: _,
         config_hash,
@@ -443,6 +448,8 @@ fn prepare(common: Common, at: At) -> Result<Prepared, String> {
         },
         following: Following {
             checkpoint,
+            operator,
+            delivered: None,
             refresh: envelope.root_refresh.get(),
             timeout: envelope.light_timeout.get(),
         },
@@ -502,6 +509,7 @@ impl Start for Nodes {
     fn start(
         self,
         key: StateKey,
+        delivered: Option<checkpoint::Delivered>,
         clock: Clock,
         latest: watch::Sender<Result<Header, String>>,
     ) -> Running {
@@ -514,6 +522,10 @@ impl Start for Nodes {
             state,
             ledger,
         } = self;
+        let following = Following {
+            delivered,
+            ..following
+        };
         // Lekki klient na własnym wątku z własnym runtime'em: pobieranie i podpisy nie zabierają
         // wątków toru wywołań. Jego koniec bez wyniku (panika) to awaria.
         let (ended, light) = oneshot::channel::<Result<TrustError, String>>();
@@ -582,7 +594,7 @@ pub async fn live<S: Start>(
 ) -> Ended {
     stage.send_replace(Stage::AwaitingSecrets);
     let floor = start.floor();
-    let (key, held) = loop {
+    let (key, delivered, held) = loop {
         let Some(Delivery { key, hpke, answer }) = deliveries.recv().await else {
             stage.send_replace(Stage::Refusing {
                 reason: "the cell closed the delivery of secrets before any came".to_owned(),
@@ -599,7 +611,7 @@ pub async fn live<S: Start>(
                 let _answered = answer.send(Ok(Accepted::Now {
                     held: held.held(&hpke),
                 }));
-                break (state_key, held);
+                break (state_key, key.checkpoint, held);
             }
             Err(refused) => {
                 tracing::warn!(%refused, "the guard refused a delivery of secrets");
@@ -612,6 +624,7 @@ pub async fn live<S: Start>(
     let stage_seen = stage.subscribe();
     lead(
         key,
+        Some(delivered),
         stage,
         clock_seen,
         latest,
@@ -634,11 +647,14 @@ pub async fn live<S: Start>(
     .await
 }
 
-/// Życie strażnika z kluczem stanu `key`: lekki klient i odświeżanie z `start`, stan do `stage`,
+/// Życie strażnika z kluczem stanu `key` i punktem kontrolnym z dostawy `delivered` (wspólna usługa
+/// dostaw nie ma): lekki klient i odświeżanie z `start`, stan do `stage`,
 /// nagłówki do `latest`, token do `token_file`. `beside` biegnie obok do końca życia i dostaje migawki
 /// ledgera: w komórce odpowiada na dalsze dostawy sekretów. Kończy się tylko awarią.
+#[allow(clippy::too_many_arguments)]
 async fn lead<S: Start, B: Future<Output = Infallible>>(
     key: StateKey,
+    delivered: Option<checkpoint::Delivered>,
     stage: watch::Sender<Stage>,
     clock: Clock,
     latest: watch::Sender<Result<Header, String>>,
@@ -655,7 +671,7 @@ async fn lead<S: Start, B: Future<Output = Infallible>>(
         light,
         refresh,
         published,
-    } = start.start(key, clock, latest);
+    } = start.start(key, delivered, clock, latest);
     let mut light = light;
     let mut refresh = refresh;
     let mut beside = pin!(beside(published.clone()));
@@ -1066,6 +1082,8 @@ mod tests {
                     height: 3,
                     hash: [1; 32],
                 },
+                operator: None,
+                delivered: None,
                 refresh: Duration::from_secs(3),
                 timeout: Duration::from_secs(3),
             },

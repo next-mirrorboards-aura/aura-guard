@@ -7,13 +7,13 @@
 //! strażnika ([`crate::clock`]); czas wywołania, jego okno i pamięć nonce liczą się w
 //! milisekundach, jak czas podpisu (FW-311).
 
-use std::future::Future;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use buffa_types::google::protobuf::Timestamp;
 use http::HeaderMap;
 use korea::caller::{Caller, Delegation};
+use mirrorboards_chain_sdk::at::At;
 use mirrorboards_chain_sdk::call::{
     self, CallError, DELEGATION_HEADER, INSTANCE_LENGTH, SIGNATURE_HEADER, VerifiedCall,
 };
@@ -21,6 +21,8 @@ use mirrorboards_chain_sdk::delegation::{self, DelegationError, Issuer, Unrevoke
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
 
 use crate::Settings;
+use crate::at::Here;
+use crate::caller::{self, Credential, Kind, ask, chain_refusal, wrong_answer};
 use crate::clock::Clock;
 use crate::gate::Unready;
 use crate::gate::{self, Bound, GateState};
@@ -37,7 +39,8 @@ pub(crate) struct Pending {
     caller: Caller,
     identity: u64,
     call: VerifiedCall,
-    delegation_ends: Timestamp,
+    /// Koniec okresu delegacji; delegacja usługi go nie ma.
+    delegation_ends: Option<Timestamp>,
     /// Koniec życia korzenia, na którym sprawdzono dzwoniącego (nanosekundy od epoki).
     root_expires: Expiry,
     /// Fakty oceny bramki, do ponownej oceny odpowiedzi.
@@ -58,6 +61,11 @@ impl Pending {
     /// Fakty, na których bramka przepuściła wywołanie.
     pub(crate) fn judged(&self) -> &Judged {
         &self.judged
+    }
+
+    /// Koniec życia migawki, na której sprawdzono dzwoniącego.
+    pub(crate) fn proven(&self) -> &Expiry {
+        &self.root_expires
     }
 }
 
@@ -141,18 +149,7 @@ pub(crate) async fn before_body<L: Ledger>(
     // strażnik bez wiązania nie płaci za dzwoniących.
     let gate = view.gate();
     bound_here(gate.bound(), run.sequence, settings.catalog_version)?;
-    let issuer = ask(settings, view.identity_by_number(number))
-        .await?
-        .ok_or_else(|| {
-            Refusal::new(
-                Reason::IdentityUnknown,
-                "the chain has no identity of the delegation",
-            )
-        })?;
-    // Druga warstwa (przegląd K8): odpowiedź węzła dotyczy tożsamości, o którą pytał strażnik.
-    if issuer.number != number {
-        return Err(wrong_answer());
-    }
+    let issuer = caller::issuer(settings, &view, number).await?;
 
     let verified = delegation::verify(
         &delegation,
@@ -175,11 +172,42 @@ pub(crate) async fn before_body<L: Ledger>(
         .unrevoked(revocation, &timestamp(at))
         .map_err(delegation_refusal)?;
     in_window(&call, millis(at))?;
-    let UnrevokedDelegation::Client(client) = authorized else {
-        return Err(Refusal::new(
-            Reason::DelegationInvalid,
-            "this guard does not take calls of services yet",
-        ));
+    // Reguły rodzaju: dopiero tu usługa kosztuje pytania aury, po podpisie, który znał jej klucz.
+    let (credential, delegation_ends) = match authorized {
+        UnrevokedDelegation::Client(client) => {
+            let credential = Credential {
+                identity: issuer.number,
+                identity_key: issuer.key.clone(),
+                key: client.key().to_vec(),
+                kind: Kind::Client,
+            };
+            caller::admits(settings, &view, &issuer, &credential.kind).await?;
+            (credential, Some(client.not_after().clone()))
+        }
+        UnrevokedDelegation::Service(unbound) => {
+            let kind = Kind::Service {
+                installation: unbound.installation().to_owned(),
+                at: match unbound.at() {
+                    At::Lease(lease) => Here::Lease(lease.to_owned()),
+                    At::Place(place) => Here::Place(place.to_owned()),
+                },
+            };
+            let place = caller::admits(settings, &view, &issuer, &kind).await?;
+            // Klucz autoryzuje dopiero delegacja z miejscem z wiązania.
+            let service = unbound
+                .bound(
+                    &settings.installation,
+                    place.as_ref().and_then(caller::Place::at),
+                )
+                .map_err(delegation_refusal)?;
+            let credential = Credential {
+                identity: issuer.number,
+                identity_key: issuer.key.clone(),
+                key: service.key().to_vec(),
+                kind,
+            };
+            (credential, None)
+        }
     };
 
     let service = ask(settings, view.identity(&settings.service_identity))
@@ -232,20 +260,30 @@ pub(crate) async fn before_body<L: Ledger>(
     if ready.service != service.number {
         return Err(wrong_answer());
     }
-    gate::admits(ready, issuer.number, issuer.owner, path)
-        .map_err(|denied| Refusal::new(Reason::PolicyDenied, denied.to_string()))?;
+    gate::admits(
+        ready,
+        issuer.number,
+        issuer.owner,
+        credential.kind.policy(),
+        path,
+    )
+    .map_err(|denied| Refusal::new(Reason::PolicyDenied, denied.to_string()))?;
     let judged = Judged {
         epoch: gate.epoch(),
         service: service.number,
-        number: issuer.number,
         owner: issuer.owner,
+        credential: Arc::new(credential),
         path: path.to_owned(),
         instance: run.instance,
         binding_sequence: run.sequence,
         streaming: response::streams(headers),
     };
 
-    let caller = Caller::new(&issuer.name, issuer.number, Delegation::Client).map_err(|_| {
+    let delegation = match delegation_ends {
+        Some(_) => Delegation::Client,
+        None => Delegation::Service,
+    };
+    let caller = Caller::new(&issuer.name, issuer.number, delegation).map_err(|_| {
         Refusal::new(
             Reason::IdentityUnknown,
             "the chain gives a name or a number that no identity has",
@@ -256,7 +294,7 @@ pub(crate) async fn before_body<L: Ledger>(
         caller,
         identity: issuer.number,
         call,
-        delegation_ends: client.not_after().clone(),
+        delegation_ends,
         root_expires: view.expires(),
         judged,
     })
@@ -280,7 +318,11 @@ pub(crate) fn after_body(
     in_window(&pending.call, millis(at))?;
     // Okres delegacji jest prawostronnie otwarty: `[not_before, not_after)`.
     let now = timestamp(at);
-    if instant(&now) >= instant(&pending.delegation_ends) {
+    if pending
+        .delegation_ends
+        .as_ref()
+        .is_some_and(|ends| instant(&now) >= instant(ends))
+    {
         return Err(Refusal::new(
             Reason::DelegationExpired,
             "the delegation ended while the body arrived",
@@ -331,20 +373,6 @@ fn nonce_used() -> Refusal {
     Refusal::new(Reason::NonceUsed, "the nonce was used")
 }
 
-/// Pytanie łańcucha z limitem czasu.
-async fn ask<T>(
-    settings: &Settings,
-    query: impl Future<Output = Result<T, LedgerError>>,
-) -> Result<T, Refusal> {
-    match tokio::time::timeout(settings.chain_timeout, query).await {
-        Ok(answer) => answer.map_err(chain_refusal),
-        Err(_) => Err(chain_refusal(LedgerError(format!(
-            "no answer within {:?}",
-            settings.chain_timeout
-        )))),
-    }
-}
-
 /// Bajty nagłówka `name`: dokładnie jeden, w base64 kanonicznym.
 fn header(headers: &HeaderMap, name: &str, display: &str) -> Result<Vec<u8>, Refusal> {
     let mut values = headers.get_all(name).iter();
@@ -369,6 +397,8 @@ fn header(headers: &HeaderMap, name: &str, display: &str) -> Result<Vec<u8>, Ref
         })
 }
 
+/// Odmowa błędu delegacji. [`DelegationError::Installation`] i [`DelegationError::Unbound`] odpadają
+/// wcześniej, z powodem reguł rodzaju ([`caller::admits`]).
 fn delegation_refusal(error: DelegationError) -> Refusal {
     let reason = match error {
         DelegationError::NotYetValid => Reason::DelegationNotYetValid,
@@ -420,21 +450,6 @@ fn call_refusal(error: CallError, settings: &Settings, clock: &Clock) -> Refusal
         | CallError::Nonce => Reason::SignatureInvalid,
     };
     Refusal::new(reason, error.to_string())
-}
-
-/// Węzeł odpowiedział o innej tożsamości, niż o którą pytał strażnik.
-fn wrong_answer() -> Refusal {
-    chain_refusal(LedgerError(
-        "the chain answered about another identity".to_owned(),
-    ))
-}
-
-fn chain_refusal(error: LedgerError) -> Refusal {
-    tracing::warn!(%error, "the Mirrorboards chain did not answer");
-    Refusal::new(
-        Reason::ChainUnavailable,
-        "the Mirrorboards chain did not answer",
-    )
 }
 
 /// Chwila `time` w milisekundach od epoki Unix, obcięta.

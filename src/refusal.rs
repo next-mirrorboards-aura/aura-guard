@@ -5,7 +5,7 @@
 //! Komunikat to `<powód>: <szczegół>`. Szczegół nazywa nagłówek albo regułę, nigdy wartości
 //! z żądania. Typ treści odpowiedzi pochodzi ze stałego zbioru, nigdy wprost z żądania.
 
-use aura_chain_sdk::guard::{BINDING_SEQUENCE_HEADER, Reason};
+use aura_chain_sdk::guard::{BINDING_SEQUENCE_HEADER, CALLER_BINDING_SEQUENCE_HEADER, Reason};
 use bytes::{BufMut, Bytes, BytesMut};
 use connectrpc::{ConnectError, ErrorCode};
 use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
@@ -26,10 +26,15 @@ pub fn error_code(reason: Reason) -> ErrorCode {
         | Reason::SignatureInvalid
         | Reason::TimeOutsideWindow
         | Reason::NonceUsed => ErrorCode::Unauthenticated,
-        Reason::TargetUnknown | Reason::TargetNotHere | Reason::PolicyDenied => {
-            ErrorCode::PermissionDenied
-        }
+        Reason::TargetUnknown
+        | Reason::TargetNotHere
+        | Reason::PolicyDenied
+        | Reason::ClientOfAService
+        | Reason::CallerInstallation
+        | Reason::CallerNotAService => ErrorCode::PermissionDenied,
         Reason::PolicyUnavailable
+        | Reason::CallerUnbound
+        | Reason::CallerLease
         | Reason::OtherGuard
         | Reason::OtherLease
         | Reason::OtherPlace
@@ -83,6 +88,16 @@ impl Refusal {
     pub fn unbound(sequence: u64) -> Self {
         Self::new(Reason::Unbound, unbound_detail(sequence))
             .with_header(BINDING_SEQUENCE_HEADER, sequence)
+    }
+
+    /// Odmowa [`Reason::CallerUnbound`], gdy strażnik widzi wiązanie dzwoniącej usługi o liczniku
+    /// `sequence` (0: żadne), z [`CALLER_BINDING_SEQUENCE_HEADER`]. Szczegół nie mówi, dokąd wskazuje.
+    pub fn caller_unbound(sequence: u64) -> Self {
+        Self::new(
+            Reason::CallerUnbound,
+            "the service that calls does not run where its delegation says",
+        )
+        .with_header(CALLER_BINDING_SEQUENCE_HEADER, sequence)
     }
 
     /// Odmowa [`Reason::Moved`], którą strażnik kończy strumień w toku przy utracie wiązania albo

@@ -17,6 +17,7 @@ getrandom = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
 hex = { workspace = true, features = ["serde"] }
+futures = { workspace = true }
 hmac = { workspace = true }
 http-body-util = { workspace = true }
 korea = { workspace = true }
@@ -38,7 +39,6 @@ aura-chain-testing = { workspace = true }
 base64 = { workspace = true }
 connectrpc = { workspace = true, features = ["client", "server"] }
 ed25519-consensus = { workspace = true }
-futures = { workspace = true }
 http-body-util = { workspace = true, features = ["channel"] }
 k256 = { workspace = true }
 tempfile = { workspace = true }

@@ -79,6 +79,15 @@ odnawiając go przy każdym renderze koperty. Na localnecie punkt bierze axmx z 
 przy każdym `up` (najnowszy nagłówek, co najmniej wysokość 3: aura nie dowodzi stanu wysokości 1). Strażnik nigdy nie bierze punktu
 od węzła sam.
 
+**Punkt z dostawy** (`checkpoint` w pakiecie sekretów, FW-332) to nowszy nagłówek, który nadawca
+dołącza do każdej dostawy. Strażnik nie ufa mu na słowo:
+- gdy ma własne zaufanie (plik albo punkt z koperty w okresie zaufania), idzie do wysokości punktu
+  zwykłym krokiem lekkiego klienta i porównuje skrót. Inny skrót zatrzymuje go z powodem;
+  punkt nie wyżej od własnego zaufania pomija;
+- gdy jego własne zaufanie wygasło, wchodzi od punktu z dostawy. Punkt nie może być niżej od punktu
+  z koperty ani od wygasłego pliku, a poza localnetem musi mieć podpis operatora instalacji
+  (`AURA_GUARD_OPERATOR`). Bez podpisu strażnik nie wstaje (`checkpoint_unsigned`).
+
 **Start** (FW-302):
 - zapisany stan tej instalacji (`trust.state` niżej) z tym samym punktem co koperta to punkt
   wejścia: zapisany blok wraca do zaufania po tych samych sprawdzeniach co punkt poza jego
@@ -92,7 +101,8 @@ od węzła sam.
   14 dni), potem okres zaufania z dowodu parametrów modułu staking (magazyn `staking`, klucz
   `0x51`) na wysokości h−1 względem AppHash punktu: krótszy z 14 dni i 2/3 okresu odwiązania
   (FW-299). Dopiero wtedy cokolwiek idzie w przód. Punkt poza okresem zaufania bez zapisanego
-  stanu z tym punktem zatrzymuje strażnika: potrzebny jest nowy punkt od `x deploy`.
+  stanu z tym punktem zostawia strażnikowi tylko punkt z dostawy; bez niego strażnik staje
+  i potrzebny jest nowy punkt od `x deploy`.
 - zapisany stan z innym punktem (albo z tym samym, któremu skończył się okres) nie niżej od
   punktu tylko wskazuje wysokość: zwykła aktualizacja od punktu do niej (postęp zostaje między
   próbami), a łańcuch od punktu musi mieć tam zapisany skrót, także na wysokości samego punktu.
@@ -136,7 +146,7 @@ restart nie ma z czego wstać i gubi zapadkę.
 
 **Klucz stanu** (32 losowe bajty, sekret `state-key`) należy do jednego strażnika: jest stały
 między restartami i zmienia się razem z punktem. Przychodzi tylko pakietem sekretów, który
-otwiera komórka, a strażnik dostaje z niego sam klucz ([Życie strażnika](#życie-strażnika)).
+otwiera komórka, a strażnik dostaje z niego klucz i punkt z dostawy ([Życie strażnika](#życie-strażnika)).
 Nowy klucz unieważnia stary plik: strażnik wraca do punktu z koperty i nadpisuje plik przy
 pierwszym zapisie. Kto zna klucz, napisze plik, z którego strażnik wstanie,
 więc klucz jest korzeniem zaufania równym punktowi. Ani dziennik, ani `Debug` koperty, ani błąd
@@ -238,6 +248,14 @@ metody unarnej od strumienia. Nowe wywołanie wchodzi do rejestru tylko z instan
 bieżącej obsługi (inaczej `other_guard`).
 Werdykt w trakcie czekania na nagłówki usługi kończy wywołanie odmową od razu.
 
+Klucz dzwoniącego też może stracić ważność w trakcie odpowiedzi. Na każdej nowej migawce rejestr
+pyta łańcuchy, raz na klucz, o to samo co przy wejściu wywołania (`src/caller.rs`): czy klucz
+delegacji nie jest odwołany, czy tożsamość ma dalej klucz, który podpisał delegację, a przy usłudze
+także czy działa ona dalej w najmie albo miejscu z delegacji. Zły klucz kończy wszystkie swoje
+odpowiedzi tą samą odmową, którą dostałoby nowe wywołanie. Gdy łańcuch nie odpowie, odpowiedź żyje
+najwyżej do końca życia ostatniej migawki, na której klucz był dobry, i kończy się
+`chain_unavailable`. Nowe wywołania na to sprawdzenie nie czekają.
+
 Werdykt budzi ciało odpowiedzi, także strumienia bezczynnego. Łagodny koniec: strażnik kończy
 bieżącą wiadomość usługi, nowej już nie przekazuje i dopisuje własny koniec z błędem (Connect:
 wiadomość końca strumienia, gRPC: trailery, gRPC-Web: wiadomość trailerów; bez kompresji).
@@ -287,9 +305,9 @@ i ma migawkę ze stanu aury na wysokości, którą wymaga pakiet (plan K17 S3, F
 z pakietu to wysokość stanu, czyli nagłówek − 1):
 
 1. **Czeka na sekrety** (`AwaitingSecrets`). Pakiet otwiera w komórce `serve` swoim kluczem HPKE
-   (`open_in_cell`), wyjmuje z niego klucz stanu (`Delivered::into_state_key`: jeden sekret
-   `state-key` o 32 bajtach, odmowa podaje same nazwy) i podaje strażnikowi tylko klucz, warunki
-   pakietu, odbiorcę, dla którego go otworzył, i swój klucz HPKE (`life::Delivery`; FW-183: klucze
+   (`open_in_cell`), wyjmuje z niego klucz stanu i punkt kontrolny (`Delivered::for_guard`: dokładnie
+   `state-key` o 32 bajtach i `checkpoint`, odmowa podaje same nazwy) i podaje strażnikowi tylko je,
+   warunki pakietu, odbiorcę, dla którego go otworzył, i swój klucz HPKE (`life::Delivery`; FW-183: klucze
    HPKE i pakiet są poza strażnikiem). Odbiorcę `serve` składa z adresata, którego oddaje mu
    strażnik (`life::Addressee`: najem `AURA_CELL_LEASE`, usługa, epoka, skrót konfiguracji,
    nadawca), a strażnik i tak porównuje go z własnym: pakiet otwarty dla innego najmu, usługi,
@@ -406,7 +424,15 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    Strażnik sprawdza podpis i treść delegacji kluczem tożsamości z łańcucha, zaraz potem podpis
    wywołania kluczem z delegacji, dopiero wtedy pyta o odwołanie; po nim, na świeżym zegarze,
    jeszcze okres delegacji i okno wywołania. Każde pytanie łańcucha ma limit czasu
-   (`AURA_GUARD_CHAIN_TIMEOUT`).
+   (`AURA_GUARD_CHAIN_TIMEOUT`). Na końcu reguły rodzaju delegacji (FW-329), więc obcy bez ważnego
+   podpisu nie kosztuje pytań o najem:
+   - `CLIENT` (urządzenie): tożsamość nie ma wpisu usługi (`client_of_a_service`);
+   - `SERVICE` (działająca usługa): delegacja jest dla tej aury (`caller_installation`), tożsamość ma
+     tu publiczny wpis usługi (`caller_not_a_service`), jej wiązanie wskazuje najem albo miejsce
+     z delegacji (`caller_unbound` z licznikiem wiązania w nagłówku `aura-caller-binding-sequence`),
+     a najem trwa i ma środki (`caller_lease`). Łańcuch sam nie zauważa, że środki się skończyły,
+     więc strażnik liczy to z konta depozytu. Miejsce dzwoniącego pamięta do końca migawki, dla
+     najwyżej 1024 usług.
 6. Usługa strażnika na łańcuchu: publiczny wpis usługi tej instalacji i tego typu. Odpowiedź
    węzła o innej tożsamości, niż o którą strażnik pytał (inny numer z delegacji, inna nazwa
    usługi), to `chain_unavailable`: łańcuchowi nie można wtedy wierzyć. Potem bramka polityki
@@ -531,6 +557,8 @@ z żądania.
 | `delegation_invalid`, `delegation_not_yet_valid`, `delegation_expired`, `delegation_revoked` | `unauthenticated` |
 | `identity_unknown`, `signature_invalid`, `time_outside_window`, `nonce_used` | `unauthenticated` |
 | `target_unknown`, `target_not_here`, `policy_denied` | `permission_denied` |
+| `client_of_a_service`, `caller_installation`, `caller_not_a_service` | `permission_denied` |
+| `caller_unbound`, `caller_lease` | `failed_precondition` |
 | `policy_unavailable`, `other_guard`, `other_lease`, `other_place`, `no_catalog_entry`, `unbound` | `failed_precondition` |
 | `moved` | `aborted` |
 | `service_not_here`, `request_not_supported` | `unimplemented` |
@@ -567,6 +595,7 @@ poprawka: jedna wartość ma jeden skrót konfiguracji. Test
 | `AURA_GUARD_AURA_RPC` | adres CometBFT RPC tego samego węzła aury, np. `127.0.0.1:26757`: bloki i zbiory walidatorów dla lekkiego klienta; podany wprost |
 | `AURA_GUARD_CHECKPOINT_HEIGHT` | wysokość punktu kontrolnego instalacji, od 3 do `i64::MAX` |
 | `AURA_GUARD_CHECKPOINT_HASH` | skrót nagłówka punktu kontrolnego, 64 małe cyfry szesnastkowe |
+| `AURA_GUARD_OPERATOR` | klucz Ed25519 operatora instalacji, 64 małe cyfry szesnastkowe, którym sprawdza się podpis punktu z dostawy (FW-332); można pominąć: poza localnetem strażnik nie wejdzie wtedy od punktu z dostawy |
 | `AURA_GUARD_CHAIN` | adres gRPC węzła łańcucha Mirrorboards z wpisami z dowodem, np. `127.0.0.1:9090`; strażnik mu nie ufa |
 | `AURA_GUARD_CHAIN_ID` | chain-id łańcucha Mirrorboards |
 | `AURA_GUARD_INSTALLATION` | instalacja Aury: chain-id jej aura chaina, np. `aura-localnet` |
@@ -636,7 +665,9 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
 - `src/clock.rs`: zegar strażnika z dolną granicą od przyjęcia sekretów.
 - `src/config.rs`: koperty strażnika, punkt kontrolny, limity i odmowa nieznanych zmiennych.
 - `src/quota.rs`: przydziały w locie (wywołania i bajty ciał) na tożsamość i dla strażnika.
-- `src/check.rs`: sprawdzenie dzwoniącego.
+- `src/check.rs`: sprawdzenie wywołania.
+- `src/caller.rs`: klucz dzwoniącego i reguły rodzaju delegacji, te same przy wejściu wywołania i przy
+  ocenie odpowiedzi w toku.
 - `src/guard.rs`: serwis `tower_service::Service` dla `korea::server::run_http`, przekazanie
   i widok strażnika (`aura.guard.v1.Guard`).
 - `src/ledger.rs`: stan łańcucha Mirrorboards z kopii w aurze (cechy `Ledger` i `View`,
@@ -676,6 +707,7 @@ od punktu i śledzenie aury, restart od punktu do zapisanej wysokości (także w
 aktualizacjach), zapisany nagłówek spoza łańcucha punktu (podpisany przez obcy zbiór) i powyżej
 węzła, zapis nie wyżej od punktu, punkt, który nie jest nagłówkiem swojej wysokości, punkt poza
 okresem z dowodu i poza oknem wejścia (także przy świeżym zapisie), wygaśnięcie okresu z dowodu,
+wejście od podpisanego punktu z dostawy po wygaśnięciu własnego zaufania i odmowę bez podpisu,
 nagłówek bez dowodu okresu (brak, dowód innego korzenia, brak odpowiedzi), uszkodzony plik (pole,
 skrót, wysokość, JSON, rozmiar), stan innej instalacji, zegar cofnięty poniżej punktu, zapis przy
 zmianie zbioru, rosnący odstęp po odmowie bloku,

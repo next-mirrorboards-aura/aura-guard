@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
+use aura_chain_sdk::checkpoint::{self as delivery, Delivered, OperatorKey};
 use aura_chain_sdk::light::Checkpoint;
 use aura_chain_testing::blocks::{Chain, checkpoint, corrupt, validators};
 use aura_chain_testing::node::Node;
@@ -137,6 +138,9 @@ struct Test {
     proven: Proven,
     /// Klucz stanu strażnika.
     key: [u8; 32],
+    /// Klucz operatora z koperty i punkt z dostawy; bez nich, póki test ich nie ustawi.
+    operator: Option<OperatorKey>,
+    delivered: Option<Delivered>,
     dir: tempfile::TempDir,
 }
 
@@ -187,6 +191,8 @@ impl Test {
             root: staking.root,
             proven,
             key: [0x5a; 32],
+            operator: None,
+            delivered: None,
             dir: tempfile::tempdir().unwrap(),
         }
     }
@@ -211,12 +217,14 @@ impl Test {
             &self.node,
             self.staked.clone(),
             Owner {
-                installation: CHAIN.to_owned(),
+                installation: self.node.chain.id.clone(),
                 service_identity: SERVICE.to_owned(),
                 here: Here::Lease(LEASE.to_owned()),
             },
             Following {
                 checkpoint,
+                operator: self.operator,
+                delivered: self.delivered.clone(),
                 refresh: REFRESH,
                 timeout,
             },
@@ -1187,7 +1195,7 @@ async fn the_way_to_the_saved_header_keeps_its_progress_between_updates() {
         let refusal = until(&mut latest, |latest| {
             latest
                 .as_ref()
-                .is_err_and(|refusal| refusal.contains("on the way from the checkpoint"))
+                .is_err_and(|refusal| refusal.contains("the saved trust state"))
         })
         .await
         .unwrap_err();
@@ -1439,6 +1447,216 @@ async fn a_saved_state_of_its_checkpoint_outlives_the_checkpoint() {
         matches!(error, TrustError::Expired { height: 3 }),
         "{error}"
     );
+}
+
+/// Ziarno klucza operatora w testach.
+const OPERATOR: [u8; 32] = [0x0b; 32];
+/// Blok 17 dni po bloku 3: punkt 3 z okresem 14 dni już wygasł.
+const LATER: u64 = 300_000;
+
+fn operator(seed: [u8; 32]) -> Option<OperatorKey> {
+    let key = ed25519_consensus::SigningKey::from(seed).verification_key();
+    Some(OperatorKey::from_bytes(key.to_bytes()).unwrap())
+}
+
+/// Punkt z dostawy bez podpisu.
+fn unsigned(point: &Checkpoint) -> Option<Delivered> {
+    Some(Delivered {
+        height: point.height,
+        hash: point.hash,
+        operator_signature: None,
+    })
+}
+
+/// Punkt z dostawy z podpisem klucza `seed`.
+fn signed(point: &Checkpoint, seed: [u8; 32]) -> Option<Delivered> {
+    let key = ed25519_consensus::SigningKey::from(seed);
+    Some(Delivered {
+        height: point.height,
+        hash: point.hash,
+        operator_signature: Some(delivery::sign(
+            &point.chain_id,
+            point.height,
+            &point.hash,
+            &key,
+        )),
+    })
+}
+
+/// Aura z blokami 1–5 i 17 dni później; punkt 3 z koperty wygasł.
+fn long_after() -> Test {
+    let blocks = chain((1..=5).chain(LATER..=LATER + 3), &staking(DAYS_21).root);
+    Test::new(blocks, LATER + 3, DAYS_21)
+}
+
+/// Usługa po długiej przerwie wstaje od punktu z dostawy, który podpisał operator (FW-332), a potem
+/// ma już własne zaufanie: restart nie potrzebuje ani podpisu, ani nowszego punktu.
+#[tokio::test(start_paused = true)]
+async fn after_a_long_pause_the_guard_enters_at_the_delivered_checkpoint_the_operator_signed() {
+    let mut t = long_after();
+    // Własny stan strażnika sprzed przerwy, z tym samym punktem, też wygasł.
+    let block = t.node.blocks.borrow()[&5].clone();
+    t.write_file(&t.state(&block, &t.checkpoint(3)));
+    t.operator = operator(OPERATOR);
+    t.delivered = signed(&t.checkpoint(LATER), OPERATOR);
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, LATER + 3).await;
+    })
+    .await;
+    assert_eq!(t.saved(), LATER);
+
+    (t.operator, t.delivered) = (None, unsigned(&t.checkpoint(5)));
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async {
+        reach(&mut latest, LATER + 3).await;
+    })
+    .await;
+}
+
+/// Poza localnetem punkt bez dobrego podpisu operatora nie zastępuje wygasłego zaufania, a na
+/// localnecie podpis nie jest potrzebny (AF-Q326).
+#[tokio::test(start_paused = true)]
+async fn outside_the_localnet_only_a_signed_checkpoint_replaces_an_expired_trust() {
+    let other_aura = Checkpoint {
+        chain_id: "aura-other".to_owned(),
+        ..long_after().checkpoint(LATER)
+    };
+    let point = long_after().checkpoint(LATER);
+    for (operator, delivered) in [
+        (operator(OPERATOR), unsigned(&point)),
+        (operator(OPERATOR), signed(&point, [0x0c; 32])),
+        (operator(OPERATOR), signed(&other_aura, OPERATOR)),
+        (None, signed(&point, OPERATOR)),
+        (None, unsigned(&point)),
+    ] {
+        let mut t = long_after();
+        (t.operator, t.delivered) = (operator, delivered);
+        let (follower, latest) = t.follower(t.checkpoint(3));
+        let error = fatal(follower).await;
+        assert!(
+            matches!(error, TrustError::Unsigned { height: LATER }),
+            "{error}"
+        );
+        assert!(error.to_string().starts_with("checkpoint_unsigned: "));
+        assert!(latest.borrow().is_err());
+        assert!(!t.dir.path().join(TRUST_FILE).exists());
+    }
+
+    let localnet = Chain::new("aura-localnet", START);
+    let root = staking(DAYS_21).root;
+    let blocks = localnet.blocks((1..=5).chain(LATER..=LATER + 3), |_| root.clone());
+    let mut t = long_after();
+    t.node = Node::new(localnet, blocks, LATER + 3);
+    t.delivered = unsigned(&t.checkpoint(LATER));
+    let (follower, mut latest) = t.follower(t.checkpoint(3));
+    with(follower, async { reach(&mut latest, LATER + 3).await }).await;
+}
+
+/// Także podpisany punkt nie cofa strażnika: nie może być niższy od punktu z koperty ani od własnego
+/// wygasłego stanu, ani być innym nagłówkiem ich wysokości.
+#[tokio::test(start_paused = true)]
+async fn a_delivered_checkpoint_does_not_take_the_guard_back() {
+    let expired = long_after();
+    let forged = |height: u64| Checkpoint {
+        hash: [0xee; 32],
+        ..expired.checkpoint(height)
+    };
+    for (point, saved, reason) in [
+        (
+            expired.checkpoint(2),
+            false,
+            "below the checkpoint of the guard",
+        ),
+        (
+            forged(3),
+            false,
+            "another header than the checkpoint of the guard",
+        ),
+        (expired.checkpoint(4), true, "below the saved trust state"),
+        (forged(5), true, "another header than the saved trust state"),
+    ] {
+        let mut t = long_after();
+        if saved {
+            t.save(&t.node.blocks.borrow()[&5]);
+        }
+        t.operator = operator(OPERATOR);
+        t.delivered = signed(&point, OPERATOR);
+        let (follower, _latest) = t.follower(t.checkpoint(3));
+        let error = fatal(follower).await;
+        assert!(
+            matches!(&error, TrustError::Conflict { height, reason: said }
+                if *height == point.height && said.contains(reason)),
+            "{reason}: {error}"
+        );
+    }
+
+    // Punkt z dostawy, który sam wygasł, niczego nie ratuje.
+    let mut t = long_after();
+    t.operator = operator(OPERATOR);
+    t.delivered = signed(&t.checkpoint(5), OPERATOR);
+    let (follower, _latest) = t.follower(t.checkpoint(3));
+    let error = fatal(follower).await;
+    assert!(
+        matches!(error, TrustError::Expired { height: 5 }),
+        "{error}"
+    );
+}
+
+/// Strażnik, który ma własne zaufanie, sprawdza punkt z dostawy krokiem lekkiego klienta: podpisu nie
+/// potrzebuje, inny nagłówek zatrzymuje start, niższy punkt nic nie zmienia, a na taki, którego węzeł
+/// jeszcze nie ma, strażnik czeka.
+#[tokio::test(start_paused = true)]
+async fn a_guard_with_its_own_trust_checks_the_delivered_checkpoint_itself() {
+    let new = || Test::new(chain(1..=9, &staking(DAYS_21).root), 7, DAYS_21);
+    let forged = |height: u64| Checkpoint {
+        hash: [0xee; 32],
+        ..new().checkpoint(height)
+    };
+    for from_file in [false, true] {
+        let start = |delivered: Option<Delivered>| {
+            let mut t = new();
+            if from_file {
+                let block = t.node.blocks.borrow()[&5].clone();
+                t.write_file(&t.state(&block, &t.checkpoint(3)));
+            }
+            t.delivered = delivered;
+            t
+        };
+        // 2 i podrobiony 2 są niżej, niż strażnik ufa.
+        for point in [new().checkpoint(6), new().checkpoint(2), forged(2)] {
+            let t = start(unsigned(&point));
+            let (follower, mut latest) = t.follower(t.checkpoint(3));
+            with(follower, async { reach(&mut latest, 7).await }).await;
+        }
+        // Podpis nie ratuje nagłówka, któremu przeczy łańcuch.
+        let own = if from_file { 5 } else { 3 };
+        for height in [own, 6] {
+            let mut t = start(signed(&forged(height), OPERATOR));
+            t.operator = operator(OPERATOR);
+            let (follower, latest) = t.follower(t.checkpoint(3));
+            let error = fatal(follower).await;
+            assert!(
+                matches!(&error, TrustError::Conflict { height: at, reason }
+                    if *at == height && reason.contains("the delivered checkpoint")),
+                "{height}: {error}"
+            );
+            assert!(latest.borrow().is_err());
+        }
+
+        let t = start(unsigned(&new().checkpoint(9)));
+        let (follower, mut latest) = t.follower(t.checkpoint(3));
+        with(follower, async {
+            let waiting = |latest: &Result<Header, String>| {
+                matches!(latest, Err(why) if why.contains("the delivered checkpoint"))
+            };
+            until(&mut latest, waiting).await.unwrap_err();
+            t.node.top.set(9);
+            t.now.set(after(9, 1));
+            reach(&mut latest, 9).await;
+        })
+        .await;
+    }
 }
 
 /// Zapisany stan z tym samym punktem, który nie przechodzi sprawdzeń bloku (podpisy, które nie są

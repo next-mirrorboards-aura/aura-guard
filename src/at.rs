@@ -5,7 +5,7 @@ use mirrorboards_chain_sdk::at::At;
 
 /// Miejsce strażnika jako jedyny napis, który o nim mówi: ten sam stoi w podpisie wywołania,
 /// w widoku i w pliku zaufania.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Here {
     /// Najem komórki, `owner/dseq/gseq/oseq/provider` (`AURA_CELL_LEASE`).
     Lease(String),

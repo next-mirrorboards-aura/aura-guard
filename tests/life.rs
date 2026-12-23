@@ -14,6 +14,7 @@ use aura_chain_sdk::binding::{self, ManifestService};
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::cell::quote::{DEV_MAGIC, Isolation, LOCALNET_CHAIN_ID, Quote};
 use aura_chain_sdk::cell::report_data::{self, Service};
+use aura_chain_sdk::checkpoint::{self, CHECKPOINT_SECRET};
 use aura_chain_sdk::proto::aura::catalog::v1::Binding;
 use aura_chain_sdk::secrets::{
     self, Cell, DeliveredKey, HpkeSecret, Offer, OpenedFor, Recipient, STATE_KEY_SECRET, Secrets,
@@ -46,6 +47,7 @@ const HPKE: [u8; 32] = [0x4b; 32];
 /// To, co strażnik dał lekkiemu klientowi.
 struct Handed {
     key: StateKey,
+    delivered: Option<checkpoint::Delivered>,
     clock: Clock,
     latest: watch::Sender<Result<Header, String>>,
 }
@@ -66,10 +68,16 @@ impl Start for FakeStart {
     fn start(
         self,
         key: StateKey,
+        delivered: Option<checkpoint::Delivered>,
         clock: Clock,
         latest: watch::Sender<Result<Header, String>>,
     ) -> Life {
-        let _given = self.handed.send(Handed { key, clock, latest });
+        let _given = self.handed.send(Handed {
+            key,
+            delivered,
+            clock,
+            latest,
+        });
         let light = self.light;
         let refresh = self.refresh;
         Life {
@@ -223,6 +231,7 @@ impl World {
             Ok(now())
         );
         let handed = self.handed().await;
+        assert_eq!(handed.delivered, Some(fresh()));
         let _previous = handed.latest.send_replace(Ok(header(height)));
         let Stage::Serving { instance, .. } = self
             .until(|stage| matches!(stage, Stage::Serving { .. }))
@@ -258,12 +267,22 @@ fn sender_key() -> SenderKey {
 /// Zmiana jednego pola dostawy.
 type Change = fn(&mut DeliveredKey);
 
+/// Punkt kontrolny każdej dostawy testów.
+fn fresh() -> checkpoint::Delivered {
+    checkpoint::Delivered {
+        height: 70,
+        hash: [7; 32],
+        operator_signature: None,
+    }
+}
+
 /// Klucz `key` z pakietu podpisanego w `issued_at` z wysokością `min_height`, otwartego dla
 /// adresata [`addressee`].
 fn delivered(key: [u8; 32], issued_at: u64, min_height: u64) -> DeliveredKey {
     let addressee = addressee();
     DeliveredKey {
         key: Box::new(Zeroizing::new(key)),
+        checkpoint: fresh(),
         terms: Terms {
             epoch: addressee.epoch,
             issued_at,
@@ -725,6 +744,9 @@ async fn the_state_key_of_a_real_package_comes_back_as_a_proof_the_sender_checks
     };
     let mut state_key = Secrets::new();
     state_key
+        .insert(CHECKPOINT_SECRET, Zeroizing::new(fresh().encode()))
+        .unwrap();
+    state_key
         .insert(STATE_KEY_SECRET, Zeroizing::new(KEY.to_vec()))
         .unwrap();
     // Wiązanie usługi z tym najmem, usługą manifestu i skrótem konfiguracji, jak nadawca je
@@ -774,7 +796,7 @@ async fn the_state_key_of_a_real_package_comes_back_as_a_proof_the_sender_checks
     };
     let key = secrets::open_in_cell(&package, &recipient, hpke)
         .unwrap()
-        .into_state_key()
+        .for_guard()
         .unwrap();
     let world = World::new().await;
     let Ok(Accepted::Now { held }) = world.deliver_for(key, public).await else {

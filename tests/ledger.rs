@@ -19,16 +19,22 @@ use aura_chain_sdk::binding::{
 };
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::mirrorlink;
+use aura_chain_sdk::proto::akash::escrow::types::v1::{
+    AccountState, Balance, State as EscrowState,
+};
+use aura_chain_sdk::proto::akash::market::v1::{self as market_v1, lease::State as LeaseState};
 use aura_chain_sdk::proto::aura::catalog::v1::Binding;
 use aura_chain_sdk::proto::aura::resource::v1 as resource_v1;
+use aura_chain_sdk::proto::cosmos::base::v1beta1::DecCoin;
 use aura_chain_sdk::resource::{self, Life};
-use aura_chain_sdk::{catalog, policy};
+use aura_chain_sdk::serving::{Idle, Stopped};
+use aura_chain_sdk::{catalog, market, policy};
 use aura_chain_testing::stores::Stores;
 use aura_guard::clock::{Clock, GuardClock};
 use aura_guard::gate::{Bound, GateState, Unready};
 use aura_guard::ledger::{
-    Aura, AuraNode, Expiry, Found, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards, NotLocated,
-    ProvenLedger, Seen, Serving, Sought, Stale, Standing, View,
+    Aura, AuraNode, CALLERS_PER_ROOT, Expiry, Found, Ledger, LedgerError, MAX_CLOCK_DRIFT,
+    Mirrorboards, NotLocated, ProvenLedger, Seen, Serving, Sought, Stale, Standing, View,
 };
 use aura_guard::ratchet::Ratchet;
 use aura_guard::state::StateDir;
@@ -272,12 +278,17 @@ fn ours(sequence: u64) -> Vec<u8> {
 #[derive(Clone)]
 struct FakeAura(Arc<AuraState>);
 
+/// Wpisy magazynów rynku: (magazyn, klucz) i bajty wpisu.
+type Market = HashMap<(&'static str, Vec<u8>), Vec<u8>>;
+
 struct AuraState {
     state: Mutex<State>,
     /// Bajty wpisu wiązania usługi 7 w każdym stanie; bez nich stan dowodzi braku wiązania.
     binding: Mutex<Option<Vec<u8>>>,
     /// Bajty wpisów zasobów w każdym stanie, po numerze.
     resources: Mutex<HashMap<u64, Vec<u8>>>,
+    /// Wpisy rynku najmów i depozytów w każdym stanie, po magazynie i kluczu.
+    market: Mutex<Market>,
     /// AppHash nagłówka, gdy test go podmienia.
     app_hash: Mutex<Option<Vec<u8>>>,
     /// Wysokość nagłówka, gdy test ją podmienia.
@@ -304,6 +315,7 @@ impl FakeAura {
             state: Mutex::new(state("current")),
             binding: Mutex::new(None),
             resources: Mutex::new(HashMap::new()),
+            market: Mutex::new(HashMap::new()),
             app_hash: Mutex::new(None),
             height: Mutex::new(None),
             chain_id: Mutex::new(INSTALLATION.to_owned()),
@@ -353,6 +365,49 @@ impl FakeAura {
         self.0.resources.lock().unwrap().insert(id, entry);
     }
 
+    /// Najem strażnika w każdym stanie aury: stan `state`, 5 uact za blok i konto z `funds` uact,
+    /// rozliczone na wysokości `settled_at`.
+    fn lease(&self, state: LeaseState, funds: u64, settled_at: i64) {
+        let lease = Lease::parse(LEASE).unwrap();
+        let coin = |amount: u64| DecCoin {
+            denom: "uact".to_owned(),
+            amount: format!("{amount}{}", "0".repeat(18)),
+            ..Default::default()
+        };
+        let entry = market_v1::Lease {
+            id: market_v1::LeaseID {
+                owner: lease.owner().to_owned(),
+                dseq: lease.dseq(),
+                gseq: lease.gseq(),
+                oseq: lease.oseq(),
+                provider: lease.provider().to_owned(),
+                ..Default::default()
+            }
+            .into(),
+            state: state.into(),
+            price: coin(5).into(),
+            ..Default::default()
+        };
+        let account = AccountState {
+            owner: lease.owner().to_owned(),
+            state: EscrowState::open.into(),
+            funds: vec![Balance {
+                denom: "uact".to_owned(),
+                amount: format!("{funds}{}", "0".repeat(18)),
+                ..Default::default()
+            }],
+            settled_at,
+            ..Default::default()
+        };
+        let mut market = self.0.market.lock().unwrap();
+        market.insert(
+            (market::MARKET_STORE, market::lease_key(&lease)),
+            entry.encode_to_vec(),
+        );
+        let escrow = market::escrow_key(lease.owner(), lease.dseq()).unwrap();
+        market.insert((market::ESCROW_STORE, escrow), account.encode_to_vec());
+    }
+
     /// Magazyny bieżącego stanu: rekord korzenia, wpisy bramki, wiązanie i zasoby.
     fn stores(&self) -> (State, Stores) {
         let state = self.0.state.lock().unwrap().clone();
@@ -361,7 +416,12 @@ impl FakeAura {
             catalog::STORE_KEY,
             policy::STORE_KEY,
             resource::STORE_KEY,
+            market::MARKET_STORE,
+            market::ESCROW_STORE,
         ]);
+        for ((store, key), entry) in &*self.0.market.lock().unwrap() {
+            stores.store(store).insert(key.clone(), entry.clone());
+        }
         for (id, entry) in &*self.0.resources.lock().unwrap() {
             stores
                 .store(resource::STORE_KEY)
@@ -2310,7 +2370,7 @@ async fn a_shared_service_is_located_by_its_number_and_its_name() {
 async fn a_service_that_does_not_serve_in_a_place_is_not_located() {
     let key = echo_key();
     for (own, value, why) in [
-        (target(), ours(1), "runs on a lease"),
+        (target(), ours(1), "its lease has ended"),
         (
             placed_at("localhost:8443"),
             binding_of(1, Some(&placed_at("localhost:8443")), CHAIN_ID, &key),
@@ -2349,6 +2409,71 @@ async fn a_service_that_does_not_serve_in_a_place_is_not_located() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// Gdzie działa dzwoniąca usługa, strażnik czyta z dowodami wiązania, najmu i depozytu z jednej
+/// migawki, raz na migawkę: usługa z najmem, za który nie ma już kto płacić, nie działa, choć najem
+/// na łańcuchu dalej trwa (V3).
+#[tokio::test]
+async fn a_calling_service_runs_only_while_its_lease_goes_on_and_pays() {
+    let s = fetched(Duration::from_secs(5)).await;
+    s.aura.bind(Some(ours(3)));
+    let ask = async || {
+        s.refresh().await.unwrap();
+        let view = s.ledger.view().await.unwrap();
+        let answer = view.serving(7, &echo_key()).await.unwrap();
+        let asked = s.aura.asked().len();
+        assert_eq!(view.serving(7, &echo_key()).await.unwrap(), answer);
+        assert_eq!(s.aura.asked().len(), asked, "one answer for a snapshot");
+        answer
+    };
+    let stopped = |answer: Result<_, Idle>| match answer {
+        Err(Idle::Lease { why, bound }) => {
+            assert_eq!(bound.sequence(), 3);
+            why
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(stopped(ask().await), Stopped::Ended);
+
+    let height = s.aura.header().await.unwrap().height;
+    let settled = i64::try_from(height).unwrap() - 2;
+    s.aura.lease(LeaseState::active, 10, settled);
+    assert_eq!(ask().await.unwrap().sequence(), 3);
+    s.aura.lease(LeaseState::active, 9, settled);
+    assert_eq!(stopped(ask().await), Stopped::Unfunded);
+    s.aura.lease(LeaseState::closed, 10, settled);
+    assert_eq!(stopped(ask().await), Stopped::Ended);
+
+    // Dowód, który nie dowodzi, to błąd odczytu, a nie koniec najmu.
+    s.aura.lease(LeaseState::active, 10, settled);
+    s.refresh().await.unwrap();
+    let view = s.ledger.view().await.unwrap();
+    for store in [market::MARKET_STORE, market::ESCROW_STORE] {
+        s.aura.corrupt(Some(store));
+        view.serving(7, &echo_key()).await.unwrap_err();
+    }
+}
+
+/// Miejsc dzwoniących usług strażnik pamięta najwyżej [`CALLERS_PER_ROOT`] na migawkę; o następne
+/// pyta za każdym razem.
+#[tokio::test]
+async fn the_places_of_calling_services_are_kept_up_to_a_limit() {
+    let s = fetched(Duration::from_secs(5)).await;
+    let view = s.ledger.view().await.unwrap();
+    let last = 100 + u64::try_from(CALLERS_PER_ROOT).unwrap();
+    let asked = async |service: u64| {
+        let before = s.aura.asked().len();
+        let answer = view.serving(service, &echo_key()).await.unwrap();
+        assert_eq!(answer, Err(Idle::NeverBound));
+        s.aura.asked().len() - before
+    };
+    for service in 100..=last {
+        assert_eq!(asked(service).await, 1);
+    }
+    assert_eq!(asked(100).await, 0);
+    assert_eq!(asked(last - 1).await, 0);
+    assert_eq!(asked(last).await, 1);
 }
 
 /// Strażnik wspólnej usługi służy tylko wiązaniu ze swoim miejscem, adresem, kluczem pieczętowania

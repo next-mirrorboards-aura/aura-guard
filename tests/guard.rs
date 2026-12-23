@@ -4,6 +4,7 @@
 mod common;
 
 use aura_chain_sdk::proto::aura::guard::v1::{GuardClient, ViewRequest};
+use aura_chain_sdk::serving::{Idle, Stopped};
 use aura_guard::ledger::Standing;
 use aura_guard::{Here, Settings};
 use bytes::Bytes;
@@ -12,6 +13,7 @@ use connectrpc::client::{ClientConfig, Http2Connection, HttpClient, full_body};
 use connectrpc::{ErrorCode, Protocol};
 use http::HeaderMap;
 use mirrorboards_chain_sdk::call;
+use std::time::Duration;
 use xboards_echo_api::{EchoClient, SayRequest, WatchRequest};
 
 const BODY: &[u8] = "{\"text\":\"dzień dobry\"}".as_bytes();
@@ -2665,13 +2667,13 @@ async fn a_caller_in_a_namespace_comes_with_its_own_number() {
     let service = headers_service().await;
     let guarding = guard(settings(), FakeChain::new(), service.uri()).await;
     let now = now_ms() as i64 / 1000;
-    let delegation = delegation_of(2, &[0x55; 32], now - 3600, now + 3600);
+    let delegation = delegation_of(7, &TEAM, now - 3600, now + 3600);
     let answer = say_raw(&guarding, BODY, &signed_with(&delegation, BODY)).await;
     assert_eq!(answer.status, http::StatusCode::OK);
     let seen = String::from_utf8(answer.body.to_vec()).unwrap();
     for line in [
-        "aura-caller-identity: mania/echo",
-        "aura-caller-number: 2",
+        "aura-caller-identity: mania/team",
+        "aura-caller-number: 7",
         "aura-caller-namespace: mania",
     ] {
         assert!(seen.lines().any(|seen| seen == line), "{line} in {seen}");
@@ -2679,4 +2681,336 @@ async fn a_caller_in_a_namespace_comes_with_its_own_number() {
 
     guarding.stop().await;
     service.stop().await;
+}
+
+/// Delegacja usługi 4 z jej najmu.
+fn calling() -> Vec<u8> {
+    service_delegation(4, &CALLER, INSTALLATION, CALLER_LEASE)
+}
+
+/// Działająca usługa woła drugą i ta widzi, że dzwoni usługa; klucza nikt nie musi odnawiać.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_service_calls_another_one() {
+    let chain = FakeChain::new();
+    chain.place(4, Ok(runs_on(CALLER_LEASE, 3)));
+    let service = headers_service().await;
+    let guarding = guard(settings(), chain, service.uri()).await;
+    let answer = say_raw(&guarding, BODY, &signed_with(&calling(), BODY)).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    let seen = String::from_utf8(answer.body.to_vec()).unwrap();
+    for line in [
+        "aura-caller-identity: mania/other",
+        "aura-caller-number: 4",
+        "aura-caller-namespace: mania",
+        "aura-caller-delegation: SERVICE",
+    ] {
+        assert!(seen.lines().any(|seen| seen == line), "{line} in {seen}");
+    }
+    guarding.stop().await;
+    service.stop().await;
+}
+
+/// Reguły rodzaju: kto dzwoni nie swoim rodzajem klucza albo z miejsca, w którym usługa nie działa,
+/// dostaje odmowę z nazwą. Przy innym miejscu odmowa podaje licznik wiązania, które strażnik widzi,
+/// i mówi o przeprowadzce także wtedy, gdy nowy najem już nie działa.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_calls_only_as_its_kind_and_from_where_the_service_runs() {
+    let (chain, echo, guard) = pair().await;
+    let now = now().seconds;
+    let answer =
+        async |delegation: &[u8]| say_raw(&guard, BODY, &signed_with(delegation, BODY)).await;
+
+    // Klient tożsamości, która jest usługą, w tej aurze i w innej.
+    for (identity, key) in [(4, CALLER), (3, [0x56; 32])] {
+        refused(
+            &answer(&delegation_of(identity, &key, now - 60, now + 3600)).await,
+            "permission_denied",
+            "client_of_a_service",
+        );
+    }
+    refused(
+        &answer(&service_delegation(4, &CALLER, "aura-other", CALLER_LEASE)).await,
+        "permission_denied",
+        "caller_installation",
+    );
+    // Tożsamość bez wpisu usługi i z wpisem w innej aurze.
+    for (identity, key) in [(7, TEAM), (3, [0x56; 32])] {
+        refused(
+            &answer(&service_delegation(
+                identity,
+                &key,
+                INSTALLATION,
+                CALLER_LEASE,
+            ))
+            .await,
+            "permission_denied",
+            "caller_not_a_service",
+        );
+    }
+
+    let stopped = |lease: &str, why| {
+        Err(Idle::Lease {
+            bound: Box::new(runs_on(lease, 6)),
+            why,
+        })
+    };
+    let revoked = Err(Idle::Binding {
+        sequence: 5,
+        why: aura_chain_sdk::binding::NotServing::Revoked,
+    });
+    for (place, sequence) in [
+        (Err(Idle::NeverBound), 0),
+        (Ok(runs_on(LEASE, 4)), 4),
+        (revoked, 5),
+        (stopped(LEASE, Stopped::Ended), 6),
+    ] {
+        chain.place(4, place);
+        let answer = answer(&calling()).await;
+        refused(&answer, "failed_precondition", "caller_unbound");
+        assert_eq!(
+            answer.headers.get("aura-caller-binding-sequence").unwrap(),
+            &sequence.to_string()
+        );
+    }
+    for why in [Stopped::Ended, Stopped::Unfunded] {
+        chain.place(4, stopped(CALLER_LEASE, why));
+        refused(
+            &answer(&calling()).await,
+            "failed_precondition",
+            "caller_lease",
+        );
+    }
+    chain.place(4, Ok(runs_on(CALLER_LEASE, 7)));
+    assert_eq!(answer(&calling()).await.status, http::StatusCode::OK);
+
+    chain.revoke(4, &public(&DEVICE));
+    refused(
+        &answer(&calling()).await,
+        "unauthenticated",
+        "delegation_revoked",
+    );
+    guard.stop().await;
+    echo.stop().await;
+}
+
+/// Podpis obcego klucza nie kosztuje pytania o miejsce dzwoniącej usługi.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_costs_no_question_about_the_place_of_a_service() {
+    let (chain, echo, guard) = pair().await;
+    chain.place(4, Ok(runs_on(CALLER_LEASE, 3)));
+    let delegation = calling();
+    let signature = Signature {
+        key: STRANGER,
+        ..Signature::new()
+    };
+    let headers = [
+        ("aura-delegation", call::encode_header(&delegation)),
+        ("aura-signature", signature.header(SAY, &delegation, BODY)),
+    ];
+    let before = chain.queries();
+    refused(
+        &say_raw(&guard, BODY, &headers).await,
+        "unauthenticated",
+        "signature_invalid",
+    );
+    assert_eq!(chain.queries(), before + 1, "only the identity");
+    guard.stop().await;
+    echo.stop().await;
+}
+
+/// Zgoda dla przestrzeni wpuszcza jej ludzi, a nie jej usługi; usługę wpuszcza zgoda dla jej numeru.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allow_for_a_namespace_does_not_let_a_service_of_it_in() {
+    const ALLOW_MANIA: &[u8] = &[
+        0x08, 0x01, 0x1a, 0x03, 0x0a, 0x01, 1, 0x32, 0x02, 0x12, 0x00,
+    ];
+    const ALLOW_THE_SERVICE: &[u8] = &[
+        0x08, 0x01, 0x12, 0x03, 0x0a, 0x01, 4, 0x32, 0x02, 0x12, 0x00,
+    ];
+    let (chain, echo, guard) = pair().await;
+    chain.place(4, Ok(runs_on(CALLER_LEASE, 3)));
+
+    chain.gate(ready(2, ALLOW_MANIA));
+    let person = say_raw(&guard, BODY, &signed(BODY)).await;
+    assert_eq!(person.status, http::StatusCode::OK);
+    refused(
+        &say_raw(&guard, BODY, &signed_with(&calling(), BODY)).await,
+        "permission_denied",
+        "policy_denied",
+    );
+
+    chain.gate(ready(2, ALLOW_THE_SERVICE));
+    let service = say_raw(&guard, BODY, &signed_with(&calling(), BODY)).await;
+    assert_eq!(service.status, http::StatusCode::OK);
+    guard.stop().await;
+    echo.stop().await;
+}
+
+/// Otwiera strumień `watch` kluczem z `delegation`; zadanie oddaje błąd, którym strażnik go kończy.
+async fn watched(
+    guard: &Running,
+    delegation: Vec<u8>,
+) -> tokio::task::JoinHandle<connectrpc::ConnectError> {
+    let client = EchoClient::new(
+        Signing::new(HttpClient::plaintext(), delegation),
+        ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
+    );
+    let mut stream = client.watch(follow()).await.unwrap();
+    tokio::spawn(async move {
+        loop {
+            match stream.message().await {
+                Ok(message) => assert!(message.is_some(), "the service ended the stream"),
+                Err(error) => return error,
+            }
+        }
+    })
+}
+
+/// Koniec strumienia, na który test czeka.
+async fn ended(
+    stream: tokio::task::JoinHandle<connectrpc::ConnectError>,
+) -> connectrpc::ConnectError {
+    tokio::time::timeout(PATIENCE, stream)
+        .await
+        .expect("the guard ends the stream")
+        .unwrap()
+}
+
+/// Klucz, który stracił ważność, nie trzyma otwartego strumienia: strażnik pyta o niego na każdej
+/// nowej migawce, także gdy bramka się nie zmieniła. Strumień innego dzwoniącego trwa dalej.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_stream_ends_when_its_key_is_no_longer_good() {
+    type Change = fn(&FakeChain);
+    let person = delegation as fn() -> Vec<u8>;
+    let service = calling as fn() -> Vec<u8>;
+    type Case = (fn() -> Vec<u8>, Change, ErrorCode, &'static str);
+    let cases: [Case; 8] = [
+        (
+            person,
+            |chain| chain.revoke(1, &public(&DEVICE)),
+            ErrorCode::Unauthenticated,
+            "delegation_revoked",
+        ),
+        (
+            person,
+            |chain| chain.change(1, |identity| identity.key = public(&STRANGER)),
+            ErrorCode::Unauthenticated,
+            "delegation_invalid",
+        ),
+        (
+            person,
+            |chain| {
+                chain.change(1, |identity| {
+                    identity.service =
+                        mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Service::default()
+                            .into();
+                });
+            },
+            ErrorCode::PermissionDenied,
+            "client_of_a_service",
+        ),
+        (
+            service,
+            |chain| chain.revoke(4, &public(&DEVICE)),
+            ErrorCode::Unauthenticated,
+            "delegation_revoked",
+        ),
+        (
+            service,
+            |chain| chain.change(4, |identity| identity.service = Default::default()),
+            ErrorCode::PermissionDenied,
+            "caller_not_a_service",
+        ),
+        (
+            service,
+            |chain| chain.place(4, Ok(runs_on(LEASE, 4))),
+            ErrorCode::FailedPrecondition,
+            "caller_unbound",
+        ),
+        (
+            service,
+            |chain| {
+                chain.place(
+                    4,
+                    Err(Idle::Lease {
+                        bound: Box::new(runs_on(CALLER_LEASE, 3)),
+                        why: Stopped::Unfunded,
+                    }),
+                );
+            },
+            ErrorCode::FailedPrecondition,
+            "caller_lease",
+        ),
+        (
+            service,
+            |chain| {
+                chain.place(
+                    4,
+                    Err(Idle::Lease {
+                        bound: Box::new(runs_on(CALLER_LEASE, 3)),
+                        why: Stopped::Ended,
+                    }),
+                );
+            },
+            ErrorCode::FailedPrecondition,
+            "caller_lease",
+        ),
+    ];
+    for (delegation, change, code, reason) in cases {
+        let (chain, echo, guard) = pair().await;
+        chain.place(4, Ok(runs_on(CALLER_LEASE, 3)));
+        let now = now().seconds;
+        let other = watched(&guard, delegation_of(5, &ZOSIA, now - 60, now + 3600)).await;
+        let stream = watched(&guard, delegation()).await;
+
+        // Migawka bez zmian niczego nie kończy.
+        chain.state(10);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!stream.is_finished(), "{reason}");
+
+        change(&chain);
+        chain.state(11);
+        rejected(&ended(stream).await, code, reason);
+        chain.state(12);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!other.is_finished(), "{reason}");
+        other.abort();
+
+        guard.stop().await;
+        echo.stop().await;
+    }
+}
+
+/// Łańcuch, który nie odpowiada na pytanie o klucz, nie kończy strumienia od razu i nie daje mu żyć
+/// dalej: strumień trwa do końca życia ostatniej migawki, na której klucz był dobry.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_nobody_can_check_keeps_its_stream_only_as_long_as_the_last_good_snapshot() {
+    let life = Duration::from_millis(1500);
+    for answers in [true, false] {
+        let (chain, echo, guard) = pair().await;
+        chain.root_expires_in(life);
+        let stream = watched(&guard, delegation()).await;
+        if !answers {
+            chain.go_down();
+        }
+        chain.root_expires_in(Duration::from_secs(3600));
+        tokio::time::sleep(life / 3).await;
+        assert!(!stream.is_finished(), "the last good snapshot still lives");
+        if answers {
+            tokio::time::sleep(life + Duration::from_secs(2)).await;
+            assert!(
+                !stream.is_finished(),
+                "the key was good on the new snapshot"
+            );
+            stream.abort();
+        } else {
+            rejected(
+                &ended(stream).await,
+                ErrorCode::Unavailable,
+                "chain_unavailable",
+            );
+        }
+        guard.stop().await;
+        echo.stop().await;
+    }
 }

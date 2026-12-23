@@ -3,12 +3,14 @@
 
 #![allow(dead_code)] // Nie każdy test używa każdej części.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use aura_chain_sdk::binding::Serving;
+use aura_chain_sdk::serving::Idle;
 use aura_guard::clock::GuardClock;
 use aura_guard::gate::{Bound, Gate, GateState, Ready};
 use aura_guard::ledger::{Expiry, Floor, Ledger, LedgerError, Published, Stale, Standing, View};
@@ -54,6 +56,11 @@ pub const MANIA: [u8; 32] = [0x11; 32];
 pub const ZOSIA: [u8; 32] = [0x22; 32];
 pub const DEVICE: [u8; 32] = [0x33; 32];
 pub const STRANGER: [u8; 32] = [0x44; 32];
+pub const TEAM: [u8; 32] = [0x59; 32];
+/// Klucz tożsamości `mania/other` (4), usługi, która dzwoni w testach.
+pub const CALLER: [u8; 32] = [0x57; 32];
+/// Najem komórki, w której działa dzwoniąca usługa.
+pub const CALLER_LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/2/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
 
 pub fn public(private: &[u8; 32]) -> Vec<u8> {
     SigningKey::from_slice(private)
@@ -84,7 +91,7 @@ pub fn at(seconds: i64) -> Timestamp {
 
 /// Atrapa łańcucha: `mania` (1) z usługą `mania/echo` (2) w tej instalacji, `mania/away` (3)
 /// w innej, `mania/other` (4) innego typu, `zosia` (5) i `zosia/echo` (6), druga usługa tego
-/// typu w tej instalacji. Liczy pytania; może nie odpowiadać albo milczeć. Korzeń widoku żyje
+/// typu w tej instalacji, i `mania/team` (7), która nie jest usługą. Liczy pytania; może nie odpowiadać albo milczeć. Korzeń widoku żyje
 /// bez końca, póki test nie ustawi mu końca życia. Bramka to polityka `mania/echo`, która
 /// wpuszcza każdego ([`ALLOW_ANYONE`]), póki test nie ustawi innej; każda zmiana bramki albo końca
 /// życia podnosi epokę i idzie do rejestru strażnika jak nowa migawka. Migawki są ze stanu aury
@@ -92,7 +99,9 @@ pub fn at(seconds: i64) -> Timestamp {
 /// odmawia jak ledger.
 #[derive(Default)]
 pub struct FakeChain {
-    identities: Vec<Identity>,
+    identities: Mutex<Vec<Identity>>,
+    /// Gdzie działają usługi, które dzwonią; brak wpisu to usługa bez wiązania.
+    places: Mutex<HashMap<u64, Result<Serving, Idle>>>,
     revoked: Mutex<HashSet<(u64, Vec<u8>)>>,
     down: AtomicBool,
     silent: AtomicBool,
@@ -173,7 +182,7 @@ fn identity(number: u64, name: &str, key: &[u8], service: Option<(&str, &str)>) 
 impl FakeChain {
     pub fn new() -> Arc<Self> {
         let chain = Arc::new(Self {
-            identities: vec![
+            identities: Mutex::new(vec![
                 identity(1, "mania", &public(&MANIA), None),
                 identity(
                     2,
@@ -200,7 +209,8 @@ impl FakeChain {
                     &public(&[0x58; 32]),
                     Some((INSTALLATION, ECHO)),
                 ),
-            ],
+                identity(7, "mania/team", &public(&TEAM), None),
+            ]),
             ..Default::default()
         });
         chain.publish();
@@ -292,6 +302,17 @@ impl FakeChain {
         *self.standing.lock().unwrap() = Some(standing);
     }
 
+    /// Tożsamość `number` zmieniona przez `change`; strażnik widzi ją od następnej migawki.
+    pub fn change(&self, number: u64, change: impl FnOnce(&mut Identity)) {
+        let mut identities = self.identities.lock().unwrap();
+        change(identities.iter_mut().find(|i| i.number == number).unwrap());
+    }
+
+    /// Usługa `service` działa tam, gdzie mówi `place`, od następnej migawki.
+    pub fn place(&self, service: u64, place: Result<Serving, Idle>) {
+        self.places.lock().unwrap().insert(service, place);
+    }
+
     pub fn revoke(&self, identity: u64, key: &[u8]) {
         self.revoked
             .lock()
@@ -372,6 +393,8 @@ impl View for SharedChain {
         let found = self
             .0
             .identities
+            .lock()
+            .unwrap()
             .iter()
             .find(|i| i.number == number)
             .cloned()
@@ -390,7 +413,14 @@ impl View for SharedChain {
         } else {
             name
         };
-        let found = self.0.identities.iter().find(|i| i.name == asked).cloned();
+        let found = self
+            .0
+            .identities
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|i| i.name == asked)
+            .cloned();
         self.0.answer(found).await
     }
 
@@ -408,6 +438,23 @@ impl View for SharedChain {
                 Revocation::NotRevoked
             })
             .await
+    }
+
+    async fn serving(
+        &self,
+        service: u64,
+        key: &[u8],
+    ) -> Result<Result<Serving, Idle>, LedgerError> {
+        let known = self
+            .0
+            .identities
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|i| i.number == service && i.key == key);
+        assert!(known, "the guard asks with the key of the identity");
+        let place = self.0.places.lock().unwrap().get(&service).cloned();
+        self.0.answer(place.unwrap_or(Err(Idle::NeverBound))).await
     }
 
     fn expires(&self) -> Expiry {
@@ -429,6 +476,44 @@ pub fn delegation_of(identity: u64, issuer: &[u8; 32], not_before: i64, not_afte
         key: public(&DEVICE),
         not_before: at(not_before).into(),
         not_after: at(not_after).into(),
+        ..Default::default()
+    };
+    delegation::sign(&content, issuer).unwrap()
+}
+
+/// Wiązanie usługi 4 o liczniku `sequence` z najmem `lease`.
+pub fn runs_on(lease: &str, sequence: u64) -> Serving {
+    let key = public(&CALLER);
+    let entry = aura_chain_sdk::proto::aura::catalog::v1::Binding {
+        lease: lease.to_owned(),
+        manifest_service: "other".to_owned(),
+        guard_config_hash: vec![9; 32],
+        sequence,
+        mirrorboards_chain_id: CHAIN_ID.to_owned(),
+        key: key.clone(),
+        ..Default::default()
+    };
+    aura_chain_sdk::binding::unproven(4, &buffa::Message::encode_to_vec(&entry))
+        .unwrap()
+        .serving(CHAIN_ID, &key)
+        .unwrap()
+}
+
+/// Delegacja działającej usługi: tożsamość `identity` z kluczem `issuer`, aura `installation`,
+/// najem `lease`, klucz [`DEVICE`].
+pub fn service_delegation(
+    identity: u64,
+    issuer: &[u8; 32],
+    installation: &str,
+    lease: &str,
+) -> Vec<u8> {
+    let content = DelegationContent {
+        chain_id: CHAIN_ID.to_owned(),
+        identity,
+        kind: DelegationKind::DELEGATION_KIND_SERVICE.into(),
+        key: public(&DEVICE),
+        installation: installation.to_owned(),
+        lease: lease.to_owned(),
         ..Default::default()
     };
     delegation::sign(&content, issuer).unwrap()

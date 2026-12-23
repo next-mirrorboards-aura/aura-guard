@@ -144,6 +144,7 @@ impl<L: Ledger> Guard<L> {
         let registry = Registry::new(ledger.published(), stage.clone(), settings.catalog_version);
         tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let ledger = Arc::new(ledger);
+        tokio::spawn(Arc::clone(&registry).keep_rechecking(settings.clone(), Arc::clone(&ledger)));
         let view = ConnectRpcService::new(Router::new().add_service(Arc::new(View {
             ledger: Arc::clone(&ledger),
             stage: stage.clone(),
@@ -428,7 +429,7 @@ impl<L: Ledger> Inner<L> {
         whole_messages(response::family(&parts.headers), &body)?;
 
         let identity = pending.caller().to_owned();
-        let judged = pending.judged().clone();
+        let (judged, proven) = (pending.judged().clone(), pending.proven().clone());
         let caller = check::after_body(pending, &body, &self.settings, &self.clock, &self.nonces)?;
 
         let mut headers = parts.headers;
@@ -471,7 +472,7 @@ impl<L: Ledger> Inner<L> {
         };
         // Wpis przed przekazaniem: zmiana bramki od oceny wywołania (w trakcie ciała) albo
         // w trakcie czekania na nagłówki usługi kończy wywołanie odmową (FW-262).
-        let ticket = self.registry.enter(judged)?;
+        let ticket = self.registry.enter(judged, proven)?;
         let response = tokio::select! {
             biased;
             refusal = ticket.open().closed() => {

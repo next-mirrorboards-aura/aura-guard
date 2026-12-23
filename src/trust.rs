@@ -5,7 +5,7 @@
 //! i podpisy nie zabierają wątków toru wywołań) i oddaje najnowszy zaufany [`Header`] przez kanał
 //! [`Latest`]; ledger bierze z niego nagłówek L każdego odświeżenia korzenia.
 //!
-//! Wejście zawsze od punktu kontrolnego z koperty (składa ją `x deploy` z konfiguracji instalacji
+//! Strażnik zaczyna od własnego pliku zaufania, a bez niego od punktu kontrolnego z koperty (składa ją `x deploy` z konfiguracji instalacji
 //! sprawdzonej podpisem operatora, FW-298; na localnecie axmx; strażnik nie pobiera punktu sam):
 //! nagłówek o skrócie punktu z podpisami, a okres zaufania z dowodu parametrów staking na h−1
 //! względem AppHash punktu, zanim cokolwiek pójdzie w przód (W1: nigdy aktualizacja z okresem
@@ -20,6 +20,12 @@
 //! niej zatrzymuje start. Plik bez ważnego tagu (inny klucz, inna wersja, inna treść) strażnik
 //! pomija: wchodzi od punktu i nadpisuje go przy pierwszym zapisie.
 //!
+//! Świeży punkt z dostawy sekretów (FW-332) strażnik sprawdza zwykłym krokiem: dochodzi od tego,
+//! czemu ufa, do wysokości punktu i porównuje skrót; inny zatrzymuje start, a punkt niższy od
+//! zaufania nic nie wnosi. Zaczyna od niego tylko wtedy, gdy plik i punkt z koperty wygasły: punkt nie
+//! może być wtedy niższy od żadnego z nich ani mieć innego skrótu na ich wysokości, a poza localnetem
+//! musi mieć podpis operatora instalacji ([`Following::operator`]).
+//!
 //! Odświeżenie co [`Following::refresh`]: najnowsza wysokość węzła, aktualizacja z bisekcją
 //! w terminie [`Following::timeout`] i budżecie [`TRUST_BUDGET`] (postęp zostaje po każdym
 //! przyjętym bloku), potem dowód parametrów staking na L−1 względem AppHash nowego L: dopiero
@@ -30,10 +36,13 @@
 //! błąd zapisu nie zatrzymuje strażnika.
 
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use aura_chain_sdk::cell::quote::LOCALNET_CHAIN_ID;
+use aura_chain_sdk::checkpoint::{self, OperatorKey};
 use aura_chain_sdk::comet::{CometError, Fetch, Source};
 use aura_chain_sdk::light::{
     self, Checkpoint, LightError, MAX_VALIDATORS, STAKING_PARAMS_KEY, STAKING_STORE, TrustPeriod,
@@ -167,6 +176,10 @@ impl Params for ParamsNode {
 pub struct Following {
     /// Punkt kontrolny instalacji z koperty.
     pub checkpoint: Checkpoint,
+    /// Klucz operatora instalacji z koperty.
+    pub operator: Option<OperatorKey>,
+    /// Punkt kontrolny z dostawy sekretów.
+    pub delivered: Option<checkpoint::Delivered>,
     /// Odstęp odświeżeń.
     pub refresh: Duration,
     /// Termin jednej aktualizacji z bisekcją.
@@ -197,6 +210,15 @@ pub enum TrustError {
         /// Wysokość punktu.
         height: u64,
     },
+    /// Własne zaufanie strażnika i punkt z koperty wygasły, a punkt z dostawy nie ma podpisu operatora
+    /// instalacji (FW-332).
+    #[error(
+        "checkpoint_unsigned: what the guard trusts expired, and the operator of the installation did not sign the delivered checkpoint of height {height}"
+    )]
+    Unsigned {
+        /// Wysokość punktu z dostawy.
+        height: u64,
+    },
     /// Zaufanie do ostatniego zaufanego nagłówka wygasło, zanim przyszedł następny: lekki klient
     /// nie ma od czego iść dalej (M5 przeglądu planu K17 S3).
     #[error(
@@ -217,7 +239,7 @@ struct Accepted {
 }
 
 /// Stan zaufania pod tagiem pliku [`TRUST_FILE`]: strażnik, do którego należy ([`Owner`];
-/// z `lease` i `place` wypełnione jest dokładnie jedno), punkt z koperty, od którego strażnik zszedł,
+/// z `lease` i `place` wypełnione jest dokładnie jedno), punkt z koperty tego strażnika,
 /// i ostatni zapisany zaufany blok z dowodem parametrów staking na wysokości o jeden niższej.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -555,15 +577,31 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         let _previous = self.latest.send_replace(Err(reason));
     }
 
-    /// Zaufanie na starcie (FW-302). Zapisany stan z tym samym punktem co koperta wraca do
+    /// Zaufanie na starcie ([`Self::known`]) i sprawdzony nim punkt z dostawy (FW-332).
+    async fn start(&self) -> Result<Accepted, Start> {
+        let current = self.known().await?;
+        match &self.following.delivered {
+            Some(point) if point.height >= current.trusted.height() => {
+                self.reach(
+                    current,
+                    point.height,
+                    tendermint::Hash::Sha256(point.hash),
+                    "the delivered checkpoint",
+                )
+                .await
+            }
+            _ => Ok(current),
+        }
+    }
+
+    /// Zaufanie, które strażnik ma na starcie (FW-302). Zapisany stan z tym samym punktem co koperta wraca do
     /// zaufania sam ([`Self::restore`]); inaczej wejście od punktu z koperty. Zapisany stan z innym
     /// punktem albo taki, któremu skończył się okres, wskazuje wtedy tylko wysokość: na niej łańcuch
     /// od punktu musi mieć zapisany skrót, inaczej start się nie udaje; stan niżej od punktu nic nie
     /// wnosi. Zapisany stan z tym samym punktem, który nie przechodzi sprawdzeń bloku albo dowodu,
-    /// strażnik pomija w całości (M1 przeglądu 4b).
-    /// Droga do zapisanej wysokości może trwać kilka aktualizacji: postęp zostaje między nimi,
-    /// a od punktu wchodzi od nowa dopiero wygaśnięcie.
-    async fn start(&self) -> Result<Accepted, Start> {
+    /// strażnik pomija w całości (M1 przeglądu 4b). Gdy punkt z koperty też wygasł, zostaje punkt
+    /// z dostawy ([`Self::enter_delivered`]).
+    async fn known(&self) -> Result<Accepted, Start> {
         let mut saved = self.load()?;
         if let Some(same) = saved
             .as_ref()
@@ -587,7 +625,12 @@ impl<F: Fetch, P: Params> Follower<F, P> {
                 }
             }
         }
-        let entered = self.enter().await?;
+        let entered = match self.enter(&self.following.checkpoint).await {
+            Err(Start::Fatal(TrustError::Expired { height })) => {
+                return self.enter_delivered(height, saved.as_ref()).await;
+            }
+            entered => entered?,
+        };
         let Some(saved) = saved else {
             return Ok(entered);
         };
@@ -596,7 +639,20 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         if height < entered.trusted.height() {
             return Ok(entered);
         }
-        let mut current = entered;
+        self.reach(entered, height, hash, "the saved trust state")
+            .await
+    }
+
+    /// Droga od `current` do nagłówka wysokości `height`, który ma mieć skrót `hash`: tak mówi `source`.
+    /// Może trwać kilka aktualizacji: postęp zostaje między nimi, a start wchodzi od nowa dopiero po
+    /// wygaśnięciu.
+    async fn reach(
+        &self,
+        mut current: Accepted,
+        height: u64,
+        hash: tendermint::Hash,
+        source: &str,
+    ) -> Result<Accepted, Start> {
         let mut wait = self.following.refresh;
         while current.trusted.height() < height {
             let (next, failure) = self.update(&current, height).await;
@@ -611,7 +667,7 @@ impl<F: Fetch, P: Params> Follower<F, P> {
                 ) => return Err(expired.into()),
                 Some(failure) if current.trusted.height() < height => {
                     self.refuse(format!(
-                        "no trusted aura header yet: on the way from the checkpoint to the saved header of height {height}: {failure}"
+                        "no trusted aura header yet: on the way to the header of height {height} of {source}: {failure}"
                     ));
                     wait = self.pause(wait, &failure, moved);
                     tokio::time::sleep(wait).await;
@@ -623,7 +679,7 @@ impl<F: Fetch, P: Params> Follower<F, P> {
             return Err(Start::Fatal(TrustError::Conflict {
                 height,
                 reason: format!(
-                    "the chain from the checkpoint has the hash {}, the saved trust state {hash}",
+                    "the chain the guard follows has the hash {}, {source} {hash}",
                     current.trusted.hash(),
                 ),
             }));
@@ -662,10 +718,65 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         }
     }
 
-    /// Zaufanie z punktu: nagłówek o jego skrócie z podpisami, w oknie najdłuższego okresu, a zaraz
+    /// Zaufanie z punktu z dostawy, gdy własny stan `saved` i punkt z koperty o wysokości `expired`
+    /// wygasły (FW-332): nie od niższego niż one ani od innego nagłówka ich wysokości, a poza localnetem
+    /// tylko z podpisem operatora instalacji. Bez dostawy zostaje wygaśnięcie.
+    async fn enter_delivered(
+        &self,
+        expired: u64,
+        saved: Option<&Saved>,
+    ) -> Result<Accepted, Start> {
+        let Some(point) = &self.following.delivered else {
+            return Err(TrustError::Expired { height: expired }.into());
+        };
+        let envelope = &self.following.checkpoint;
+        let saved = saved.map(|saved| {
+            let header = &saved.block.signed_header.header;
+            (
+                header.height.value(),
+                header.hash(),
+                "the saved trust state",
+            )
+        });
+        let known = [Some((
+            envelope.height,
+            tendermint::Hash::Sha256(envelope.hash),
+            "the checkpoint of the guard",
+        ))]
+        .into_iter()
+        .chain([saved])
+        .flatten();
+        for (height, hash, source) in known {
+            let reason = match point.height.cmp(&height) {
+                Ordering::Less => format!("the delivered checkpoint is below {source} ({height})"),
+                Ordering::Equal if hash != tendermint::Hash::Sha256(point.hash) => {
+                    format!("the delivered checkpoint is another header than {source}")
+                }
+                Ordering::Equal | Ordering::Greater => continue,
+            };
+            let height = point.height;
+            return Err(TrustError::Conflict { height, reason }.into());
+        }
+        let installation = &self.owner.installation;
+        let signed = self
+            .following
+            .operator
+            .is_some_and(|operator| operator.signed(installation, point));
+        if installation != LOCALNET_CHAIN_ID && !signed {
+            let height = point.height;
+            return Err(TrustError::Unsigned { height }.into());
+        }
+        tracing::warn!(
+            height = point.height,
+            signed,
+            "what the guard trusts expired; it enters at the delivered checkpoint"
+        );
+        self.enter(&point.on(installation)).await
+    }
+
+    /// Zaufanie z punktu `checkpoint`: nagłówek o jego skrócie z podpisami, w oknie najdłuższego okresu, a zaraz
     /// potem okres z dowodu parametrów na h−1 względem jego AppHash.
-    async fn enter(&self) -> Result<Accepted, Start> {
-        let checkpoint = &self.following.checkpoint;
+    async fn enter(&self, checkpoint: &Checkpoint) -> Result<Accepted, Start> {
         let longest = TrustPeriod::of_unbonding(Duration::MAX);
         let trusted = match self.source.enter(checkpoint, longest, self.now()).await {
             Err(CometError::Light(LightError::Expired { height })) => {

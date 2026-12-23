@@ -16,6 +16,7 @@ use aura_chain_sdk::binding::{ManifestService, Place, Placed, SealingKey};
 use aura_chain_sdk::cell::guard_config::{GUARD_CONFIG_PREFIXES, GuardConfig};
 use aura_chain_sdk::cell::guard_envelope::{self, DEFAULT_CALLS_PER_IDENTITY, DEFAULT_MAX_CALLS};
 use aura_chain_sdk::cell::lease::Lease;
+use aura_chain_sdk::checkpoint::OperatorKey;
 use aura_chain_sdk::light::Checkpoint;
 use aura_chain_sdk::secrets::SenderKey;
 use korea::caller::CallerEnvelope;
@@ -29,6 +30,8 @@ pub struct Common {
     pub guard: GuardEnvelope,
     /// Punkt kontrolny instalacji z koperty.
     pub checkpoint: Checkpoint,
+    /// Klucz operatora instalacji, którego podpis musi mieć punkt z dostawy (FW-332).
+    pub operator: Option<OperatorKey>,
     /// Plik tokenu strażnika, który czyta usługa za nim.
     pub token_file: PathBuf,
     /// Skrót programu i jego ustawień z koperty (K18.7 §2).
@@ -72,11 +75,13 @@ impl Common {
         let guard = read_guard(variables)?;
         let caller = CallerEnvelope::read(variables).map_err(|error| error.to_string())?;
         let checkpoint = checkpoint(&guard)?;
+        let operator = guard.operator.as_deref().map(operator_key).transpose()?;
         let workload_digest = workload_digest(&guard)?;
         let config_hash = config_hash(variables)?;
         Ok(Self {
             guard,
             checkpoint,
+            operator,
             token_file: caller.guard_token_file,
             workload_digest,
             config_hash,
@@ -133,6 +138,10 @@ pub struct GuardEnvelope {
     pub checkpoint_height: u64,
     /// Skrót nagłówka punktu kontrolnego: 64 małe cyfry szesnastkowe.
     pub checkpoint_hash: String,
+    /// Klucz Ed25519 operatora instalacji: 64 małe cyfry szesnastkowe (zapis sprawdza SDK). Poza
+    /// localnetem strażnik zaczyna od punktu z dostawy tylko z podpisem tego klucza (FW-332); bez klucza
+    /// w ogóle od niego nie zaczyna.
+    pub operator: Option<String>,
     /// Adres gRPC węzła łańcucha Mirrorboards: wpisy z dowodem. Strażnik mu nie ufa.
     pub chain: SocketAddr,
     /// Chain-id łańcucha Mirrorboards.
@@ -269,6 +278,12 @@ impl SharedConfig {
                     .to_owned(),
             );
         }
+        if guard.operator.is_some() {
+            return Err(
+                "a shared guard gets no delivered checkpoint: leave out AURA_GUARD_OPERATOR"
+                    .to_owned(),
+            );
+        }
         let shared = SharedEnvelope::read(variables).map_err(|error| error.to_string())?;
         let place =
             Place::parse(&shared.place).map_err(|error| format!("AURA_SHARED_PLACE: {error}"))?;
@@ -378,6 +393,12 @@ fn server_unknown(variables: &Variables) -> Vec<String> {
         .filter(|name| name.starts_with(&prefix) && *name != SERVER_LISTEN)
         .map(str::to_owned)
         .collect()
+}
+
+/// Klucz operatora instalacji z koperty.
+fn operator_key(text: &str) -> Result<OperatorKey, String> {
+    OperatorKey::from_bytes(bytes_32("AURA_GUARD_OPERATOR", text)?)
+        .map_err(|error| format!("AURA_GUARD_OPERATOR: {error}"))
 }
 
 /// Punkt kontrolny z koperty: chain-id instalacji, wysokość i skrót nagłówka. Wysokość od 3 do
@@ -504,6 +525,21 @@ mod tests {
             ),
             (8191, 7)
         );
+    }
+
+    /// Klucz operatora można pominąć, a podany leży w skrócie konfiguracji: komórka z innym kluczem to
+    /// inne wiązanie (FW-332). Klucz w innym zapisie nie jest kluczem.
+    #[test]
+    fn the_key_of_the_operator_is_a_part_of_the_configuration() {
+        let without = Config::read(&variables(&[])).unwrap();
+        assert!(without.common.operator.is_none());
+        let with = Config::read(&variables(&[("AURA_GUARD_OPERATOR", SENDER)])).unwrap();
+        assert!(with.common.operator.is_some());
+        assert_ne!(with.common.config_hash, without.common.config_hash);
+        for bad in ["", "09", ZERO, UPPER] {
+            let error = Config::read(&variables(&[("AURA_GUARD_OPERATOR", bad)])).unwrap_err();
+            assert!(error.contains("AURA_GUARD_OPERATOR"), "{bad:?}: {error}");
+        }
     }
 
     /// Usługa, której typu koperta nie przyjmuje (SDK), to ta, której metody strażnik obsługuje
@@ -810,6 +846,11 @@ mod tests {
                 "AURA_GUARD_EPOCH",
                 Some("1"),
                 "takes no secrets from a sender",
+            ),
+            (
+                "AURA_GUARD_OPERATOR",
+                Some(SENDER),
+                "gets no delivered checkpoint",
             ),
             ("AURA_SHARED_PLACE", None, "AURA_SHARED_PLACE"),
             ("AURA_SHARED_PLACE", Some("echo"), "AURA_SHARED_PLACE"),

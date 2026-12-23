@@ -15,6 +15,10 @@
 //! Rozpoznanie strumienia to [`crate::response::streams`]. Nowe wywołanie wchodzi tylko z instancją
 //! i wiązaniem bieżącej obsługi i bieżącej migawki.
 //!
+//! Klucz dzwoniącego może stracić ważność bez zmiany bramki: właściciel go odwołał, wymienił klucz
+//! tożsamości albo dzwoniąca usługa się przeniosła. Rejestr sprawdza więc klucze odpowiedzi w toku na
+//! każdej nowej migawce ([`Registry::keep_rechecking`]), raz na klucz.
+//!
 //! Wpis powstaje przed przekazaniem, pod tą samą blokadą co ponowna ocena. Wywołanie ocenione na
 //! bramce innej epoki niż bieżąca rejestr ocenia od razu przy wpisie, a zmiana bramki po wpisie
 //! obejmuje i jego. Wpisów jest najwyżej tyle, ile miejsc wywołań w locie: wpis powstaje po
@@ -27,13 +31,16 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use futures::StreamExt;
 use tokio::sync::watch;
 
 use mirrorboards_chain_sdk::call::INSTANCE_LENGTH;
 
+use crate::Settings;
+use crate::caller::{self, Credential};
 use crate::check::bound_here;
 use crate::gate::{self, GateState};
-use crate::ledger::Published;
+use crate::ledger::{Expiry, Ledger, Published, View};
 use aura_chain_sdk::guard::{CATALOG_VERSION_HEADER, Reason};
 
 use crate::refusal::Refusal;
@@ -50,10 +57,10 @@ pub(crate) struct Judged {
     pub epoch: u64,
     /// Numer tożsamości usługi z widoku wywołania.
     pub service: u64,
-    /// Numer tożsamości dzwoniącego.
-    pub number: u64,
     /// Numer właściciela dzwoniącego; 0 dla tożsamości najwyższego poziomu.
     pub owner: u64,
+    /// Klucz dzwoniącego z tym, od czego zależy jego ważność.
+    pub credential: Arc<Credential>,
     /// Ścieżka żądania, ta sama, którą strażnik przekazuje usłudze.
     pub path: String,
     /// Instancja strażnika, dla której sprawdzono podpis wywołania (FW-321).
@@ -65,6 +72,9 @@ pub(crate) struct Judged {
     pub streaming: bool,
 }
 
+/// Najwięcej kluczy dzwoniących, o które rejestr pyta łańcuchy naraz.
+const CREDENTIALS_AT_ONCE: usize = 16;
+
 /// Odpowiedź w locie: fakty, werdykt i budzik tego, kto na nią czeka.
 #[derive(Debug)]
 pub(crate) struct Open {
@@ -72,8 +82,10 @@ pub(crate) struct Open {
     state: Mutex<OpenState>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct OpenState {
+    /// Koniec życia ostatniej migawki, na której klucz dzwoniącego był dobry.
+    proven: Expiry,
     verdict: Option<Refusal>,
     waker: Option<Waker>,
     reaper: Option<Reaper>,
@@ -154,6 +166,22 @@ impl Open {
         if let Some(reaper) = reaper {
             reaper.start();
         }
+    }
+
+    /// Klucz dzwoniącego jest dobry na migawce, która żyje do `proven`.
+    fn prove(&self, proven: Expiry) {
+        self.state
+            .lock()
+            .expect("the open lock is not poisoned")
+            .proven = proven;
+    }
+
+    fn proven(&self) -> Expiry {
+        self.state
+            .lock()
+            .expect("the open lock is not poisoned")
+            .proven
+            .clone()
     }
 
     fn has_verdict(&self) -> bool {
@@ -248,11 +276,16 @@ impl Registry {
         })
     }
 
-    /// Wpis odpowiedzi wywołania ocenionego jako `judged`. Odmowa poza obsługą, dla innej
+    /// Wpis odpowiedzi wywołania ocenionego jako `judged`, z kluczem sprawdzonym na migawce, która
+    /// żyje do `proven`. Odmowa poza obsługą, dla innej
     /// instancji niż bieżąca ([`Reason::OtherGuard`], przegląd zagrożeń K18.6, 1), gdy nie ma
     /// żywej migawki albo gdy bieżąca migawka ma inną epokę bramki, a wywołanie na niej nie
     /// przechodzi albo jej wiązanie nie wskazuje instancji wywołania.
-    pub(crate) fn enter(self: &Arc<Self>, judged: Judged) -> Result<Ticket, Refusal> {
+    pub(crate) fn enter(
+        self: &Arc<Self>,
+        judged: Judged,
+        proven: Expiry,
+    ) -> Result<Ticket, Refusal> {
         let mut entries = self
             .entries
             .lock()
@@ -290,7 +323,12 @@ impl Registry {
         entries.next += 1;
         let open = Arc::new(Open {
             judged,
-            state: Mutex::new(OpenState::default()),
+            state: Mutex::new(OpenState {
+                proven,
+                verdict: None,
+                waker: None,
+                reaper: None,
+            }),
         });
         entries.open.insert(id, Arc::clone(&open));
         Ok(Ticket {
@@ -329,6 +367,15 @@ impl Registry {
                 return;
             }
         };
+        // Klucza, którego od końca życia ostatniej dobrej migawki nie udało się sprawdzić, strażnik nie
+        // uznaje dalej, także gdy bramka się nie zmieniła.
+        if let Some(published) = &published {
+            for open in entries.open.values() {
+                if !open.has_verdict() && published.after(&open.proven()) {
+                    open.close(on_stale());
+                }
+            }
+        }
         let current = published.as_ref().map(|published| published.gate.epoch());
         let reviewed = (current, serving);
         if entries.reviewed == Some(reviewed) && alive(published.as_ref()).is_ok() {
@@ -348,6 +395,74 @@ impl Registry {
                 open.close(refusal);
             }
         }
+    }
+
+    /// Przy każdej nowej migawce sprawdza na niej klucze dzwoniących odpowiedzi w toku, dopóki ledger
+    /// publikuje ([`Self::recheck`]). Osobno od [`Self::keep_reviewing`]: łańcuch, który nie odpowiada, nie
+    /// wstrzymuje ocen bramki.
+    pub(crate) async fn keep_rechecking<L: Ledger>(
+        self: Arc<Self>,
+        settings: Settings,
+        ledger: Arc<L>,
+    ) {
+        let mut published = self.published.clone();
+        loop {
+            published.mark_unchanged();
+            self.recheck(&settings, &*ledger).await;
+            if published.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Sprawdza na bieżącej migawce każdy klucz, który ma odpowiedź w toku, raz na klucz
+    /// ([`caller::still`]): zły kończy swoje odpowiedzi odmową, dobry przedłuża je do końca życia tej
+    /// migawki. Gdy łańcuch nie odpowie, odpowiedzi żyją do końca życia migawki, na której klucz był
+    /// dobry ostatnio.
+    async fn recheck<L: Ledger>(&self, settings: &Settings, ledger: &L) {
+        // Odpowiedzi przed widokiem: każda weszła na migawce nie nowszej niż ta, na której strażnik ją
+        // teraz sprawdza.
+        let mut open: HashMap<Arc<Credential>, Vec<Arc<Open>>> = HashMap::new();
+        for entry in self
+            .entries
+            .lock()
+            .expect("the registry lock is not poisoned")
+            .open
+            .values()
+            .filter(|entry| !entry.has_verdict())
+        {
+            open.entry(Arc::clone(&entry.judged.credential))
+                .or_default()
+                .push(Arc::clone(entry));
+        }
+        if open.is_empty() {
+            return;
+        }
+        let Ok(view) = ledger.view().await else {
+            return;
+        };
+        let expires = view.expires();
+        open.retain(|_, answers| {
+            answers.retain(|answer| !answer.proven().is(&expires));
+            !answers.is_empty()
+        });
+        futures::stream::iter(open)
+            .for_each_concurrent(CREDENTIALS_AT_ONCE, async |(credential, answers)| {
+                match caller::still(settings, &view, &credential).await {
+                    Ok(()) => {
+                        for answer in answers {
+                            answer.prove(expires.clone());
+                        }
+                    }
+                    Err(refusal) if refusal.reason() == Reason::ChainUnavailable => {}
+                    Err(refusal) => {
+                        for answer in answers {
+                            answer.close(refusal.clone());
+                        }
+                    }
+                }
+            })
+            .await;
     }
 
     /// Ocenia jeszcze raz przy każdej nowej migawce i każdej zmianie stanu strażnika, w chwili
@@ -409,8 +524,14 @@ fn judge(published: Option<&Published>, judged: &Judged) -> Result<(), Refusal> 
     if ready.service != judged.service {
         return Err(on_stale());
     }
-    gate::admits(ready, judged.number, judged.owner, &judged.path)
-        .map_err(|denied| Refusal::new(Reason::PolicyDenied, denied.to_string()))
+    gate::admits(
+        ready,
+        judged.credential.identity,
+        judged.owner,
+        judged.credential.kind.policy(),
+        &judged.path,
+    )
+    .map_err(|denied| Refusal::new(Reason::PolicyDenied, denied.to_string()))
 }
 
 /// Żywa migawka albo [`on_stale`]. Próg stanu aury (FW-309, [`Published::live`]) odpowiedzi
@@ -513,8 +634,13 @@ pub(crate) mod tests {
         Judged {
             epoch,
             service: 2,
-            number,
             owner,
+            credential: Arc::new(Credential {
+                identity: number,
+                identity_key: vec![2; 33],
+                key: vec![3; 33],
+                kind: crate::caller::Kind::Client,
+            }),
             path: "/xboards.echo.v1.Echo/Say".to_owned(),
             instance: [0; 16],
             binding_sequence: 1,
@@ -523,6 +649,15 @@ pub(crate) mod tests {
     }
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    /// Koniec życia migawki, na której sprawdzono klucz: za godzinę.
+    pub(crate) fn live() -> Expiry {
+        ends_in(LONG)
+    }
+
+    fn ends_in(life: Duration) -> Expiry {
+        published(1, ready(ALLOW_ANYONE), life).unwrap().expires
+    }
 
     /// Stan obsługi strażnika, bez nadawcy.
     pub(crate) fn serving() -> watch::Receiver<Stage> {
@@ -557,14 +692,14 @@ pub(crate) mod tests {
         let registry = Registry::new(receiver, serving(), 1);
 
         // Ta sama epoka: ocena z `before_body` stoi (tu polityka nie wpuściłaby dzwoniącego).
-        let ticket = registry.enter(judged(3, 7, 5)).unwrap();
+        let ticket = registry.enter(judged(3, 7, 5), live()).unwrap();
         assert_eq!(len(&registry), 1);
         drop(ticket);
         assert_eq!(len(&registry), 0);
 
-        let refused = |judged: Judged| registry.enter(judged).unwrap_err().reason();
+        let refused = |judged: Judged| registry.enter(judged, live()).unwrap_err().reason();
         assert_eq!(refused(judged(2, 7, 5)), Reason::PolicyDenied);
-        registry.enter(judged(2, 100, 99)).unwrap();
+        registry.enter(judged(2, 100, 99), live()).unwrap();
         let mut other = judged(2, 100, 99);
         other.service = 6;
         assert_eq!(refused(other), Reason::ChainUnavailable);
@@ -588,8 +723,8 @@ pub(crate) mod tests {
     fn a_review_closes_what_the_new_gate_does_not_let_in() {
         let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
         let registry = Registry::new(receiver, serving(), 1);
-        let member = registry.enter(judged(1, 100, 99)).unwrap();
-        let other = registry.enter(judged(1, 7, 5)).unwrap();
+        let member = registry.enter(judged(1, 100, 99), live()).unwrap();
+        let other = registry.enter(judged(1, 7, 5), live()).unwrap();
 
         registry.review();
         assert_eq!((verdict(&member), verdict(&other)), (None, None));
@@ -602,7 +737,7 @@ pub(crate) mod tests {
         );
 
         // Wywołanie wpisane w bieżącej epoce bez drugiej oceny: ta sama epoka go nie ocenia...
-        let late = registry.enter(judged(2, 8, 5)).unwrap();
+        let late = registry.enter(judged(2, 8, 5), live()).unwrap();
         registry.review();
         assert_eq!(verdict(&late), None);
         // ...a nowa już tak; werdykt raz dany się nie zmienia.
@@ -641,7 +776,7 @@ pub(crate) mod tests {
         };
         let after = Duration::from_secs(1);
 
-        let open = registry.enter(judged(1, 7, 5)).unwrap();
+        let open = registry.enter(judged(1, 7, 5), live()).unwrap();
         open.open().reap_after_verdict(after, reap());
         tokio::time::sleep(after * 3).await;
         assert_eq!(
@@ -676,14 +811,14 @@ pub(crate) mod tests {
         let reviewing = tokio::spawn(Arc::clone(&registry).keep_reviewing());
         let patience = Duration::from_secs(5);
 
-        let ticket = registry.enter(judged(1, 7, 5)).unwrap();
+        let ticket = registry.enter(judged(1, 7, 5), live()).unwrap();
         sender.send_replace(published(2, ready(ALLOW_NAMESPACE_99), LONG));
         let refusal = tokio::time::timeout(patience, ticket.open().closed())
             .await
             .expect("a new gate closes the answer");
         assert_eq!(refusal.reason(), Reason::PolicyDenied);
 
-        let ticket = registry.enter(judged(2, 100, 99)).unwrap();
+        let ticket = registry.enter(judged(2, 100, 99), live()).unwrap();
         sender.send_replace(None);
         let refusal = tokio::time::timeout(patience, ticket.open().closed())
             .await
@@ -697,7 +832,7 @@ pub(crate) mod tests {
             ready(ALLOW_ANYONE),
             Duration::from_millis(100),
         ));
-        let ticket = registry.enter(judged(3, 7, 5)).unwrap();
+        let ticket = registry.enter(judged(3, 7, 5), live()).unwrap();
         let started = std::time::Instant::now();
         let refusal = tokio::time::timeout(patience, ticket.open().closed())
             .await
@@ -725,13 +860,13 @@ pub(crate) mod tests {
         let (_sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
         let (stage, stage_seen) = watch::channel(Stage::AwaitingSecrets);
         let registry = Registry::new(receiver, stage_seen, 1);
-        let refused = registry.enter(judged(1, 7, 5)).unwrap_err();
+        let refused = registry.enter(judged(1, 7, 5), live()).unwrap_err();
         assert_eq!(refused.reason(), Reason::NotServing);
 
         stage.send_replace(serving_as([0; 16], 1));
         let reviewing = tokio::spawn(Arc::clone(&registry).keep_reviewing());
-        let first = registry.enter(judged(1, 7, 5)).unwrap();
-        let second = registry.enter(judged(1, 100, 99)).unwrap();
+        let first = registry.enter(judged(1, 7, 5), live()).unwrap();
+        let second = registry.enter(judged(1, 100, 99), live()).unwrap();
         // Jeden wątek: ocena biegnie do pierwszego `select!`, zanim test pójdzie dalej.
         tokio::task::yield_now().await;
         assert_eq!((verdict(&first), verdict(&second)), (None, None));
@@ -748,7 +883,7 @@ pub(crate) mod tests {
             assert!(!format!("{refusal:?}").contains("/var/lib"), "{refusal:?}");
         }
         assert!(started.elapsed() < REVIEW_TICK / 2);
-        let refused = registry.enter(judged(1, 7, 5)).unwrap_err();
+        let refused = registry.enter(judged(1, 7, 5), live()).unwrap_err();
         assert_eq!(refused.reason(), Reason::NotServing);
         reviewing.abort();
     }
@@ -780,9 +915,9 @@ pub(crate) mod tests {
             Bound::Ours { sequence: 5 },
             LONG,
         ));
-        registry.enter(of([1; 16], 5, 1)).unwrap();
+        registry.enter(of([1; 16], 5, 1), live()).unwrap();
         for other in [of([2; 16], 5, 1), of([1; 16], 4, 1)] {
-            let refused = registry.enter(other).unwrap_err();
+            let refused = registry.enter(other, live()).unwrap_err();
             assert_eq!(refused.reason(), Reason::OtherGuard);
             assert_eq!(refused.header(CATALOG_VERSION_HEADER), Some(3));
         }
@@ -797,7 +932,7 @@ pub(crate) mod tests {
             },
             LONG,
         ));
-        let refused = registry.enter(of([1; 16], 5, 1)).unwrap_err();
+        let refused = registry.enter(of([1; 16], 5, 1), live()).unwrap_err();
         assert_eq!(
             (
                 refused.reason(),
@@ -812,7 +947,10 @@ pub(crate) mod tests {
             LONG,
         ));
         assert_eq!(
-            registry.enter(of([1; 16], 5, 1)).unwrap_err().reason(),
+            registry
+                .enter(of([1; 16], 5, 1), live())
+                .unwrap_err()
+                .reason(),
             Reason::OtherGuard
         );
 
@@ -820,7 +958,7 @@ pub(crate) mod tests {
             sequence: 0,
             reason: "never".to_owned(),
         });
-        let refused = registry.enter(of([1; 16], 5, 3)).unwrap_err();
+        let refused = registry.enter(of([1; 16], 5, 3), live()).unwrap_err();
         assert_eq!(
             (
                 refused.reason(),
@@ -838,8 +976,8 @@ pub(crate) mod tests {
         let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
         let (stage, stage_seen) = watch::channel(serving_as([0; 16], 1));
         let registry = Registry::new(receiver, stage_seen, 1);
-        let stream = registry.enter(streaming(1, 7, 5)).unwrap();
-        let unary = registry.enter(judged(1, 7, 5)).unwrap();
+        let stream = registry.enter(streaming(1, 7, 5), live()).unwrap();
+        let unary = registry.enter(judged(1, 7, 5), live()).unwrap();
 
         // Migawka przed stanem: wiązanie wskazuje inny najem, a stan jeszcze obsługuje.
         sender.send_replace(published_bound(
@@ -859,7 +997,7 @@ pub(crate) mod tests {
 
         // Stan bez wiązania: strumień wpisany przed nim też, wywołanie bez strumienia nie.
         sender.send_replace(published(3, ready(ALLOW_ANYONE), LONG));
-        let late = registry.enter(streaming(3, 7, 5)).unwrap();
+        let late = registry.enter(streaming(3, 7, 5), live()).unwrap();
         stage.send_replace(Stage::Unbound {
             sequence: 2,
             reason: "elsewhere".to_owned(),
@@ -872,7 +1010,7 @@ pub(crate) mod tests {
 
         // Nowa instancja nowego wiązania przy tym samym najmie (Ours(1) → Ours(3)).
         stage.send_replace(serving_as([0; 16], 1));
-        let kept = registry.enter(streaming(3, 7, 5)).unwrap();
+        let kept = registry.enter(streaming(3, 7, 5), live()).unwrap();
         sender.send_replace(published_bound(
             4,
             ready(ALLOW_ANYONE),
@@ -903,8 +1041,8 @@ pub(crate) mod tests {
         let (_sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
         let (stage, stage_seen) = watch::channel(serving_as([0; 16], 1));
         let registry = Registry::new(receiver, stage_seen, 1);
-        let stream = registry.enter(streaming(1, 7, 5)).unwrap();
-        let unary = registry.enter(judged(1, 7, 5)).unwrap();
+        let stream = registry.enter(streaming(1, 7, 5), live()).unwrap();
+        let unary = registry.enter(judged(1, 7, 5), live()).unwrap();
         stage.send_replace(Stage::Refusing {
             reason: "lapsed".to_owned(),
         });

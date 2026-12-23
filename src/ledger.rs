@@ -48,8 +48,11 @@ use crate::clock::Clock;
 use crate::trust::{Header, Latest};
 use aura_chain_sdk::address::{self, Endpoint, Reach};
 use aura_chain_sdk::binding::{self, At, BindingError, Target};
+use aura_chain_sdk::cell::lease::Lease;
+use aura_chain_sdk::market;
 use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
 use aura_chain_sdk::resource::{self, Life, Resource, ResourceError};
+use aura_chain_sdk::serving::{self, Idle};
 use aura_chain_sdk::{catalog, policy};
 use aura_policy::Policies;
 use buffa::Message;
@@ -77,6 +80,10 @@ pub use aura_chain_sdk::mirrorlink::MAX_CLOCK_DRIFT;
 
 /// Najwięcej odczytów w pamięci jednego korzenia; kolejne idą do węzła bez zapisu.
 pub const READS_PER_ROOT: usize = 4096;
+
+/// Najwięcej dzwoniących usług, których miejsce strażnik pamięta do następnej migawki; o kolejne pyta
+/// przy każdym wywołaniu.
+pub const CALLERS_PER_ROOT: usize = 1024;
 
 /// Najwięcej bajtów jednej odpowiedzi węzła Mirrorboards (ta sama stała co `x`).
 pub use mirrorboards_chain_sdk::chain::MESSAGE_LIMIT as MIRRORBOARDS_MESSAGE_LIMIT;
@@ -143,6 +150,11 @@ impl Published {
     /// ich nie zamyka, bo przeszły na migawce, która w chwili wywołania była na progu.
     pub fn passed(&self) -> bool {
         self.expires.passed(nanos((self.clock)()))
+    }
+
+    /// Czy `expires`, koniec życia innej migawki, minął na zegarze tej.
+    pub fn after(&self, expires: &Expiry) -> bool {
+        expires.passed(nanos((self.clock)()))
     }
 
     /// Czy migawka żyje przy progu stanu `floor` (FW-309): nie minął jej koniec życia, a jej stan
@@ -312,6 +324,14 @@ pub trait View: Send + Sync + 'static {
         key: &[u8],
     ) -> impl Future<Output = Result<Revocation, LedgerError>> + Send;
 
+    /// Gdzie działa usługa o numerze `service`, której tożsamość ma bieżący klucz `key`, na wysokości
+    /// aury z tej migawki, albo dowód, że nigdzie ([`aura_chain_sdk::serving`]).
+    fn serving(
+        &self,
+        service: u64,
+        key: &[u8],
+    ) -> impl Future<Output = Result<Result<binding::Serving, Idle>, LedgerError>> + Send;
+
     /// Koniec życia widoku: po nim to, co widok przeczytał, już nie wystarcza do przepuszczenia
     /// wywołania.
     fn expires(&self) -> Expiry;
@@ -347,6 +367,11 @@ impl Expiry {
     /// Kończy życie teraz, dla każdej kopii.
     pub fn end(&self) {
         self.ended.store(true, Ordering::SeqCst);
+    }
+
+    /// Czy to koniec życia tej samej migawki.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.ended, &other.ended)
     }
 
     /// Chwila końca według zegara strażnika.
@@ -446,7 +471,7 @@ fn elsewhere(bound: &Target, own: &Target) -> Option<&'static str> {
 
 /// Stan łańcucha z kopii nagłówków w aurze i wpisów z dowodem z węzła Mirrorboards.
 pub struct ProvenLedger<A, M> {
-    aura: A,
+    aura: Arc<A>,
     mirrorboards: Arc<M>,
     chain_id: String,
     installation: String,
@@ -611,6 +636,8 @@ struct Anchor {
     reads: Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>,
     /// Zasoby aury przeczytane na nagłówku `header`.
     resources: Mutex<HashMap<u64, Option<Arc<Resource>>>>,
+    /// Gdzie działają dzwoniące usługi, według numeru, na nagłówku `header` i korzeniu `root`.
+    callers: Mutex<HashMap<u64, Result<binding::Serving, Idle>>>,
 }
 
 impl Anchor {
@@ -645,7 +672,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         // Wysokość nagłówka aury nie cofa się także po restarcie.
         let aura_height = ratchet.aura_height(&installation);
         Self {
-            aura,
+            aura: Arc::new(aura),
             mirrorboards: Arc::new(mirrorboards),
             chain_id,
             installation,
@@ -1298,6 +1325,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             expires: Expiry::new(expires, now),
             reads: Mutex::new(HashMap::new()),
             resources: Mutex::new(HashMap::new()),
+            callers: Mutex::new(HashMap::new()),
         })
     }
 }
@@ -1452,32 +1480,14 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             Some(Entry::Public(_) | Entry::Sealed(_)) | None => return Err(NotLocated::Unknown),
         };
         let not_serving = |why: &str| NotLocated::NotServing(why.to_owned());
-        let height = below(&anchor.header)?;
         let number = identity.number;
-        let proven = self
-            .aura
-            .proven(catalog::STORE_KEY, &binding::key(number), height)
-            .await?;
-        let app_hash = anchor.header.app_hash.clone();
-        let binding =
-            tokio::task::spawn_blocking(move || binding::proven(&app_hash, number, &proven))
-                .await
-                .map_err(|_| error("the check of a proof stopped"))?;
-        let binding = match binding {
-            Ok(binding) => binding.ok_or_else(|| not_serving("it was never bound"))?,
-            Err(BindingError::Proof(invalid)) => {
-                return Err(error(format!(
-                    "the aura node gave an invalid proof of the binding: {invalid}"
-                ))
-                .into());
-            }
-            Err(BindingError::Undecodable) => {
-                return Err(not_serving("its binding cannot be read"));
-            }
+        let market = Market {
+            aura: &*self.aura,
+            header: &anchor.header,
         };
-        let serving = binding
-            .serving(&self.chain_id, &identity.key)
-            .map_err(|why| not_serving(&why.to_string()))?;
+        let serving = serving::serving(&market, &self.chain_id, number, &identity.key)
+            .await?
+            .map_err(|idle| not_serving(&idle.to_string()))?;
         let At::Place(placed) = &serving.target().at else {
             return Err(not_serving(
                 "it runs on a lease, and a guard leads no calls there yet",
@@ -1564,9 +1574,9 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
 }
 
 impl<A: Aura, M: Mirrorboards> Ledger for ProvenLedger<A, M> {
-    type View = ProvenView<M>;
+    type View = ProvenView<A, M>;
 
-    async fn view(&self) -> Result<ProvenView<M>, LedgerError> {
+    async fn view(&self) -> Result<ProvenView<A, M>, LedgerError> {
         let snapshot = self.snapshot()?;
         Ok(ProvenView {
             reader: Reader {
@@ -1575,6 +1585,8 @@ impl<A: Aura, M: Mirrorboards> Ledger for ProvenLedger<A, M> {
                 clock: Arc::clone(&self.clock),
             },
             gate: Arc::clone(&snapshot.gate),
+            aura: Arc::clone(&self.aura),
+            chain_id: self.chain_id.clone(),
         })
     }
 
@@ -1602,12 +1614,15 @@ impl<A: Aura, M: Mirrorboards> Ledger for ProvenLedger<A, M> {
 }
 
 /// Widok jednego wywołania na jednej migawce: korzeń z aury i bramka.
-pub struct ProvenView<M> {
+pub struct ProvenView<A, M> {
     reader: Reader<M>,
     gate: Arc<Gate>,
+    aura: Arc<A>,
+    /// Chain-id łańcucha Mirrorboards.
+    chain_id: String,
 }
 
-impl<M> std::fmt::Debug for ProvenView<M> {
+impl<A, M> std::fmt::Debug for ProvenView<A, M> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProvenView")
@@ -1617,7 +1632,7 @@ impl<M> std::fmt::Debug for ProvenView<M> {
     }
 }
 
-impl<M: Mirrorboards> ProvenView<M> {
+impl<A, M: Mirrorboards> ProvenView<A, M> {
     /// Wysokość nagłówka, którego korzeniem widok sprawdza dowody.
     pub fn height(&self) -> u64 {
         self.reader.anchor.height
@@ -1745,7 +1760,7 @@ impl<M: Mirrorboards> Reader<M> {
     }
 }
 
-impl<M: Mirrorboards> View for ProvenView<M> {
+impl<A: Aura, M: Mirrorboards> View for ProvenView<A, M> {
     async fn identity_by_number(&self, number: u64) -> Result<Option<Identity>, LedgerError> {
         self.reader.identity_by_number(number).await
     }
@@ -1758,12 +1773,117 @@ impl<M: Mirrorboards> View for ProvenView<M> {
         self.reader.revocation(identity, key).await
     }
 
+    async fn serving(
+        &self,
+        service: u64,
+        key: &[u8],
+    ) -> Result<Result<binding::Serving, Idle>, LedgerError> {
+        let anchor = &self.reader.anchor;
+        let known = || {
+            anchor
+                .callers
+                .lock()
+                .expect("the callers lock is not poisoned")
+        };
+        if let Some(known) = known().get(&service) {
+            return Ok(known.clone());
+        }
+        let market = Market {
+            aura: &*self.aura,
+            header: &anchor.header,
+        };
+        let found = serving::serving(&market, &self.chain_id, service, key).await?;
+        // Odczyty trwały: korzeń mógł w tym czasie przekroczyć limit wieku.
+        self.reader.alive()?;
+        let mut callers = known();
+        if callers.len() < CALLERS_PER_ROOT {
+            callers.insert(service, found.clone());
+        }
+        Ok(found)
+    }
+
     fn expires(&self) -> Expiry {
         self.reader.anchor.expires.clone()
     }
 
     fn gate(&self) -> Arc<Gate> {
         Arc::clone(&self.gate)
+    }
+}
+
+/// Wiązania, najmy i depozyty aury z dowodem pod nagłówkiem `header`.
+struct Market<'a, A> {
+    aura: &'a A,
+    header: &'a Header,
+}
+
+impl<A: Aura> Market<'_, A> {
+    /// Wpis `key` magazynu `store`, sprawdzony i przeczytany przez `check` poza wątkami
+    /// asynchronicznymi.
+    async fn read<T, E>(
+        &self,
+        what: &'static str,
+        store: &'static str,
+        key: &[u8],
+        check: impl FnOnce(&[u8], &Proven) -> Result<T, E> + Send + 'static,
+    ) -> Result<T, LedgerError>
+    where
+        T: Send + 'static,
+        E: std::fmt::Display + Send + 'static,
+    {
+        let height = below(self.header)?;
+        let proven = self.aura.proven(store, key, height).await?;
+        let app_hash = self.header.app_hash.clone();
+        tokio::task::spawn_blocking(move || check(&app_hash, &proven))
+            .await
+            .map_err(|_| error("the check of a proof stopped"))?
+            .map_err(|failure| {
+                tracing::warn!(%failure, what, height, "the guard cannot read an entry of aura");
+                error(format!(
+                    "the aura node gave an invalid proof of {what}: {failure}"
+                ))
+            })
+    }
+}
+
+impl<A: Aura> serving::Proofs for Market<'_, A> {
+    type Error = LedgerError;
+
+    fn height(&self) -> u64 {
+        self.header.height
+    }
+
+    async fn binding(&self, service: u64) -> Result<Option<binding::Binding>, LedgerError> {
+        self.read(
+            "the binding",
+            catalog::STORE_KEY,
+            &binding::key(service),
+            move |app_hash, proven| binding::proven(app_hash, service, proven),
+        )
+        .await
+    }
+
+    async fn lease(&self, lease: &Lease) -> Result<Option<market::Leased>, LedgerError> {
+        let of = lease.clone();
+        self.read(
+            "a lease",
+            market::MARKET_STORE,
+            &market::lease_key(lease),
+            move |app_hash, proven| market::proven_lease(app_hash, &of, proven),
+        )
+        .await
+    }
+
+    async fn escrow(&self, lease: &Lease) -> Result<Option<market::Escrow>, LedgerError> {
+        let (owner, dseq) = (lease.owner().to_owned(), lease.dseq());
+        let key = market::escrow_key(&owner, dseq).map_err(|failure| error(failure.to_string()))?;
+        self.read(
+            "the deposit of a deployment",
+            market::ESCROW_STORE,
+            &key,
+            move |app_hash, proven| market::proven_escrow(app_hash, &owner, dseq, proven),
+        )
+        .await
     }
 }
 

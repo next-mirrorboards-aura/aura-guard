@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use aura_chain_sdk::proto::aura::catalog::v1::Pin;
-use aura_policy::{Act, Caller, Decision, Identity, Policies, Roles, decide};
+use aura_policy::{Act, Caller, Decision, Identity, Kind, Policies, Roles, decide};
 use sha2::{Digest, Sha256};
 
 /// Bramka jednej migawki: epoka, stan i wiązanie usługi z tej samej wysokości.
@@ -355,14 +355,15 @@ pub(crate) fn read_content(
     Ok(policies)
 }
 
-/// Dzwoniący dla oceny: numer i właściciel z rekordu tożsamości łańcucha, role nieznane do KP6.
+/// Dzwoniący dla oceny: numer i właściciel z rekordu tożsamości łańcucha, rodzaj z delegacji, role
+/// nieznane do KP6.
 /// Fakty, których silnik nie przyjmuje (zero, sam swój właściciel), to `None`.
-pub(crate) fn caller(number: u64, owner: u64) -> Option<Caller> {
+pub(crate) fn caller(number: u64, owner: u64, kind: Kind) -> Option<Caller> {
     let identity = match owner {
         0 => Identity::TopLevel(number),
         owner => Identity::Member { id: number, owner },
     };
-    Caller::new(identity, Roles::Unknown).ok()
+    Caller::new(identity, Roles::Unknown, kind).ok()
 }
 
 /// Odmowa polityki: dlaczego bramka nie wpuszcza wywołania.
@@ -379,13 +380,19 @@ pub(crate) enum Denied {
     Policy,
 }
 
-/// Ocena wywołania metody `path` przez tożsamość `number` właściciela `owner` przypiętą polityką
-/// `ready`: ścieżka bez żadnej normalizacji, ta sama, którą strażnik przekazuje usłudze. To
+/// Ocena wywołania metody `path` przez tożsamość `number` właściciela `owner`, z delegacją rodzaju
+/// `kind`, przypiętą polityką `ready`: ścieżka bez żadnej normalizacji, ta sama, którą strażnik przekazuje usłudze. To
 /// jedyne miejsce decyzji strażnika: strumień (np. `watch`) też idzie tu jako `call` metody, do
 /// osobnego kroku FW-286 (zgoda także na `subscribe` zdarzeń, które metoda strumienia dosyła).
-pub(crate) fn admits(ready: &Ready, number: u64, owner: u64, path: &str) -> Result<(), Denied> {
+pub(crate) fn admits(
+    ready: &Ready,
+    number: u64,
+    owner: u64,
+    kind: Kind,
+    path: &str,
+) -> Result<(), Denied> {
     let act = Act::call(path).map_err(|_| Denied::Method)?;
-    let caller = caller(number, owner).ok_or(Denied::Caller)?;
+    let caller = caller(number, owner, kind).ok_or(Denied::Caller)?;
     match decide(&ready.policies, &caller, act) {
         Decision::Allow => Ok(()),
         Decision::Deny => Err(Denied::Policy),
@@ -627,10 +634,16 @@ mod tests {
     #[test]
     fn the_policy_admits_a_call_by_the_exact_path() {
         let ready = ready(5);
-        assert_eq!(admits(&ready, 9, 5, "/xboards.echo.v1.Echo/Say"), Ok(()));
-        assert_eq!(admits(&ready, 5, 0, "/xboards.echo.v1.Echo/Say"), Ok(()));
         assert_eq!(
-            admits(&ready, 9, 6, "/xboards.echo.v1.Echo/Say"),
+            admits(&ready, 9, 5, Kind::Client, "/xboards.echo.v1.Echo/Say"),
+            Ok(())
+        );
+        assert_eq!(
+            admits(&ready, 5, 0, Kind::Client, "/xboards.echo.v1.Echo/Say"),
+            Ok(())
+        );
+        assert_eq!(
+            admits(&ready, 9, 6, Kind::Client, "/xboards.echo.v1.Echo/Say"),
             Err(Denied::Policy)
         );
         for path in [
@@ -640,28 +653,39 @@ mod tests {
             "xboards.echo.v1.Echo/Say",
             "",
         ] {
-            assert_eq!(admits(&ready, 9, 5, path), Err(Denied::Method), "{path:?}");
+            assert_eq!(
+                admits(&ready, 9, 5, Kind::Client, path),
+                Err(Denied::Method),
+                "{path:?}"
+            );
         }
         // Zgoda na jedną metodę: inna wielkość liter to inna metoda.
         let one = ready_of(content_of(4, 5, 2, 5, Some("/xboards.echo.v1.Echo/Say")));
-        assert_eq!(admits(&one, 9, 5, "/xboards.echo.v1.Echo/Say"), Ok(()));
+        assert_eq!(
+            admits(&one, 9, 5, Kind::Client, "/xboards.echo.v1.Echo/Say"),
+            Ok(())
+        );
         for path in [
             "/xboards.echo.v1.Echo/say",
             "/Xboards.echo.v1.Echo/Say",
             "/xboards.echo.v1.Echo/Watch",
         ] {
-            assert_eq!(admits(&one, 9, 5, path), Err(Denied::Policy), "{path:?}");
+            assert_eq!(
+                admits(&one, 9, 5, Kind::Client, path),
+                Err(Denied::Policy),
+                "{path:?}"
+            );
         }
         assert_eq!(
-            admits(&ready, 9, 5, "/xboards.echo.v1.Echo/%53ay"),
+            admits(&ready, 9, 5, Kind::Client, "/xboards.echo.v1.Echo/%53ay"),
             Err(Denied::Method)
         );
         assert_eq!(
-            admits(&ready, 5, 5, "/xboards.echo.v1.Echo/Say"),
+            admits(&ready, 5, 5, Kind::Client, "/xboards.echo.v1.Echo/Say"),
             Err(Denied::Caller)
         );
         assert_eq!(
-            admits(&ready, 0, 0, "/xboards.echo.v1.Echo/Say"),
+            admits(&ready, 0, 0, Kind::Client, "/xboards.echo.v1.Echo/Say"),
             Err(Denied::Caller)
         );
     }
@@ -681,7 +705,7 @@ mod tests {
         }
         let ready = ready_of(policy);
         assert_eq!(
-            admits(&ready, 9, 5, "/xboards.echo.v1.Echo/Say"),
+            admits(&ready, 9, 5, Kind::Client, "/xboards.echo.v1.Echo/Say"),
             Err(Denied::Policy)
         );
     }
@@ -692,6 +716,7 @@ mod tests {
         let sources = [
             include_str!("at.rs"),
             include_str!("bin/aura-guard-shared.rs"),
+            include_str!("caller.rs"),
             include_str!("check.rs"),
             include_str!("clock.rs"),
             include_str!("config.rs"),
