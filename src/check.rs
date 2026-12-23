@@ -283,7 +283,13 @@ pub(crate) async fn before_body<L: Ledger>(
         streaming: response::streams(headers),
     };
 
-    let caller = Caller::new(&issuer.name, issuer.number, delegation).map_err(|_| {
+    let caller = Caller::new(
+        &issuer.name,
+        issuer.number,
+        delegation,
+        settings.catalog_version,
+    )
+    .map_err(|_| {
         Refusal::new(
             Reason::IdentityUnknown,
             "the chain gives a name or a number that no identity has",
