@@ -649,6 +649,9 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
   daje do 100 wpisów zasobów z jednego stanu z ich życiem, a `Locate` miejsce innej wspólnej usługi.
   Gniazdo leży w katalogu, do którego wchodzi tylko użytkownik strażnika, więc serwer działa jako ten
   sam użytkownik. Bez żywego stanu odpowiedź to `unavailable`, nigdy stary stan.
+- Ten sam użytkownik oznacza, że serwer usługi może czytać klucz stanu strażnika i pisać w jego
+  katalogu stanu: strażnik nie jest od niego oddzielony. Na `aura-localnet` to wystarcza; gdzie
+  indziej strażnik i serwer muszą działać jako osobni użytkownicy.
 
 | Zmienna | Znaczenie |
 |---|---|

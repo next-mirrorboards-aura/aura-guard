@@ -24,6 +24,10 @@ use aura_chain_sdk::proto::akash::escrow::types::v1::{
 };
 use aura_chain_sdk::proto::akash::market::v1::{self as market_v1, lease::State as LeaseState};
 use aura_chain_sdk::proto::aura::catalog::v1::Binding;
+use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::locate_request::Service as Asked;
+use aura_chain_sdk::proto::aura::guard::v1::{
+    LedgerClient, Life as Said, LocateRequest, ResourcesRequest,
+};
 use aura_chain_sdk::proto::aura::resource::v1 as resource_v1;
 use aura_chain_sdk::proto::cosmos::base::v1beta1::DecCoin;
 use aura_chain_sdk::resource::{self, Life};
@@ -40,6 +44,7 @@ use aura_guard::ratchet::Ratchet;
 use aura_guard::state::StateDir;
 use aura_guard::trust::{Header, Latest};
 use buffa::Message as _;
+use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{REVOCATIONS_PREFIX, identity_key, name_key, numbers_key};
 use mirrorboards_chain_sdk::proof::Op;
@@ -523,6 +528,8 @@ impl Aura for FakeAura {
             .lock()
             .unwrap()
             .push((store.to_owned(), key.to_vec(), height));
+        let delay = *self.0.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         let (state, stores) = self.stores();
         // Węzeł zna tylko stan na wysokości stanu: zapytanie na innej nie ma odpowiedzi.
         if height != state.height {
@@ -2268,7 +2275,7 @@ async fn resources_come_from_one_state_with_their_lives() {
 }
 
 /// Jeden wpis, którego dowód nie dowodzi, odbiera całą odpowiedź, a zły odczyt nie zostaje w pamięci.
-/// Bez żywej migawki odpowiedzi nie ma, także gdy przestaje żyć w trakcie odczytu.
+/// Bez żywej migawki odpowiedzi nie ma. Wpis, który nie jest zasobem, to błąd, a nie brak zasobu.
 #[tokio::test(start_paused = true)]
 async fn resources_without_a_proof_or_a_live_state_are_refused() {
     let s = shared();
@@ -2280,14 +2287,45 @@ async fn resources_without_a_proof_or_a_live_state_are_refused() {
         "invalid proof of a resource",
     );
     s.aura.corrupt(None);
-    s.aura.delay(Duration::ZERO);
     Arc::clone(&s.ledger).resources(&[1, 2]).await.unwrap();
+
+    s.aura.resource(3, vec![0xff]);
+    s.refresh().await.unwrap();
+    assert!(Arc::clone(&s.ledger).resources(&[3]).await.is_err());
 
     s.refresh().await.unwrap();
     s.clock.advance(Duration::from_secs(MAX_AGE));
     let asked = s.aura.asked().len();
     assert!(Arc::clone(&s.ledger).resources(&[1]).await.is_err());
     assert_eq!(s.aura.asked().len(), asked, "a dead state asks nothing");
+}
+
+/// Migawka, która przestaje żyć w trakcie odczytu, nie daje odpowiedzi ani o zasobach, ani o miejscu.
+#[tokio::test(start_paused = true)]
+async fn a_state_that_dies_during_a_read_gives_no_answer() {
+    for located in [false, true] {
+        let s = shared();
+        s.aura.resource(1, resource_of(7, 0, CHAIN_ID, CLIENT));
+        let bound = binding_of(1, Some(&placed_at(ADDRESS)), CHAIN_ID, &echo_key());
+        s.aura.bind(Some(bound));
+        s.refresh().await.unwrap();
+        s.aura.delay(Duration::from_secs(1));
+        let read = async {
+            if located {
+                match s.ledger.locate(&Sought::Number(7)).await {
+                    Err(NotLocated::Ledger(error)) => Err(error),
+                    other => panic!("{other:?}"),
+                }
+            } else {
+                Arc::clone(&s.ledger).resources(&[1]).await.map(drop)
+            }
+        };
+        let (read, ()) = tokio::join!(read, async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            s.ledger.floor().raise(1_000_000);
+        });
+        refused(read, "below the height");
+    }
 }
 
 /// Wspólną usługę strażnik znajduje po numerze i po nazwie, z licznikiem jej wiązania i wysokością,
@@ -2362,6 +2400,126 @@ async fn a_shared_service_is_located_by_its_number_and_its_name() {
     s.refresh().await.unwrap();
     let located = s.ledger.locate(&Sought::Number(7)).await.unwrap();
     assert_eq!((located.sequence, located.bound_since), (5, first + 2));
+}
+
+/// Klient gniazda, na którym strażnik odpowiada z `ledger`, każde pytanie najwyżej `timeout`.
+fn over_the_socket(
+    directory: &tempfile::TempDir,
+    s: &Setup,
+    timeout: Duration,
+) -> LedgerClient<SharedHttp2Connection> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let owner = std::fs::Permissions::from_mode(0o700);
+    std::fs::set_permissions(directory.path(), owner).unwrap();
+    let path = directory.path().join("guard.sock");
+    let listener = aura_guard::local::listen(&path).unwrap();
+    tokio::spawn(aura_guard::local::serve(
+        listener,
+        Arc::clone(&s.ledger),
+        timeout,
+    ));
+    let uri: http::Uri = "http://guard".parse().unwrap();
+    LedgerClient::new(
+        Http2Connection::lazy_unix(&path, uri.clone()).shared(8),
+        ClientConfig::new(uri),
+    )
+}
+
+/// Pytanie, na które aura nie odpowiada w terminie, kończy się odmową `unavailable`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_over_the_socket_ends_at_its_deadline() {
+    let s = shared();
+    s.refresh().await.unwrap();
+    s.aura.delay(Duration::from_secs(3600));
+    let directory = tempfile::tempdir().unwrap();
+    let client = over_the_socket(&directory, &s, Duration::from_millis(100));
+    let question = client.resources(ResourcesRequest {
+        ids: vec![1],
+        ..Default::default()
+    });
+    let error = tokio::time::timeout(Duration::from_secs(10), question)
+        .await
+        .expect("the guard answers at its deadline")
+        .unwrap_err();
+    assert_eq!(error.code, connectrpc::ErrorCode::Unavailable);
+}
+
+/// Te same odczyty przez gniazdo: każde życie zasobu ma na drucie swoją wartość, a zgodę na
+/// skasowanie danych (`LIFE_DELETED`) dostaje tylko zasób po czasie skasowania; usługa ma w odpowiedzi
+/// swój numer, miejsce, adres i licznik wiązania, a obie odpowiedzi wysokość stanu, z którego są.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_socket_says_the_life_of_every_resource_and_the_place_of_a_service() {
+    let s = shared();
+    for (id, entry) in [
+        (1, resource_of(7, 0, CHAIN_ID, CLIENT)),
+        (2, resource_of(8, 0, CHAIN_ID, CLIENT)),
+        (3, resource_of(7, HEADER_TIME + 1, CHAIN_ID, CLIENT)),
+        (4, resource_of(7, HEADER_TIME, CHAIN_ID, CLIENT)),
+        (5, resource_of(7, 1, "mirrorboards-other", CLIENT)),
+    ] {
+        s.aura.resource(id, entry);
+    }
+    let bound = binding_of(4, Some(&placed_at(ADDRESS)), CHAIN_ID, &echo_key());
+    s.aura.bind(Some(bound));
+    s.refresh().await.unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let client = over_the_socket(&directory, &s, Duration::from_secs(5));
+
+    let request = ResourcesRequest {
+        ids: vec![1, 2, 3, 4, 5, 9],
+        ..Default::default()
+    };
+    let answer = client.resources(request).await.unwrap().into_owned();
+    let said: Vec<_> = answer
+        .found
+        .iter()
+        .map(|found| {
+            let life = found.life.as_known().unwrap();
+            (found.id, life, found.here, found.resource.is_set())
+        })
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (1, Said::LIFE_OPEN, true, true),
+            (2, Said::LIFE_OPEN, false, true),
+            (3, Said::LIFE_CLOSED, true, true),
+            (4, Said::LIFE_DELETED, true, true),
+            (5, Said::LIFE_NOT_CURRENT, true, true),
+            (9, Said::LIFE_ABSENT, false, false),
+        ]
+    );
+    let height = s
+        .ledger
+        .locate(&Sought::Number(7))
+        .await
+        .unwrap()
+        .seen
+        .height;
+    assert_eq!(answer.at.as_option().unwrap().height, height);
+
+    let request = LocateRequest {
+        service: Some(Asked::Name(ECHO.to_owned())),
+        ..Default::default()
+    };
+    let located = client.locate(request).await.unwrap().into_owned();
+    assert_eq!(
+        (
+            located.at.as_option().unwrap().height,
+            located.number,
+            located.name.as_str(),
+            located.r#type.as_str(),
+            located.address.as_str(),
+            located.binding_sequence,
+        ),
+        (height, 7, ECHO, "xboards.echo.v1.Echo", ADDRESS, 4)
+    );
+    assert_eq!(
+        located.place,
+        placed_at(ADDRESS).at.placed().unwrap().place.to_string()
+    );
 }
 
 /// Usługa, na którą strażnik nie może wskazać: na najmie, bez ważnego wiązania albo pod adresem,
