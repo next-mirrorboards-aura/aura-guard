@@ -6,11 +6,13 @@ mod common;
 use aura_chain_sdk::proto::aura::guard::v1::{GuardClient, ViewRequest};
 use aura_chain_sdk::serving::{Idle, Stopped};
 use aura_guard::ledger::Standing;
+use aura_guard::memory::Plan;
 use aura_guard::{Here, Settings};
 use bytes::Bytes;
 use common::*;
 use connectrpc::client::{ClientConfig, Http2Connection, HttpClient, full_body};
 use connectrpc::{ErrorCode, Protocol};
+use futures::StreamExt as _;
 use http::HeaderMap;
 use mirrorboards_chain_sdk::call;
 use std::time::Duration;
@@ -57,8 +59,10 @@ async fn a_signed_call_passes_over_every_protocol_and_echo_sees_the_caller() {
             let client = EchoClient::new(Signing::new(connection.clone(), delegation()), config);
             client.say(say("dzień dobry")).await.unwrap().into_owned()
         } else {
-            let client =
-                EchoClient::new(Signing::new(HttpClient::plaintext(), delegation()), config);
+            let client = EchoClient::new(
+                Signing::new(HttpClient::plaintext_http2_only(), delegation()),
+                config,
+            );
             client.say(say("dzień dobry")).await.unwrap().into_owned()
         };
         count += 1;
@@ -94,7 +98,7 @@ async fn a_signed_call_passes_over_every_protocol_and_echo_sees_the_caller() {
 async fn watch_follow_streams_through_the_guard() {
     let (_chain, echo, guard) = pair().await;
     let client = EchoClient::new(
-        Signing::new(HttpClient::plaintext(), delegation()),
+        Signing::new(HttpClient::plaintext_http2_only(), delegation()),
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
     );
     let mut follow = client
@@ -139,7 +143,7 @@ async fn caller_headers_from_the_client_are_replaced() {
     let client = EchoClient::new(
         Signing {
             extra,
-            ..Signing::new(HttpClient::plaintext(), delegation())
+            ..Signing::new(HttpClient::plaintext_http2_only(), delegation())
         },
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
     );
@@ -250,11 +254,11 @@ async fn refusals_answer_in_the_protocol_of_the_request() {
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Grpc),
     );
     let web = EchoClient::new(
-        HttpClient::plaintext(),
+        HttpClient::plaintext_http2_only(),
         ClientConfig::new(guard.uri()).with_protocol(Protocol::GrpcWeb),
     );
     let connect = EchoClient::new(
-        HttpClient::plaintext(),
+        HttpClient::plaintext_http2_only(),
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
     );
     for error in [
@@ -599,7 +603,10 @@ async fn a_full_nonce_share_refuses_only_its_identity() {
     let echo = echo().await;
     let guard = guard(
         aura_guard::Settings {
-            nonces_per_identity: 1,
+            memory: Plan {
+                nonces_per_identity: 1,
+                ..plan()
+            },
             ..settings()
         },
         chain,
@@ -835,6 +842,253 @@ async fn a_silent_chain_and_a_slow_body_time_out() {
     echo.stop().await;
 }
 
+/// Obcy, na których odpowiedź łańcucha strażnik czeka, zajmują tylko swoje miejsca: następny obcy
+/// dostaje odmowę od razu, a dzwoniący, którego widok zna, przechodzi przez cały zalew.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_known_caller_passes_while_strangers_wait_for_the_chain() {
+    let (chain, echo, guard) = pair().await;
+    chain.know(1);
+    chain.know(2);
+    chain.go_silent();
+    let stranger = || signed_with(&zosia_delegation(), BODY);
+
+    let guard = std::sync::Arc::new(guard);
+    let before = chain.queries();
+    let waiting: Vec<_> = (0..16)
+        .map(|_| {
+            let (guard, headers) = (guard.clone(), stranger());
+            tokio::spawn(async move { say_raw(&guard, BODY, &headers).await })
+        })
+        .collect();
+    asked(&chain, before + 16).await;
+
+    for _ in 0..50 {
+        let started = tokio::time::Instant::now();
+        let refusal = say_raw(&guard, BODY, &stranger()).await;
+        refused(&refusal, "resource_exhausted", "calls_exhausted");
+        let passed = say_raw(&guard, BODY, &signed(BODY)).await;
+        assert_eq!(passed.status, http::StatusCode::OK, "{:?}", passed.body);
+        assert!(
+            started.elapsed() < aura_guard::CHAIN_TIMEOUT,
+            "nobody waits for the chain"
+        );
+    }
+    assert_eq!(chain.queries(), before + 16);
+
+    for one in waiting {
+        one.abort();
+        let _ = one.await;
+    }
+    std::sync::Arc::try_unwrap(guard)
+        .ok()
+        .expect("only the test holds the guard")
+        .stop()
+        .await;
+    echo.stop().await;
+}
+
+/// Jak [`pair`], z miejscem na 64 połączenia: każde wywołanie testu ma swoje.
+async fn roomy_pair() -> (std::sync::Arc<FakeChain>, Running, Running) {
+    let (chain, echo) = (FakeChain::new(), echo().await);
+    let memory = Plan {
+        connections: 64,
+        ..plan()
+    };
+    let settings = aura_guard::Settings {
+        memory,
+        ..settings()
+    };
+    let guard = guard(settings, chain.clone(), echo.uri()).await;
+    (chain, echo, guard)
+}
+
+/// Tysiąc wywołań z jednym numerem, gdy węzeł milczy: czekają tylko te, dla których jest miejsce,
+/// a gdy węzeł odpowie, przechodzi jedno.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_a_thousand_calls_with_one_nonce_one_passes() {
+    let (chain, echo, guard) = roomy_pair().await;
+    chain.know(2);
+    chain.go_silent();
+    let guard = std::sync::Arc::new(guard);
+    let headers = signed(BODY);
+    let before = chain.queries();
+    let waiting: Vec<_> = (0..16)
+        .map(|_| {
+            let (guard, headers) = (guard.clone(), headers.clone());
+            tokio::spawn(async move { say_raw(&guard, BODY, &headers).await })
+        })
+        .collect();
+    asked(&chain, before + 16).await;
+
+    for _ in 16..1000 {
+        let refusal = say_raw(&guard, BODY, &headers).await;
+        refused(&refusal, "resource_exhausted", "calls_exhausted");
+    }
+    assert_eq!(chain.queries(), before + 16);
+
+    chain.speak();
+    let mut passed = 0;
+    for one in waiting {
+        let answer = one.await.unwrap();
+        if answer.status == http::StatusCode::OK {
+            passed += 1;
+        } else {
+            let (_, reason) = answer.connect_error();
+            assert!(reason.starts_with("nonce_used"), "{reason}");
+        }
+    }
+    assert_eq!(passed, 1);
+
+    std::sync::Arc::try_unwrap(guard)
+        .ok()
+        .expect("only the test holds the guard")
+        .stop()
+        .await;
+    echo.stop().await;
+}
+
+/// Czeka, aż łańcuch dostanie `queries` pytań.
+async fn asked(chain: &FakeChain, queries: usize) {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while chain.queries() < queries {
+        assert!(tokio::time::Instant::now() < deadline, "the calls wait");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Podpisany zalew świeżych delegacji jednej tożsamości zajmuje tylko jej miejsca: druga ma swoje,
+/// a znany dzwoniący przechodzi.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_flood_holds_only_the_places_of_its_identity() {
+    /// Miejsca na czekanie jednej tożsamości (`src/waiting.rs`).
+    const PLACES: usize = 16;
+    let (chain, echo, guard) = roomy_pair().await;
+    chain.know(1);
+    chain.know(2);
+    chain.know_without_keys(5);
+    chain.know_without_keys(7);
+    chain.go_silent();
+    let guard = std::sync::Arc::new(guard);
+    let started = now().seconds;
+    let fresh = |identity: u64, key: &[u8; 32], index: i64| {
+        signed_with(
+            &delegation_of(identity, key, started - 60, started + 3600 + index),
+            BODY,
+        )
+    };
+    let mut waiting = Vec::new();
+    for (identity, key) in [(5, ZOSIA), (7, TEAM)] {
+        let before = chain.queries();
+        for index in 0..16 {
+            let (guard, headers) = (guard.clone(), fresh(identity, &key, index));
+            waiting.push(tokio::spawn(async move {
+                say_raw(&guard, BODY, &headers).await
+            }));
+        }
+        asked(&chain, before + PLACES).await;
+        for index in 100..150 {
+            let refusal = say_raw(&guard, BODY, &fresh(identity, &key, index)).await;
+            refused(&refusal, "resource_exhausted", "calls_exhausted");
+            let passed = say_raw(&guard, BODY, &signed(BODY)).await;
+            assert_eq!(passed.status, http::StatusCode::OK, "{:?}", passed.body);
+        }
+        assert_eq!(chain.queries(), before + PLACES);
+    }
+
+    for one in waiting {
+        one.abort();
+        let _ = one.await;
+    }
+    std::sync::Arc::try_unwrap(guard)
+        .ok()
+        .expect("only the test holds the guard")
+        .stop()
+        .await;
+    echo.stop().await;
+}
+
+/// Wysyła na jednym połączeniu z `guard` kolejno `parts` i czeka po każdej na odpowiedź na ping:
+/// połączenie, które za bramą dzielą wszyscy, żyje dalej.
+async fn the_connection_outlives(guard: &Running, parts: impl IntoIterator<Item = Vec<u8>>) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut stream = tokio::net::TcpStream::connect(guard.address())
+        .await
+        .unwrap();
+    stream.write_all(&frames::preface()).await.unwrap();
+    for (index, part) in parts.into_iter().enumerate() {
+        let ping = format!("ping {index:03}").into_bytes();
+        stream.write_all(&part).await.unwrap();
+        let ping_frame = frames::frame(6, 0, 0, &ping);
+        stream.write_all(&ping_frame).await.unwrap();
+        let pong = async {
+            loop {
+                let (kind, _, payload) = frames::next(&mut stream)
+                    .await
+                    .expect("the connection lives");
+                assert_ne!(kind, 7, "part {index} ends the connection: {payload:?}");
+                if kind == 6 && payload == ping {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(PATIENCE, pong)
+            .await
+            .expect("the connection answers");
+    }
+}
+
+/// Żądania w ramkach po bajcie nie zrywają połączenia, które dzwoniący dzielą: ani jedno, które
+/// przychodzi naraz, ani wiele, których ramki przychodzą już po odmowie.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_in_frames_of_one_byte_leave_the_connection_to_others() {
+    let (_chain, echo, guard) = pair().await;
+    let start = |stream| frames::headers(stream, &frames::head(SAY, &[]));
+    let bytes = |stream, count| frames::frame(0, 0, stream, b"{").repeat(count);
+
+    // Tyle ramek mieści bufor bramy (32 KiB).
+    the_connection_outlives(&guard, [[start(1), bytes(1, 3_200)].concat()]).await;
+    let refused = (0..24).flat_map(|round| {
+        let stream = 1 + 2 * round;
+        [start(stream), bytes(stream, 1_000)]
+    });
+    the_connection_outlives(&guard, refused).await;
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
+/// Największe nagłówki, które wolno przepuścić bramie, dostają odmowę, a połączenie i wywołania na nim
+/// żyją dalej.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_largest_headers_of_a_gateway_leave_the_connection_to_others() {
+    use aura_guard::memory::{GATEWAY_FIELDS, GATEWAY_HEADERS, HEADERS};
+
+    let (_chain, echo, guard) = pair().await;
+    let long = |name: &str, length| (name.to_owned(), "a".repeat(length));
+    let each = GATEWAY_HEADERS / GATEWAY_FIELDS;
+    let many: Vec<_> = (0..GATEWAY_FIELDS)
+        .map(|index| (format!("x-{index:03}"), "a".repeat(each - 5)))
+        .collect();
+    let requests = [
+        frames::short_fields(SAY, HEADERS),
+        vec![long("x-one", GATEWAY_HEADERS)],
+        vec![
+            long("x-one", GATEWAY_HEADERS / 2),
+            long("x-two", GATEWAY_HEADERS / 2),
+        ],
+        many,
+    ];
+    let parts = requests
+        .iter()
+        .zip(0..)
+        .map(|(fields, index)| frames::headers(1 + 2 * index, &frames::head(SAY, fields)));
+    the_connection_outlives(&guard, parts).await;
+
+    guard.stop().await;
+    echo.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_whose_window_ends_while_its_body_arrives_is_refused() {
     let (_chain, echo, guard) = pair().await;
@@ -1056,7 +1310,7 @@ fn zosia_client(guard: &Running) -> EchoClient<Signing<HttpClient>> {
     let now = now().seconds;
     EchoClient::new(
         Signing::new(
-            HttpClient::plaintext(),
+            HttpClient::plaintext_http2_only(),
             delegation_of(5, &ZOSIA, now - 60, now + 3600),
         ),
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
@@ -1065,7 +1319,7 @@ fn zosia_client(guard: &Running) -> EchoClient<Signing<HttpClient>> {
 
 fn mania_client(guard: &Running) -> EchoClient<Signing<HttpClient>> {
     EchoClient::new(
-        Signing::new(HttpClient::plaintext(), delegation()),
+        Signing::new(HttpClient::plaintext_http2_only(), delegation()),
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
     )
 }
@@ -1103,18 +1357,22 @@ async fn a_full_service_refuses_fast_instead_of_hanging() {
         echo.uri(),
     )
     .await;
-    let mania = mania_client(&guard);
+    // Jedno połączenie niesie mniej strumieni, niż strażnik ma miejsc: klient otwiera następne.
+    let clients: Vec<_> = (0..=MAX_CALLS / STREAMS)
+        .map(|_| mania_client(&guard))
+        .collect();
 
     let mut watchers = Vec::new();
-    for _ in 0..MAX_CALLS {
+    for call in 0..MAX_CALLS {
         watchers.push(
-            tokio::time::timeout(PATIENCE, mania.watch(follow()))
+            tokio::time::timeout(PATIENCE, clients[call / STREAMS].watch(follow()))
                 .await
                 .expect("a watcher opens in time")
                 .expect("a watcher opens"),
         );
     }
 
+    let mania = clients.last().unwrap();
     let error = match tokio::time::timeout(PATIENCE, mania.watch(follow()))
         .await
         .expect("the 129th watcher is answered in time")
@@ -1286,8 +1544,11 @@ async fn a_slow_unary_action_passes_and_its_body_bytes_return_once_the_service_h
         guard(
             aura_guard::Settings {
                 stream_timeout: std::time::Duration::from_millis(200),
-                body_bytes_per_identity: aura_guard::MAX_BODY_BYTES,
-                body_bytes_in_flight: aura_guard::MAX_BODY_BYTES,
+                memory: Plan {
+                    body_bytes_per_identity: aura_guard::MAX_BODY_BYTES,
+                    body_bytes: aura_guard::MAX_BODY_BYTES,
+                    ..plan()
+                },
                 ..settings()
             },
             FakeChain::new(),
@@ -1326,6 +1587,106 @@ async fn a_slow_unary_action_passes_and_its_body_bytes_return_once_the_service_h
         .expect("only the test holds the guard");
     guard.stop().await;
     service.stop().await;
+}
+
+/// Usługa, która przyjmuje żądanie i nie czyta jego ciała.
+#[derive(Clone)]
+struct Stalled;
+
+impl<B: Send + 'static> tower_service::Service<http::Request<B>> for Stalled {
+    type Response = http::Response<String>;
+    type Error = std::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        Box::pin(async move {
+            let _request = request;
+            std::future::pending().await
+        })
+    }
+}
+
+/// Bajty ciała liczą się, póki stoją w strażniku, także w buforze połączenia z usługą, która go nie
+/// czyta, choć ma na nim dużo miejsca.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_the_service_does_not_read_still_counts() {
+    let server = bound().await;
+    let upstream = format!("http://{}", server.local_addr()).parse().unwrap();
+    let limits = korea::server::Limits {
+        stream_window: 64 << 10,
+        ..SERVICE_LIMITS
+    };
+    let service = tokio::spawn(server.serve_http(Stalled, limits, std::future::pending()));
+    let memory = Plan {
+        body_bytes_per_identity: aura_guard::MAX_BODY_BYTES,
+        body_bytes: aura_guard::MAX_BODY_BYTES,
+        ..plan()
+    };
+    let settings = aura_guard::Settings {
+        memory,
+        ..settings()
+    };
+    let guard = std::sync::Arc::new(guard(settings, FakeChain::new(), upstream).await);
+    let body = vec![b' '; aura_guard::MAX_MESSAGE_BYTES];
+    let first = {
+        let (guard, body) = (guard.clone(), body.clone());
+        tokio::spawn(async move {
+            say_raw(&guard, &body, &with_length(signed(&body), body.len())).await
+        })
+    };
+    // Pierwsze ciało stoi u usługi; przydziału nie oddaje, choć strażnik już je wysyła.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!first.is_finished());
+    for _ in 0..3 {
+        let next = say_raw(&guard, &body, &with_length(signed(&body), body.len())).await;
+        refused(&next, "resource_exhausted", "bodies_exhausted");
+    }
+    first.abort();
+    let _ = first.await;
+    std::sync::Arc::try_unwrap(guard)
+        .ok()
+        .expect("only the test holds the guard")
+        .stop()
+        .await;
+    service.abort();
+}
+
+/// Uprawniony, którego klucza strażnik jeszcze nie zna, zaczyna od dziesięciu wywołań naraz
+/// i wszystkie przechodzą.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_caller_starts_with_many_calls_at_once() {
+    let (chain, echo, guard) = pair().await;
+    chain.know(2);
+    chain.know_without_keys(1);
+    chain.go_silent();
+    let guard = std::sync::Arc::new(guard);
+    let calls: Vec<_> = (0..10)
+        .map(|_| {
+            let guard = guard.clone();
+            tokio::spawn(async move { say_raw(&guard, BODY, &signed(BODY)).await })
+        })
+        .collect();
+    asked(&chain, 10).await;
+    chain.speak();
+    for call in calls {
+        let answer = call.await.unwrap();
+        assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
+    }
+    std::sync::Arc::try_unwrap(guard)
+        .ok()
+        .expect("only the test holds the guard")
+        .stop()
+        .await;
+    echo.stop().await;
 }
 
 /// M3 przeglądu planu dodatku 2: pamięć nonce i okno wywołania liczą w tej samej jednostce
@@ -1454,8 +1815,7 @@ fn with_length(
     headers
 }
 
-/// Bajty ciał w locie (przegląd K8, B1): ciało zajmuje swój `Content-Length`, a bez niego
-/// najdłuższe ciało; każda tożsamość ma przydział mniejszy niż limit strażnika, więc jedna nie
+/// Bajty ciał w locie (przegląd K8, B1): ciało zajmuje swój `Content-Length`; każda tożsamość ma przydział mniejszy niż limit strażnika, więc jedna nie
 /// zablokuje innych.
 #[tokio::test(flavor = "multi_thread")]
 async fn body_bytes_are_limited_per_identity_and_in_total() {
@@ -1464,8 +1824,11 @@ async fn body_bytes_are_limited_per_identity_and_in_total() {
     let guard = std::sync::Arc::new(
         guard(
             aura_guard::Settings {
-                body_bytes_per_identity: aura_guard::MAX_BODY_BYTES,
-                body_bytes_in_flight: aura_guard::MAX_BODY_BYTES + 36,
+                memory: Plan {
+                    body_bytes_per_identity: aura_guard::MAX_BODY_BYTES,
+                    body_bytes: aura_guard::MAX_BODY_BYTES + 36,
+                    ..plan()
+                },
                 ..settings()
             },
             chain.clone(),
@@ -1482,9 +1845,16 @@ async fn body_bytes_are_limited_per_identity_and_in_total() {
     let answer = say_raw(&guard, BODY, &mania_say()).await;
     assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
 
-    // zosia bez `Content-Length` trzyma cały swój przydział: jej następne ciało odpada, a ciało
-    // mania przechodzi.
-    let zosia_slow = hold_body(&guard, &chain, signed_with(&zosia_delegation(), BODY)).await;
+    // zosia trzyma cały swój przydział: jej następne ciało odpada, a ciało mania przechodzi.
+    let zosia_slow = hold_body(
+        &guard,
+        &chain,
+        with_length(
+            signed_with(&zosia_delegation(), BODY),
+            aura_guard::MAX_BODY_BYTES,
+        ),
+    )
+    .await;
     let answer = say_raw(&guard, BODY, &zosia_say()).await;
     refused(&answer, "resource_exhausted", "bodies_exhausted");
     assert!(
@@ -1623,7 +1993,7 @@ async fn anyone_reads_the_view_of_the_guard() {
     let (chain, _echo, guard) = pair().await;
     let client = |protocol| {
         GuardClient::new(
-            HttpClient::plaintext(),
+            HttpClient::plaintext_http2_only(),
             ClientConfig::new(guard.uri()).with_protocol(protocol),
         )
     };
@@ -1743,7 +2113,7 @@ async fn the_view_tells_the_binding_it_serves_by_and_whether_the_program_listens
     )
     .await;
     let client = GuardClient::new(
-        HttpClient::plaintext(),
+        HttpClient::plaintext_http2_only(),
         ClientConfig::new(guarding.uri()).with_protocol(Protocol::Connect),
     );
     let until = async |listens: bool| {
@@ -1815,7 +2185,7 @@ async fn the_view_tells_no_binding_the_snapshot_no_longer_holds() {
     )
     .await;
     let client = GuardClient::new(
-        HttpClient::plaintext(),
+        HttpClient::plaintext_http2_only(),
         ClientConfig::new(guarding.uri()).with_protocol(Protocol::Connect),
     );
     for (ours, expected) in [(Some(7), 7), (Some(8), 0), (None, 0)] {
@@ -1841,50 +2211,132 @@ async fn the_view_tells_no_binding_the_snapshot_no_longer_holds() {
     echo.stop().await;
 }
 
-/// Pytanie o widok jest puste: dłuższe ciało strażnik odrzuca, zanim je przeczyta.
+/// Pytanie o widok jest puste i niepodpisane: strażnik odpowiada od razu, w każdym kodowaniu, i nie
+/// czeka na ciało ani go nie czyta.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_view_takes_no_long_body() {
-    let (_chain, _echo, guard) = pair().await;
-    let answer = send_raw(
-        &guard,
-        "/aura.guard.v1.Guard/View",
-        "application/proto",
-        &[0; 1024],
-        &[],
-    )
-    .await;
-    let (code, message) = (answer.status, String::from_utf8_lossy(&answer.body));
-    assert_ne!(code, http::StatusCode::OK, "{message}");
-    assert_eq!(
-        answer.headers.get("content-type").unwrap(),
-        "application/json",
-        "{message}"
-    );
-    assert_eq!(answer.connect_error().0, "resource_exhausted", "{message}");
+async fn the_view_answers_without_reading_a_body() {
+    let (chain, echo, guard) = pair().await;
+    chain.stand(Standing {
+        installation: INSTALLATION.to_owned(),
+        aura_height: 41,
+        chain_id: "mirrorboards-test".to_owned(),
+        mirrorboards_height: 17,
+        mirrorboards_time: 1,
+        service: 2,
+        pin_sequence: 0,
+        policy_ready: true,
+        ours: Some(1),
+    });
+    for content_type in ["application/json", "application/proto", "application/grpc"] {
+        for body in [
+            endless_body(b""),
+            endless_body(b"{"),
+            endless_body(&[7; 4096]),
+        ] {
+            let answer = tokio::time::timeout(
+                PATIENCE,
+                send_request(
+                    &guard,
+                    http::Method::POST,
+                    "/aura.guard.v1.Guard/View",
+                    content_type,
+                    body,
+                    &[],
+                ),
+            )
+            .await
+            .expect("the view does not wait for a body");
+            assert_eq!(answer.status, http::StatusCode::OK, "{content_type}");
+            let text = String::from_utf8_lossy(&answer.body);
+            assert!(text.contains(INSTALLATION), "{content_type}: {text}");
+        }
+    }
+
+    guard.stop().await;
+    echo.stop().await;
 }
 
-/// Pytanie o widok, którego ciało nie przychodzi, kończy się po czasie ciała, jak wywołanie.
+/// Ciało bez `Content-Length` zajmuje przydział w miarę, jak przychodzi: dwa największe ciała jednej
+/// tożsamości mieszczą się w najmniejszym strażniku naraz, a początek ciała nie blokuje przydziału.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_view_whose_body_does_not_come_times_out() {
+async fn two_largest_bodies_without_a_length_fit_in_the_smallest_guard() {
     let chain = FakeChain::new();
-    let echo = echo().await;
-    let quick = aura_guard::Settings {
-        body_timeout: std::time::Duration::from_millis(200),
-        ..settings()
-    };
-    let guarding = guard(quick, chain, echo.uri()).await;
-    let answer = send_request(
-        &guarding,
-        http::Method::POST,
-        "/aura.guard.v1.Guard/View",
-        "application/json",
-        endless_body(b"{"),
-        &[],
-    )
+    let bodies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let service = slow_service(Slow {
+        delay: Duration::ZERO,
+        bodies: bodies.clone(),
+    })
     .await;
-    refused(&answer, "deadline_exceeded", "body_too_slow");
+    let guard = guard(settings(), chain, service.uri()).await;
+    let message = vec![b'a'; aura_guard::MAX_MESSAGE_BYTES];
+    let body: &'static [u8] = enveloped(&message).leak();
+    assert_eq!(body.len(), aura_guard::MAX_BODY_BYTES);
+    // Wszystko poza ostatnim bajtem, a potem cisza: ciało zostaje w strażniku.
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let send = |start: std::sync::Arc<tokio::sync::Barrier>| {
+        let guard = &guard;
+        async move {
+            let (first, last) = body.split_at(body.len() - 1);
+            let chunks = futures::stream::iter(first.chunks(10_000))
+                .map(Bytes::from_static)
+                .chain(futures::stream::once(async move {
+                    start.wait().await;
+                    Bytes::from_static(last)
+                }))
+                .map(|data| Ok::<_, connectrpc::ConnectError>(http_body::Frame::data(data)));
+            send_request(
+                guard,
+                http::Method::POST,
+                SAY,
+                "application/grpc",
+                http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(chunks)),
+                &signed(body),
+            )
+            .await
+        }
+    };
+    let (one, two) = tokio::time::timeout(
+        PATIENCE,
+        futures::future::join(send(start.clone()), send(start)),
+    )
+    .await
+    .expect("both bodies arrive");
+    for answer in [one, two] {
+        let text = String::from_utf8_lossy(&answer.body);
+        assert_eq!(answer.status, http::StatusCode::OK, "{text}");
+    }
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-    guarding.stop().await;
+    guard.stop().await;
+    service.stop().await;
+}
+
+/// Ciało w wielu małych ramkach dochodzi całe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_in_small_frames_arrives_whole() {
+    let (_chain, echo, guard) = pair().await;
+    let spaces = " ".repeat(20_000);
+    let body: &'static [u8] = format!("{{\"text\":{spaces}\"całe\"}}").into_bytes().leak();
+    let chunks = futures::stream::iter(body.chunks(64)).map(|data| {
+        Ok::<_, connectrpc::ConnectError>(http_body::Frame::data(Bytes::from_static(data)))
+    });
+    let answer = tokio::time::timeout(
+        Duration::from_secs(30),
+        send_request(
+            &guard,
+            http::Method::POST,
+            SAY,
+            "application/json",
+            http_body_util::BodyExt::boxed(http_body_util::StreamBody::new(chunks)),
+            &signed(body),
+        ),
+    )
+    .await
+    .expect("the body arrives");
+    assert_eq!(answer.status, http::StatusCode::OK, "{:?}", answer.body);
+    assert!(String::from_utf8_lossy(&answer.body).contains("całe"));
+
+    guard.stop().await;
     echo.stop().await;
 }
 
@@ -2391,7 +2843,7 @@ async fn an_unbound_guard_refuses_calls_and_answers_its_view() {
         ours: None,
     });
     let view = GuardClient::new(
-        HttpClient::plaintext(),
+        HttpClient::plaintext_http2_only(),
         ClientConfig::new(guarding.uri()).with_protocol(Protocol::Connect),
     )
     .view(ViewRequest::default())
@@ -2572,7 +3024,7 @@ async fn asking_for_the_view_opens_no_connection_to_the_program() {
     )
     .await;
     let client = GuardClient::new(
-        HttpClient::plaintext(),
+        HttpClient::plaintext_http2_only(),
         ClientConfig::new(guarding.uri()).with_protocol(Protocol::Connect),
     );
     for _ in 0..50 {
@@ -2650,7 +3102,7 @@ async fn a_shared_guard_takes_calls_for_its_place_only() {
         ours: Some(1),
     });
     let view = GuardClient::new(
-        HttpClient::plaintext(),
+        HttpClient::plaintext_http2_only(),
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
     )
     .view(ViewRequest::default())
@@ -2855,7 +3307,7 @@ async fn watched(
     delegation: Vec<u8>,
 ) -> tokio::task::JoinHandle<connectrpc::ConnectError> {
     let client = EchoClient::new(
-        Signing::new(HttpClient::plaintext(), delegation),
+        Signing::new(HttpClient::plaintext_http2_only(), delegation),
         ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
     );
     let mut stream = client.watch(follow()).await.unwrap();

@@ -12,6 +12,7 @@ use std::future::Future;
 
 use aura_chain_sdk::guard::Reason;
 use aura_chain_sdk::serving::Idle;
+use futures::FutureExt as _;
 use mirrorboards_chain_sdk::at::At;
 use mirrorboards_chain_sdk::delegation::{DelegationError, Revocation};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
@@ -21,6 +22,7 @@ use crate::Settings;
 use crate::at::Here;
 use crate::ledger::{LedgerError, View};
 use crate::refusal::Refusal;
+use crate::waiting::Line;
 
 /// Klucz dzwoniącego z faktami, które go wpuściły.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -115,6 +117,7 @@ impl Place {
 /// Wołający sprawdził już podpis i odwołanie, więc obcy nie kosztuje pytań aury.
 pub(crate) async fn admits<V: View>(
     settings: &Settings,
+    line: Line<'_>,
     view: &V,
     identity: &Identity,
     kind: &Kind,
@@ -148,7 +151,7 @@ pub(crate) async fn admits<V: View>(
             ));
         }
     }
-    let place = ask(settings, view.serving(identity.number, &identity.key)).await?;
+    let place = ask(settings, line, view.serving(identity.number, &identity.key)).await?;
     let place = Place::of(place);
     place.lets(at.at())?;
     Ok(Some(place))
@@ -161,14 +164,21 @@ pub(crate) async fn still<V: View>(
     view: &V,
     credential: &Credential,
 ) -> Result<(), Refusal> {
-    let identity = issuer(settings, view, credential.identity).await?;
+    let line = Line::Guard;
+    let identity = issuer(settings, line, view, credential.identity).await?;
     if identity.key != credential.identity_key {
         return Err(Refusal::new(
             Reason::DelegationInvalid,
             "the identity has another key than the one that signed the delegation",
         ));
     }
-    match ask(settings, view.revocation(identity.number, &credential.key)).await? {
+    match ask(
+        settings,
+        line,
+        view.revocation(identity.number, &credential.key),
+    )
+    .await?
+    {
         Revocation::NotRevoked => {}
         Revocation::Revoked => {
             return Err(Refusal::new(
@@ -177,17 +187,18 @@ pub(crate) async fn still<V: View>(
             ));
         }
     }
-    admits(settings, view, &identity, &credential.kind).await?;
+    admits(settings, line, view, &identity, &credential.kind).await?;
     Ok(())
 }
 
 /// Tożsamość dzwoniącego o numerze `number`.
 pub(crate) async fn issuer<V: View>(
     settings: &Settings,
+    line: Line<'_>,
     view: &V,
     number: u64,
 ) -> Result<Identity, Refusal> {
-    let identity = ask(settings, view.identity_by_number(number))
+    let identity = ask(settings, line, view.identity_by_number(number))
         .await?
         .ok_or_else(|| {
             Refusal::new(
@@ -202,11 +213,18 @@ pub(crate) async fn issuer<V: View>(
     Ok(identity)
 }
 
-/// Pytanie łańcucha z limitem czasu.
+/// Pytanie łańcucha z limitem czasu, w kolejce `line`. Odpowiedź, którą strażnik już ma, przychodzi
+/// przy pierwszym odpytaniu i miejsca nie bierze; bez miejsca pytania nie ma (kontrakt [`View`]).
 pub(crate) async fn ask<T>(
     settings: &Settings,
+    line: Line<'_>,
     query: impl Future<Output = Result<T, LedgerError>>,
 ) -> Result<T, Refusal> {
+    let mut query = std::pin::pin!(query);
+    if let Some(answer) = query.as_mut().now_or_never() {
+        return answer.map_err(chain_refusal);
+    }
+    let _place = line.place()?;
     match tokio::time::timeout(settings.chain_timeout, query).await {
         Ok(answer) => answer.map_err(chain_refusal),
         Err(_) => Err(chain_refusal(LedgerError(format!(

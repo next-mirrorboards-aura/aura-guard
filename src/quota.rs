@@ -72,16 +72,7 @@ impl Quota {
 
     /// Bierze `amount` jednostek dla tożsamości o numerze `identity`.
     pub fn take(&self, identity: u64, amount: usize) -> Result<Share, QuotaError> {
-        let mut state = self.inner.lock();
-        let mine = state.by_identity.get(&identity).copied().unwrap_or(0);
-        if amount > self.inner.per_identity - mine {
-            return Err(QuotaError::Identity);
-        }
-        if amount > self.inner.max - state.total {
-            return Err(QuotaError::Total);
-        }
-        state.total += amount;
-        state.by_identity.insert(identity, mine + amount);
+        self.inner.add(identity, amount)?;
         Ok(Share {
             inner: Arc::clone(&self.inner),
             identity,
@@ -100,7 +91,38 @@ impl Quota {
     }
 }
 
+impl Share {
+    /// Powiększa udział o `amount` jednostek; odmowa zostawia go bez zmian.
+    pub fn grow(&mut self, amount: usize) -> Result<(), QuotaError> {
+        self.inner.add(self.identity, amount)?;
+        self.amount += amount;
+        Ok(())
+    }
+
+    /// Jednostki udziału.
+    pub fn amount(&self) -> usize {
+        self.amount
+    }
+}
+
 impl Inner {
+    /// Dolicza `amount` jednostek tożsamości `identity`, gdy mieszczą się w obu limitach.
+    fn add(&self, identity: u64, amount: usize) -> Result<(), QuotaError> {
+        let mut state = self.lock();
+        let mine = state.by_identity.get(&identity).copied().unwrap_or(0);
+        if amount > self.per_identity - mine {
+            return Err(QuotaError::Identity);
+        }
+        if amount > self.max - state.total {
+            return Err(QuotaError::Total);
+        }
+        state.total += amount;
+        if amount > 0 {
+            state.by_identity.insert(identity, mine + amount);
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("the quota lock is not poisoned")
     }

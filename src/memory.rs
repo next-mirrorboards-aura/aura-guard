@@ -1,0 +1,257 @@
+//! Budżet pamięci strażnika: z limitu pamięci jego kontenera wynika, ile połączeń, bajtów ciał
+//! i nonce trzyma naraz. Suma największych wartości mieści się w limicie, więc strażnik odmawia,
+//! zanim zabraknie mu pamięci. Większy kontener to więcej naraz, a nie inne reguły.
+//!
+//! ```text
+//! limit × 85% = FIXED + max_calls × CALL + jednostki × UNIT
+//! ```
+//!
+//! Limit podaje ten, kto uruchamia kontener (operator, z limitu samego kontenera): jego brak albo
+//! wartość poniżej [`SMALLEST`] to odmowa startu. Zła wartość daje najwyżej niedostępność; żadne
+//! sprawdzenie od niej nie zależy, więc nie leży w skrócie konfiguracji strażnika.
+
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use korea::server::Limits;
+
+use crate::{MAX_BODY_BYTES, SERVICE_STREAM_WINDOW};
+
+/// Najmniejsza pamięć kontenera strażnika: 64 MiB.
+pub const SMALLEST: usize = 64 << 20;
+
+const KIB: usize = 1024;
+
+/// Część limitu, którą strażnik rozdziela, w procentach; reszta to zapas na to, czego suma nie
+/// liczy (rozdrobnienie sterty, tablice jądra).
+const USED_PERCENT: usize = 85;
+
+/// To, co nie rośnie z ruchem: procesy z bibliotekami (10 MiB), wolumeny w pamięci (2), stan zaufania
+/// przy `MAX_VALIDATORS` walidatorach w czasie odświeżenia (3), odczyty łańcuchów w toku
+/// z wywołaniami, które na nie czekają (4), okna połączeń z węzłami i pamięć odczytów (3).
+const FIXED: usize = 22 << 20;
+
+/// Jedno wywołanie w locie: okno odpowiedzi usługi i jedna ramka, której dzwoniący jeszcze nie
+/// odebrał ([`crate::paced`]).
+const CALL: usize = SERVICE_STREAM_WINDOW as usize + FRAME;
+
+/// Największa ramka HTTP/2, którą usługa może wysłać.
+const FRAME: usize = 16 * KIB;
+
+/// Strumienie na jedno połączenie od dzwoniącego. Za bramą połączenie dzielą wszyscy, a pełne
+/// Envoy uzupełnia następnym.
+pub const STREAMS: u32 = 16;
+
+/// Najwięcej bajtów nagłówków jednego żądania, liczonych jak w HTTP/2: nazwa, wartość i 32 bajty na
+/// pole. Za duże dostają 431.
+pub const HEADERS: usize = 4 * KIB;
+
+/// Najwięcej bajtów nagłówków jednego żądania (nazwy i wartości), które brama przed strażnikiem może
+/// przepuścić, przy najwyżej [`GATEWAY_FIELDS`] polach. Od czterokrotności [`HEADERS`] albo od bloku
+/// dłuższego niż [`FRAME`] biblioteka HTTP/2 nie odpowiada 431, tylko kończy połączenie, które za
+/// bramą dzielą wszyscy; ta granica trzyma bramę poniżej obu progów.
+pub const GATEWAY_HEADERS: usize = 8 * KIB;
+
+/// Najwięcej pól nagłówków jednego żądania, które brama może przepuścić (domyślnie w Envoyu).
+pub const GATEWAY_FIELDS: usize = 100;
+
+/// To, co brama dopisuje do żądania od siebie: adresy, protokół, identyfikator.
+const GATEWAY_ADDS: usize = KIB;
+
+const _: () = assert!(
+    GATEWAY_HEADERS + 32 * GATEWAY_FIELDS + GATEWAY_ADDS <= 4 * HEADERS
+        && GATEWAY_HEADERS + 8 * GATEWAY_FIELDS + GATEWAY_ADDS <= FRAME
+);
+
+/// Nagłówki jednego żądania w pamięci: pole zajmuje do 6 razy więcej, niż liczy [`HEADERS`], bo mapa
+/// nagłówków rośnie dwukrotnie i trzyma nazwę osobno.
+const HEADERS_HELD: usize = 6 * HEADERS;
+
+/// Jedno żądanie na połączeniu, zanim strażnik mu odpowie: nagłówki, początek ciała i zadanie, które
+/// je sprawdza. Biblioteka HTTP przyjmuje wszystkie żądania połączenia, zanim ruszy pierwsze.
+const STREAM: usize = HEADERS_HELD + REQUEST_WINDOW + 8 * KIB;
+
+/// Okno strumienia od dzwoniącego: tyle bajtów ciała strażnik trzyma, zanim zacznie je czytać.
+const REQUEST_WINDOW: usize = 16 * KIB;
+
+/// Okno połączenia od dzwoniących. Nie wyznacza pamięci: bajty ograniczają okna strumieni
+/// ([`STREAM`]). Połowa okna to zapas biblioteki HTTP/2 na małe ramki; ramki, które przychodzą po
+/// odmowie, zabierają go do końca połączenia, a jego wyczerpanie zrywa połączenie, które za bramą
+/// dzielą wszyscy. Dlatego jest tak duże, jak pozwala protokół w okrągłych liczbach.
+const CONNECTION_WINDOW: u32 = 1 << 30;
+
+/// Bufor gniazda na odbiór i osobno na wysyłkę; jądro Linuksa liczy podwójną wartość.
+const SOCKET_BUFFER: usize = 64 * KIB;
+
+/// Jedno połączenie od dzwoniącego: bufory gniazda w obie strony, bufory biblioteki HTTP
+/// i wszystkie strumienie.
+const CONNECTION: usize = 4 * SOCKET_BUFFER + 48 * KIB + STREAMS as usize * STREAM;
+
+/// Bajty ciał na jednostkę: trzy ósme największego ciała, w górę.
+const BODIES: usize = (3 * MAX_BODY_BYTES).div_ceil(8);
+
+/// Żywe nonce na jednostkę.
+const NONCES: usize = 512;
+
+/// Pamięć jednego nonce w obu zbiorach, z zapasem na ich wzrost.
+const NONCE: usize = 128;
+
+/// Jednostka, o którą rośnie strażnik.
+const UNIT: usize = CONNECTION + BODIES + NONCES * NONCE;
+
+/// Najmniej jednostek: tyle ciał, żeby jedna tożsamość wysłała dwa największe naraz i zostało
+/// miejsce dla innych.
+const FEWEST_UNITS: usize = 16;
+
+/// Odstęp od otwarcia połączenia do wstępu HTTP/2.
+const PREFACE: Duration = Duration::from_secs(5);
+
+/// Czas bez wywołań, po którym połączenie się kończy; dłuższy niż bezczynność połączeń bramy.
+const IDLE: Duration = Duration::from_secs(120);
+
+/// Ile strażnik trzyma naraz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    /// Połączenia od dzwoniących.
+    pub connections: usize,
+    /// Bajty ciał w locie całego strażnika; nie mniej niż [`Plan::body_bytes_per_identity`].
+    pub body_bytes: usize,
+    /// Bajty ciał w locie jednej tożsamości; nie mniej niż [`MAX_BODY_BYTES`].
+    pub body_bytes_per_identity: usize,
+    /// Żywe nonce całego strażnika.
+    pub nonces: usize,
+    /// Żywe nonce jednej tożsamości.
+    pub nonces_per_identity: usize,
+}
+
+/// Limit pamięci, w którym strażnik się nie zmieści.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TooSmall {
+    /// Poniżej najmniejszego kontenera.
+    #[error("a guard needs a memory limit of at least {SMALLEST} bytes, not {0}")]
+    Limit(usize),
+    /// Wywołania w locie nie zostawiają miejsca na resztę.
+    #[error("{max_calls} calls in flight do not fit in a memory limit of {limit} bytes")]
+    Calls {
+        /// Limit wywołań w locie.
+        max_calls: usize,
+        /// Limit pamięci kontenera.
+        limit: usize,
+    },
+}
+
+impl Plan {
+    /// Podział limitu `limit` (bajty) strażnika z `max_calls` wywołaniami w locie.
+    ///
+    /// # Errors
+    ///
+    /// [`TooSmall`], gdy limit nie starcza na najmniejszego strażnika z tyloma wywołaniami.
+    pub const fn of(limit: usize, max_calls: usize) -> Result<Self, TooSmall> {
+        if limit < SMALLEST {
+            return Err(TooSmall::Limit(limit));
+        }
+        let used = limit / 100 * USED_PERCENT;
+        let fixed = FIXED.saturating_add(max_calls.saturating_mul(CALL));
+        let units = used.saturating_sub(fixed) / UNIT;
+        if units < FEWEST_UNITS {
+            return Err(TooSmall::Calls { max_calls, limit });
+        }
+        let (body_bytes, nonces) = (units * BODIES, units * NONCES);
+        // Ćwierć dla jednej tożsamości, ale zawsze dość na dwa największe ciała naraz.
+        let quarter = body_bytes / 4;
+        let body_bytes_per_identity = if quarter < 2 * MAX_BODY_BYTES {
+            2 * MAX_BODY_BYTES
+        } else {
+            quarter
+        };
+        Ok(Self {
+            connections: units,
+            body_bytes,
+            body_bytes_per_identity,
+            nonces,
+            nonces_per_identity: nonces / 4,
+        })
+    }
+
+    /// Granice portu strażnika dla korei. Okno połączenia mieści okna wszystkich wywołań, które stoją,
+    /// zanim strażnik zacznie czytać ich ciała ([`crate::waiting`]): za bramą wszyscy
+    /// dzielą kilka połączeń, a stojący nie mogą zatrzymać ciał innych.
+    pub(crate) fn limits(&self) -> Limits {
+        let fits = |bytes: usize| u32::try_from(bytes).expect("the windows of the plan are small");
+        Limits {
+            connections: self.connections,
+            streams: NonZeroU32::new(STREAMS).expect("a connection has a stream"),
+            stream_window: fits(REQUEST_WINDOW),
+            connection_window: CONNECTION_WINDOW,
+            header_list: fits(HEADERS),
+            socket_buffer: SOCKET_BUFFER,
+            preface: PREFACE,
+            idle: IDLE,
+        }
+    }
+}
+
+/// Domyślny strażnik mieści się w najmniejszym kontenerze: inaczej ten crate się nie kompiluje.
+const _: () = assert!(
+    Plan::of(
+        SMALLEST,
+        aura_chain_sdk::cell::guard_envelope::DEFAULT_MAX_CALLS as usize
+    )
+    .is_ok()
+);
+
+#[cfg(test)]
+mod tests {
+    use aura_chain_sdk::cell::guard_envelope::DEFAULT_MAX_CALLS;
+
+    use super::{CALL, FIXED, MAX_BODY_BYTES, Plan, SMALLEST, TooSmall, UNIT};
+
+    const CALLS: usize = DEFAULT_MAX_CALLS as usize;
+
+    /// Suma największych wartości mieści się w 85% limitu, a większy kontener daje więcej naraz.
+    #[test]
+    fn everything_the_guard_holds_at_once_fits_in_its_limit() {
+        let mut fewer = 0;
+        for (mebibytes, files, files_of_one) in [(64, 6, 2), (128, 20, 5), (256, 47, 11)] {
+            let limit = mebibytes << 20;
+            let plan = Plan::of(limit, CALLS).unwrap();
+            let sum = FIXED + CALLS * CALL + plan.connections * UNIT;
+            assert!(sum <= limit * 85 / 100, "{mebibytes}: {sum}");
+            assert!(limit * 85 / 100 - sum < UNIT + 100, "{mebibytes}: {sum}");
+            assert_eq!(plan.body_bytes / MAX_BODY_BYTES, files, "{mebibytes}");
+            assert_eq!(
+                plan.body_bytes_per_identity / MAX_BODY_BYTES,
+                files_of_one,
+                "{mebibytes}"
+            );
+            assert!(plan.connections > fewer);
+            fewer = plan.connections;
+        }
+    }
+
+    #[test]
+    fn a_limit_too_small_for_the_guard_or_its_calls_is_refused() {
+        for limit in [0, 63 << 20, SMALLEST - 1] {
+            assert_eq!(Plan::of(limit, 1), Err(TooSmall::Limit(limit)));
+        }
+        assert!(Plan::of(SMALLEST, CALLS).is_ok());
+        for max_calls in [1000, usize::MAX] {
+            assert_eq!(
+                Plan::of(SMALLEST, max_calls),
+                Err(TooSmall::Calls {
+                    max_calls,
+                    limit: SMALLEST
+                })
+            );
+        }
+        assert!(Plan::of(usize::MAX, 1000).is_ok());
+    }
+
+    /// Okno połączenia mieści okna wszystkich wywołań, które stoją przed czytaniem ciała.
+    #[test]
+    fn calls_that_wait_do_not_stop_the_bodies_of_others() {
+        let limits = Plan::of(SMALLEST, CALLS).unwrap().limits();
+        let waiting = u32::try_from(crate::waiting::PLACES).unwrap();
+        assert!(limits.connection_window > waiting * limits.stream_window);
+    }
+}

@@ -92,6 +92,7 @@ fn process(installation: &str, files: &Files) -> tokio::process::Command {
                 "akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f/echo",
             ),
             ("AURA_SHARED_ADDRESS", "localhost:8443"),
+            ("AURA_SHARED_MEMORY", "67108864"),
             ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
         ])
         .env("AURA_GUARD_STATE", files.state.path())

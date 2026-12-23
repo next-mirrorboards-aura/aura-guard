@@ -14,7 +14,7 @@ use aura_chain_sdk::proto::aura::guard::v1::{
 use bytes::Bytes;
 use connectrpc::client::{ClientBody, ClientTransport, Http2Connection, SharedHttp2Connection};
 use connectrpc::{
-    ConnectError, ConnectRpcService, Limits, RequestContext, Router, ServiceRequest, ServiceResult,
+    ConnectError, ConnectRpcService, RequestContext, Router, ServiceRequest, ServiceResult,
 };
 use http::header::{self, HeaderMap, HeaderName};
 use http::{Method, Request, Response, Uri, Version};
@@ -25,6 +25,7 @@ use crate::check::{self, Run};
 use crate::clock::Clock;
 use crate::ledger::Ledger;
 use crate::nonces::Nonces;
+use crate::paced::Paced;
 use crate::quota::{Quota, QuotaError, Share};
 use aura_chain_sdk::guard::Reason;
 
@@ -32,6 +33,7 @@ use crate::refusal::Refusal;
 use crate::registry::Registry;
 use crate::response::{self, Held};
 use crate::stage::Stage;
+use crate::waiting::Waiting;
 use crate::{
     ENVELOPE, Here, MAX_BODY_BYTES, MAX_MESSAGE_BYTES, SERVICE_STREAM_WINDOW, Settings,
     service_connection_window,
@@ -43,8 +45,8 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Ciało odpowiedzi strażnika: odmowa albo strumień od usługi.
 pub type GuardBody = UnsyncBoxBody<Bytes, BoxError>;
 
-/// Największe ciało pytania o widok: pusta wiadomość w kopercie z zapasem.
-const VIEW_BODY_BYTES: usize = 64;
+/// Ciało bez `Content-Length` rośnie w przydziale o tyle bajtów.
+const BODY_STEP: usize = 64 * 1024;
 
 /// Przedrostek nagłówków Aury: od dzwoniącego żaden nie przechodzi (FW-184).
 const AURA_PREFIX: &str = "aura-";
@@ -62,7 +64,8 @@ const HOP_BY_HOP: [HeaderName; 6] = [
     header::HOST,
 ];
 
-/// Strażnik: `tower_service::Service` dla `korea::server::run_http`.
+/// Strażnik: `tower_service::Service` dla `korea::server::Server::serve_http` w granicach
+/// [`Guard::limits`].
 pub struct Guard<L> {
     inner: Arc<Inner<L>>,
 }
@@ -91,7 +94,7 @@ struct Inner<L> {
     clock: Clock,
     ledger: Arc<L>,
     view: ConnectRpcService,
-    nonces: Mutex<Nonces>,
+    held: check::Held,
     calls: Quota,
     bodies: Quota,
     service: SharedHttp2Connection,
@@ -103,6 +106,12 @@ impl<L: Ledger> Guard<L> {
     /// Ustawienia, z którymi strażnik sprawdza wywołania.
     pub fn settings(&self) -> &Settings {
         &self.inner.settings
+    }
+
+    /// Granice portu, na którym serwer ma postawić tego strażnika
+    /// (`korea::server::Server::serve_http`).
+    pub fn limits(&self) -> korea::server::Limits {
+        self.inner.settings.memory.limits()
     }
 
     /// Strażnik programu pod adresem `upstream` (h2c), z łańcuchem `ledger`, w stanie życia ze
@@ -129,7 +138,7 @@ impl<L: Ledger> Guard<L> {
             .parse()
             .expect("a socket address makes a URI");
         assert!(
-            MAX_BODY_BYTES <= settings.body_bytes_per_identity,
+            MAX_BODY_BYTES <= settings.memory.body_bytes_per_identity,
             "a body must fit in the body bytes of one identity"
         );
         let connection = Http2Connection::builder()
@@ -153,19 +162,20 @@ impl<L: Ledger> Guard<L> {
             here: settings.here.clone(),
             listens,
         })))
-        .with_compression(connectrpc::CompressionRegistry::new())
-        .with_limits(
-            Limits::default()
-                .with_max_request_body_size(VIEW_BODY_BYTES)
-                .with_max_message_size(VIEW_BODY_BYTES),
-        );
+        .with_compression(connectrpc::CompressionRegistry::new());
         Self {
             inner: Arc::new(Inner {
-                nonces: Mutex::new(Nonces::new(settings.nonces_per_identity)),
+                held: check::Held {
+                    waiting: Waiting::default(),
+                    nonces: Mutex::new(Nonces::new(
+                        settings.memory.nonces,
+                        settings.memory.nonces_per_identity,
+                    )),
+                },
                 calls: Quota::new(settings.max_calls, settings.calls_per_identity),
                 bodies: Quota::new(
-                    settings.body_bytes_in_flight,
-                    settings.body_bytes_per_identity,
+                    settings.memory.body_bytes,
+                    settings.memory.body_bytes_per_identity,
                 ),
                 settings,
                 stage,
@@ -203,32 +213,19 @@ where
             .is_some_and(|(service, _)| service == GUARD_SERVICE_NAME)
         {
             let mut view = self.inner.view.clone();
-            let timeout = self.inner.settings.body_timeout;
-            let headers = request.headers().clone();
-            let request = request.map(|body| body.map_err(|error| ViewBodyError(error.into())));
-            // Pytanie, którego ciało nie przychodzi, nie trzyma strumienia dłużej niż ciało wywołania.
             return Box::pin(async move {
-                match tokio::time::timeout(
-                    timeout,
-                    tower_service::Service::call(&mut view, request),
-                )
-                .await
-                {
-                    Ok(Ok(response)) => Ok(
-                        response.map(|body| body.map_err(|never| match never {}).boxed_unsync())
-                    ),
-                    Err(_) => Ok(Refusal::new(
-                        Reason::BodyTooSlow,
-                        "the body did not arrive in time",
-                    )
-                    .response(&headers)
-                    .map(|body| body.map_err(|never| match never {}).boxed_unsync())),
-                }
+                let Ok(response) = tower_service::Service::call(&mut view, question(request)).await;
+                Ok(response.map(|body| body.map_err(|never| match never {}).boxed_unsync()))
             });
         }
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let headers = request.headers().clone();
+            // Tylko to, czego potrzebuje odmowa: nagłówki żądania nie żyją dłużej niż jego sprawdzenie.
+            let headers = request
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .map(|kind| HeaderMap::from_iter([(header::CONTENT_TYPE, kind.clone())]))
+                .unwrap_or_default();
             match inner.handle(request).await {
                 Ok(response) => Ok(response),
                 Err(refusal) => {
@@ -303,17 +300,22 @@ impl<L: Ledger> GuardService for View<L> {
     }
 }
 
-/// Błąd ciała pytania o widok, w kształcie, którego chce `connectrpc`.
-#[derive(Debug)]
-struct ViewBodyError(BoxError);
-
-impl std::fmt::Display for ViewBodyError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(formatter)
-    }
+/// Pytanie o widok bez czekania na jego ciało: pytanie jest puste, a dzwoniący niepodpisany, więc
+/// ciała strażnik nie czyta, tylko wstawia pustą wiadomość w kodowaniu żądania.
+fn question<B>(request: Request<B>) -> Request<Full<Bytes>> {
+    let (mut parts, _) = request.into_parts();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    let json = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"application/json"));
+    let empty: &[u8] = match response::family(&parts.headers) {
+        Some(_) => &[0; ENVELOPE],
+        None if json => b"{}",
+        None => b"",
+    };
+    Request::from_parts(parts, Full::new(Bytes::from_static(empty)))
 }
-
-impl std::error::Error for ViewBodyError {}
 
 impl<L: Ledger> Inner<L> {
     async fn handle<B>(&self, request: Request<B>) -> Result<Response<GuardBody>, Refusal>
@@ -363,7 +365,7 @@ impl<L: Ledger> Inner<L> {
             &self.clock,
             run,
             &self.ledger,
-            &self.nonces,
+            &self.held,
             &parts.headers,
             &path,
         )
@@ -380,57 +382,19 @@ impl<L: Ledger> Inner<L> {
             )
         })?;
 
-        // Bajty ciała przed ciałem: tyle, ile zapowiada `Content-Length`, a bez niego najwięcej,
-        // ile wolno (przegląd K8, B1). Wracają, gdy usługa weźmie ciało.
-        let max = MAX_BODY_BYTES;
-        let length = content_length(&parts.headers);
-        let limit = match length {
-            Some(length) if length > max => {
-                return Err(Refusal::new(
-                    Reason::BodyTooLarge,
-                    format!("the body has more than {max} bytes"),
-                ));
-            }
-            Some(length) => length,
-            None => max,
-        };
-        let reserved = self
-            .bodies
-            .take(pending.identity(), limit)
-            .map_err(|error| {
-                Refusal::new(
-                    Reason::BodiesExhausted,
-                    match error {
-                        QuotaError::Identity => "this identity has too many body bytes in flight",
-                        QuotaError::Total => "this guard has too many body bytes in flight",
-                    },
-                )
-            })?;
-        let body = tokio::time::timeout(
+        // Bajty ciała przed ciałem (przegląd K8, B1): wszystkie, które zapowiada `Content-Length`,
+        // a bez niego po trochu, w miarę jak przychodzą. Wracają, gdy usługa weźmie ciało.
+        let (body, reserved) = tokio::time::timeout(
             self.settings.body_timeout,
-            Limited::new(body, limit).collect(),
+            self.body(body, content_length(&parts.headers), pending.identity()),
         )
         .await
-        .map_err(|_| Refusal::new(Reason::BodyTooSlow, "the body did not arrive in time"))?
-        .map_err(|error| {
-            if error.is::<http_body_util::LengthLimitError>() {
-                Refusal::new(
-                    Reason::BodyTooLarge,
-                    match length {
-                        Some(_) => "the body is longer than its Content-Length".to_owned(),
-                        None => format!("the body has more than {max} bytes"),
-                    },
-                )
-            } else {
-                Refusal::new(Reason::BodyUnreadable, "the body could not be read")
-            }
-        })?
-        .to_bytes();
+        .map_err(|_| Refusal::new(Reason::BodyTooSlow, "the body did not arrive in time"))??;
         whole_messages(response::family(&parts.headers), &body)?;
 
         let identity = pending.caller().to_owned();
         let (judged, proven) = (pending.judged().clone(), pending.proven().clone());
-        let caller = check::after_body(pending, &body, &self.settings, &self.clock, &self.nonces)?;
+        let caller = check::after_body(pending, &body, &self.settings, &self.clock, &self.held)?;
 
         let mut headers = parts.headers;
         strip(&mut headers);
@@ -537,7 +501,70 @@ impl<L: Ledger> Inner<L> {
             }
         };
         let body = Held::new(body, ticket, ending, slot);
-        Ok(Response::from_parts(parts, body.boxed_unsync()))
+        Ok(Response::from_parts(parts, Paced::new(body).boxed_unsync()))
+    }
+
+    /// Całe ciało `body` tożsamości `identity` w jednym buforze, z udziałem w przydziale bajtów, który
+    /// je liczy. `length` to `Content-Length`: tyle bajtów strażnik bierze od razu i najwyżej tyle
+    /// przyjmuje. Bez niego bierze po [`BODY_STEP`], najwyżej [`MAX_BODY_BYTES`].
+    async fn body<B>(
+        &self,
+        body: B,
+        length: Option<usize>,
+        identity: u64,
+    ) -> Result<(Bytes, Share), Refusal>
+    where
+        B: http_body::Body<Data = Bytes>,
+    {
+        let too_large = || {
+            Refusal::new(
+                Reason::BodyTooLarge,
+                format!("the body has more than {MAX_BODY_BYTES} bytes"),
+            )
+        };
+        let exhausted = |error| {
+            Refusal::new(
+                Reason::BodiesExhausted,
+                match error {
+                    QuotaError::Identity => "this identity has too many body bytes in flight",
+                    QuotaError::Total => "this guard has too many body bytes in flight",
+                },
+            )
+        };
+        if length.is_some_and(|length| length > MAX_BODY_BYTES) {
+            return Err(too_large());
+        }
+        let limit = length.unwrap_or(MAX_BODY_BYTES);
+        let mut share = self
+            .bodies
+            .take(identity, length.unwrap_or(BODY_STEP))
+            .map_err(exhausted)?;
+        let mut whole = Vec::with_capacity(share.amount());
+        let mut body = std::pin::pin!(body);
+        while let Some(frame) = body.frame().await {
+            let frame = frame
+                .map_err(|_| Refusal::new(Reason::BodyUnreadable, "the body could not be read"))?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            if data.len() > limit - whole.len() {
+                return Err(match length {
+                    Some(_) => Refusal::new(
+                        Reason::BodyTooLarge,
+                        "the body is longer than its Content-Length",
+                    ),
+                    None => too_large(),
+                });
+            }
+            while whole.len() + data.len() > share.amount() {
+                share
+                    .grow(BODY_STEP.min(limit - share.amount()))
+                    .map_err(exhausted)?;
+                whole.reserve_exact(share.amount() - whole.len());
+            }
+            whole.extend_from_slice(&data);
+        }
+        Ok((Bytes::from(whole), share))
     }
 }
 
@@ -660,40 +687,26 @@ fn content_length(headers: &HeaderMap) -> Option<usize> {
     text.parse().ok()
 }
 
-/// Ciało dla usługi, które trzyma bajty ciała w przydziale, aż zniknie: połączenie HTTP/2
-/// porzuca je, gdy wyśle ostatnią ramkę, czyli gdy usługa ma ciało, a nie dopiero z jej
-/// odpowiedzią.
+/// Ciało dla usługi, którego bajty trzymają swój udział w przydziale: wraca, gdy znika ich ostatni
+/// kawałek, czyli gdy usługa ma ciało, a nie dopiero z jej odpowiedzią. Póki usługa nie czyta,
+/// bajty stoją w buforze połączenia i dalej się liczą.
 fn forwarded_body(body: Bytes, share: Share) -> ClientBody {
-    Reserved {
-        body: Full::new(body),
+    Full::new(Bytes::from_owner(Reserved {
+        body,
         _share: share,
-    }
+    }))
     .map_err(|never| match never {})
     .boxed()
 }
 
 struct Reserved {
-    body: Full<Bytes>,
+    body: Bytes,
     _share: Share,
 }
 
-impl http_body::Body for Reserved {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Infallible>>> {
-        Pin::new(&mut self.body).poll_frame(context)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> http_body::SizeHint {
-        self.body.size_hint()
+impl AsRef<[u8]> for Reserved {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
     }
 }
 
@@ -838,16 +851,14 @@ mod tests {
         assert_eq!(service_connection_window(1), Some(SERVICE_STREAM_WINDOW));
         assert_eq!(
             service_connection_window(calls(DEFAULT_MAX_CALLS)),
-            Some(32 * 1024 * 1024)
+            Some(4 * 1024 * 1024)
         );
-        // Najwyższy limit, który przyjmuje koperta, mieści się w jednym połączeniu, a następny już
-        // nie: SDK nie przepuści limitu, na który strażnik nie ma okna.
+        // Najwyższy limit, który przyjmuje koperta, mieści się w jednym połączeniu.
         assert_eq!(
             service_connection_window(calls(MOST_CALLS)),
             Some(8191 * SERVICE_STREAM_WINDOW)
         );
-        assert_eq!(service_connection_window(calls(MOST_CALLS + 1)), None);
-        for calls in [8192, usize::MAX] {
+        for calls in [1 << 16, usize::MAX] {
             assert_eq!(service_connection_window(calls), None, "{calls}");
         }
     }

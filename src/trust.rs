@@ -99,6 +99,9 @@ pub const MAX_TRUST_FILE_BYTES: u64 = TRUST_LABEL.len() as u64
     + MAX_VALIDATORS as u64 * (2 * VALIDATOR_JSON_BYTES + SIGNATURE_JSON_BYTES)
     + 2 * crate::ledger::AURA_MESSAGE_LIMIT as u64;
 
+// Zapis trzyma naraz stary i nowy plik, a operator daje katalogowi stanu 4 MiB.
+const _: () = assert!(2 * MAX_TRUST_FILE_BYTES <= 4 << 20);
+
 /// Najwięcej bajtów odpowiedzi węzła na jedno odświeżenie lekkiego klienta strażnika; mniej niż
 /// `comet::UPDATE_BUDGET`, bo postęp zostaje, a następne odświeżenie idzie dalej.
 pub const TRUST_BUDGET: usize = 16 * 1024 * 1024;
@@ -888,8 +891,8 @@ impl<F: Fetch, P: Params> Follower<F, P> {
         let state = serde_json::to_vec(&state).expect("the trust state serializes");
         let tag = self.key.tag(&[TRUST_LABEL, &state]);
         let data = [TRUST_LABEL, &tag, &state].concat();
-        // Dziś nieosiągalne: największy stan przy `light::MAX_VALIDATORS` to około 6,3 MB wobec
-        // 16 MiB. Zostaje na wypadek, gdyby limity bloku kiedyś urosły: plik dłuższy niż ten, który
+        // Dziś nieosiągalne: największy stan przy `light::MAX_VALIDATORS` to około 0,7 MB wobec
+        // 4 MiB wolumenu. Zostaje na wypadek, gdyby limity bloku kiedyś urosły: plik dłuższy niż ten, który
         // strażnik czyta (`load`), byłby zapisany na próżno i zastąpiłby ostatni dobry.
         if data.len() as u64 > MAX_TRUST_FILE_BYTES {
             tracing::warn!(

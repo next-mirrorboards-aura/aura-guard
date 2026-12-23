@@ -21,10 +21,10 @@ pub async fn run(variables: &Variables) -> Result<(), String> {
         guard,
         ledger,
         life,
-        serving,
     } = life::start_shared(config)?;
     let listener = local::listen(&socket)?;
-    let served = korea::server::run_http(move |_| guard, serving, &[]);
+    let limits = guard.limits();
+    let served = korea::server::run_http(move |_| guard, limits);
     tokio::select! {
         served = served => served.map_err(|error| error.to_string()),
         ended = life => Err(format!("the guard ended: {ended}")),

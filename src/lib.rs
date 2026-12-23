@@ -21,8 +21,10 @@
 //!    ([`gate`]): polityka, którą usługa przypięła w aurze, z tej samej migawki co reszta
 //!    widoku, ocenia wywołanie metody ścieżką żądania bez normalizacji; bez ważnej polityki
 //!    odmowa (FW-249);
+//!    Pytanie, na które strażnik nie zna odpowiedzi, czeka tylko z miejscem: przed podpisem
+//!    w małej puli dla obcych, po podpisie w przydziale tożsamości; bez miejsca odmowa od razu;
 //! 7. miejsce wywołania w locie ([`quota`]): przydział tożsamości i limit strażnika;
-//! 8. ciało: bajty z `Content-Length`, a bez niego [`MAX_BODY_BYTES`], w przydziale
+//! 8. ciało w jednym buforze: bajty z `Content-Length`, a bez niego po 64 KiB, w przydziale
 //!    bajtów ciał tożsamości i w limicie strażnika ([`quota`]); najwyżej tyle bajtów w czasie
 //!    [`Settings::body_timeout`], jego skrót z podpisu, potem znów okno wywołania i okres
 //!    delegacji. Bajty wracają, gdy usługa weźmie ciało;
@@ -33,7 +35,7 @@
 //!     nagłówka `Aura-*`, `Forwarded`, `X-Forwarded-*` ani nagłówków połączenia od dzwoniącego
 //!     (nazwy z `_` jak z `-`), z trzema nagłówkami dzwoniącego i tokenem strażnika
 //!     (`korea::caller`), z ogłoszeniem kodowań odpowiedzi nadpisanym na `identity`; ciało bez
-//!     zmian, odpowiedź strumieniem. Miejsce wywołania wraca, gdy odpowiedź się skończy albo
+//!     zmian, odpowiedź strumieniem, ramka po ramce, w miarę jak dzwoniący ją odbiera. Miejsce wywołania wraca, gdy odpowiedź się skończy albo
 //!     klient ją porzuci;
 //! 11. odpowiedź (FW-294, FW-295): bez `Aura-*` w nagłówkach i trailerach HTTP, bez kompresji,
 //!     każda wiadomość najwyżej [`MAX_MESSAGE_BYTES`] (strumień z kopert, unarna z dokładnego
@@ -41,6 +43,9 @@
 //!
 //! Wywołanie przez strażnika idzie bez kompresji w obie strony (FW-294): kodowanie treści inne
 //! niż `identity`, koperta z bitem kompresji i `application/grpc-web-text` to odmowa.
+//!
+//! Wszystko, czego strażnik trzyma wiele naraz, wynika z limitu pamięci jego kontenera
+//! ([`memory`]): strażnik odmawia, zanim zabraknie mu pamięci.
 //!
 //! Odmowę opisuje [`refusal`]: powody i kody z tabeli SDK (`aura_chain_sdk::guard`), odpowiedź
 //! w protokole żądania.
@@ -65,9 +70,12 @@ pub mod ledger;
 pub mod life;
 pub mod listens;
 pub mod local;
+pub mod memory;
 pub mod nonces;
+mod paced;
 pub mod quota;
 pub mod ratchet;
+pub mod reads;
 pub mod refusal;
 mod registry;
 mod response;
@@ -75,6 +83,7 @@ pub mod shared;
 pub mod stage;
 pub mod state;
 pub mod trust;
+mod waiting;
 
 pub use at::Here;
 pub use guard::{BoxError, Guard, GuardBody};
@@ -108,28 +117,20 @@ pub const UNARY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Okno HTTP/2 jednego strumienia do usługi: tyle bajtów odpowiedzi, której dzwoniący nie
 /// odbiera, czeka w strażniku. Okno połączenia do usługi to [`Settings::max_calls`] takich okien,
 /// więc nieczytane odpowiedzi nie zajmą go całego i nie zatrzymają odpowiedzi innych wywołań.
-pub const SERVICE_STREAM_WINDOW: u32 = 256 * 1024;
+pub const SERVICE_STREAM_WINDOW: u32 = 32 * 1024;
 
 /// Największe okno HTTP/2 (RFC 9113, 6.9.1).
 const MAX_WINDOW: u32 = (1 << 31) - 1;
 
 /// Okno połączenia z usługą na okna wszystkich `max_calls` wywołań w locie: nieczytany strumień
 /// zajmuje najwyżej własne okno, a reszta połączenia zostaje dla innych. `None`, gdy się nie
-/// mieszczą w największym oknie HTTP/2 (od 8192 wywołań). Limit koperty mieści się zawsze
-/// (`MOST_CALLS` z SDK).
+/// mieszczą w największym oknie HTTP/2. Limit koperty (`MOST_CALLS` z SDK) mieści się zawsze.
 pub fn service_connection_window(max_calls: usize) -> Option<u32> {
     u32::try_from(max_calls)
         .ok()
         .and_then(|calls| calls.checked_mul(SERVICE_STREAM_WINDOW))
         .filter(|window| *window <= MAX_WINDOW)
 }
-
-/// Domyślny limit bajtów ciał w locie całego strażnika: 32 MiB.
-pub const BODY_BYTES_IN_FLIGHT: usize = 32 << 20;
-
-/// Domyślny przydział bajtów ciał w locie jednej tożsamości: 8 MiB, ćwierć limitu strażnika,
-/// jak przydział wywołań (przegląd K8, B1).
-pub const BODY_BYTES_PER_IDENTITY: usize = 8 << 20;
 
 /// Ustawienia strażnika.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,8 +149,6 @@ pub struct Settings {
     /// Gdzie działa strażnik: podpis wywołania to obejmuje, a wywołanie podpisane dla innego najmu
     /// albo miejsca strażnik odrzuca przed instancją (K18.7 §5, FW-321).
     pub here: Here,
-    /// Przydział żywych wpisów nonce na tożsamość.
-    pub nonces_per_identity: usize,
     /// Najdłuższy czas na jedno pytanie łańcucha.
     pub chain_timeout: Duration,
     /// Najdłuższy czas na całe ciało żądania.
@@ -163,8 +162,6 @@ pub struct Settings {
     pub max_calls: usize,
     /// Przydział wywołań w locie jednej tożsamości.
     pub calls_per_identity: usize,
-    /// Limit bajtów ciał w locie; nie mniejszy niż [`Settings::body_bytes_per_identity`].
-    pub body_bytes_in_flight: usize,
-    /// Przydział bajtów ciał w locie jednej tożsamości; nie mniejszy niż [`MAX_BODY_BYTES`].
-    pub body_bytes_per_identity: usize,
+    /// Ile połączeń, bajtów ciał i nonce strażnik trzyma naraz, z limitu jego pamięci.
+    pub memory: memory::Plan,
 }

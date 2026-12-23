@@ -727,9 +727,12 @@ mod tests {
             include_str!("life.rs"),
             include_str!("listens.rs"),
             include_str!("local.rs"),
+            include_str!("memory.rs"),
             include_str!("nonces.rs"),
+            include_str!("paced.rs"),
             include_str!("quota.rs"),
             include_str!("ratchet.rs"),
+            include_str!("reads.rs"),
             include_str!("refusal.rs"),
             include_str!("registry.rs"),
             include_str!("response.rs"),
@@ -737,6 +740,7 @@ mod tests {
             include_str!("stage.rs"),
             include_str!("state.rs"),
             include_str!("trust.rs"),
+            include_str!("waiting.rs"),
         ];
         let needle = ["Roles", "::Unknown"].concat();
         let uses: usize = sources

@@ -33,6 +33,7 @@ use aura_chain_sdk::guard::{CATALOG_VERSION_HEADER, GUARD_TIME_HEADER, Reason};
 use crate::refusal::Refusal;
 use crate::registry::Judged;
 use crate::response;
+use crate::waiting::{Line, Waiting};
 
 /// Wywołanie sprawdzone bez ciała.
 pub(crate) struct Pending {
@@ -93,6 +94,15 @@ pub(crate) fn bound_here(bound: Bound, sequence: u64, catalog_version: u64) -> R
     }
 }
 
+/// Co strażnik trzyma o wywołaniach, które sprawdza.
+#[derive(Debug)]
+pub(crate) struct Held {
+    /// Miejsca na czekanie na łańcuch.
+    pub waiting: Waiting,
+    /// Żywe nonce.
+    pub nonces: Mutex<Nonces>,
+}
+
 /// Sprawdza wywołanie `path` o nagłówkach `headers` bez ciała na zegarze `clock`, dla instancji
 /// strażnika i wiązania `run`.
 pub(crate) async fn before_body<L: Ledger>(
@@ -100,7 +110,7 @@ pub(crate) async fn before_body<L: Ledger>(
     clock: &Clock,
     run: Run,
     ledger: &L,
-    nonces: &Mutex<Nonces>,
+    held: &Held,
     headers: &HeaderMap,
     path: &str,
 ) -> Result<Pending, Refusal> {
@@ -132,22 +142,23 @@ pub(crate) async fn before_body<L: Ledger>(
 
     // Powtórka ważnego wywołania odpada tu, bez łańcucha i ciała. Numer i nonce nie są jeszcze
     // podpisane, więc pamięć tylko je porównuje; zapis przychodzi na końcu.
-    let used = nonces.lock().expect("the nonce lock is not poisoned").used(
-        number,
-        screened.nonce(),
-        millis(clock()),
-    );
+    let used = held
+        .nonces
+        .lock()
+        .expect("the nonce lock is not poisoned")
+        .used(number, screened.nonce(), millis(clock()));
     if used {
         return Err(nonce_used());
     }
     // Jeden widok na całe wywołanie: wiązanie, tożsamość, odwołanie i usługa z jednej wysokości.
-    let view = ask(settings, ledger.view()).await?;
+    let stranger = Line::Stranger(&held.waiting);
+    let view = ask(settings, stranger, ledger.view()).await?;
     // Wiązanie z migawki widoku, nie tylko ze stanu strażnika: migawka bez wiązania z instancją
     // wywołania odmawia, zanim stan za nią nadąży (przegląd zagrożeń K18.6, 1). Przed łańcuchem:
     // strażnik bez wiązania nie płaci za dzwoniących.
     let gate = view.gate();
     bound_here(gate.bound(), run.sequence, settings.catalog_version)?;
-    let issuer = caller::issuer(settings, &view, number).await?;
+    let issuer = caller::issuer(settings, stranger, &view, number).await?;
 
     let verified = delegation::verify(
         &delegation,
@@ -162,7 +173,15 @@ pub(crate) async fn before_body<L: Ledger>(
     // Podpis wywołania zaraz po delegacji: zły nie kosztuje pytania o odwołanie.
     let call = call::verify(&signature, verified.key(), &request, millis(clock()))
         .map_err(|error| call_refusal(error, settings, clock))?;
-    let revocation = ask(settings, view.revocation(issuer.number, verified.key())).await?;
+    // Od tego miejsca czeka znana tożsamość, a nie ktoś, kto tylko podał numer.
+    view.signed();
+    let line = Line::Caller(&held.waiting, issuer.number);
+    let revocation = ask(
+        settings,
+        line,
+        view.revocation(issuer.number, verified.key()),
+    )
+    .await?;
 
     // Zegar po pytaniu łańcucha: odpowiedź mogła przyjść pod koniec okna albo delegacji.
     let at = clock();
@@ -180,7 +199,7 @@ pub(crate) async fn before_body<L: Ledger>(
                 key: client.key().to_vec(),
                 kind: Kind::Client,
             };
-            caller::admits(settings, &view, &issuer, &credential.kind).await?;
+            caller::admits(settings, line, &view, &issuer, &credential.kind).await?;
             (credential, Some(instant(client.not_after())))
         }
         UnrevokedDelegation::Service(unbound) => {
@@ -191,7 +210,7 @@ pub(crate) async fn before_body<L: Ledger>(
                     At::Place(place) => Here::Place(place.to_owned()),
                 },
             };
-            let place = caller::admits(settings, &view, &issuer, &kind).await?;
+            let place = caller::admits(settings, line, &view, &issuer, &kind).await?;
             // Klucz autoryzuje dopiero delegacja z miejscem z wiązania.
             let service = unbound
                 .bound(
@@ -209,7 +228,7 @@ pub(crate) async fn before_body<L: Ledger>(
         }
     };
 
-    let service = ask(settings, view.identity(&settings.service_identity))
+    let service = ask(settings, line, view.identity(&settings.service_identity))
         .await?
         .ok_or_else(|| {
             Refusal::new(
@@ -267,6 +286,7 @@ pub(crate) async fn before_body<L: Ledger>(
         path,
     )
     .map_err(|denied| Refusal::new(Reason::PolicyDenied, denied.to_string()))?;
+    view.admitted(issuer.number, &credential.key);
     let delegation = match delegation_ends {
         Some(_) => Delegation::Client,
         None => Delegation::Service,
@@ -312,7 +332,7 @@ pub(crate) fn after_body(
     body: &[u8],
     settings: &Settings,
     clock: &Clock,
-    nonces: &Mutex<Nonces>,
+    held: &Held,
 ) -> Result<Caller, Refusal> {
     pending
         .call
@@ -332,7 +352,7 @@ pub(crate) fn after_body(
         )));
     }
 
-    nonces
+    held.nonces
         .lock()
         .expect("the nonce lock is not poisoned")
         .remember(
@@ -343,9 +363,13 @@ pub(crate) fn after_body(
         )
         .map_err(|error| match error {
             NonceError::Used => nonce_used(),
-            NonceError::Full => Refusal::new(
+            NonceError::Identity => Refusal::new(
                 Reason::NonceMemoryFull,
                 "the identity has too many calls in the window",
+            ),
+            NonceError::Total => Refusal::new(
+                Reason::NonceMemoryFull,
+                "this guard has too many calls in the window",
             ),
         })?;
 

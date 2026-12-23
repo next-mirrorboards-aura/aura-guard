@@ -8,7 +8,7 @@ const ZOSIA: u64 = 5;
 
 #[test]
 fn a_nonce_is_remembered_until_its_window_ends_inclusive() {
-    let mut nonces = Nonces::new(8);
+    let mut nonces = Nonces::new(100, 8);
     assert_eq!(nonces.remember(MANIA, &[1; 16], 100, 0), Ok(()));
     assert_eq!(
         nonces.remember(MANIA, &[1; 16], 100, 50),
@@ -27,12 +27,12 @@ fn a_nonce_is_remembered_until_its_window_ends_inclusive() {
 
 #[test]
 fn a_full_share_refuses_only_its_identity_and_forgets_only_what_has_expired() {
-    let mut nonces = Nonces::new(2);
+    let mut nonces = Nonces::new(100, 2);
     nonces.remember(MANIA, &[1; 16], 100, 0).unwrap();
     nonces.remember(MANIA, &[2; 16], 200, 0).unwrap();
     assert_eq!(
         nonces.remember(MANIA, &[3; 16], 300, 50),
-        Err(NonceError::Full)
+        Err(NonceError::Identity)
     );
     assert_eq!(nonces.remember(ZOSIA, &[3; 16], 300, 50), Ok(()));
     assert_eq!(nonces.len(), 3);
@@ -48,7 +48,7 @@ fn a_full_share_refuses_only_its_identity_and_forgets_only_what_has_expired() {
 
 #[test]
 fn expired_entries_of_every_identity_are_forgotten_on_the_way() {
-    let mut nonces = Nonces::new(4);
+    let mut nonces = Nonces::new(100, 4);
     for identity in 10..20 {
         nonces.remember(identity, &[1; 16], 100, 0).unwrap();
     }
@@ -62,7 +62,7 @@ fn expired_entries_of_every_identity_are_forgotten_on_the_way() {
 
 #[test]
 fn a_lookup_finds_live_nonces_and_remembers_nothing() {
-    let mut nonces = Nonces::new(8);
+    let mut nonces = Nonces::new(100, 8);
     assert!(!nonces.used(MANIA, &[1; 16], 0));
     assert!(nonces.is_empty());
 
@@ -71,4 +71,22 @@ fn a_lookup_finds_live_nonces_and_remembers_nothing() {
     assert!(!nonces.used(ZOSIA, &[1; 16], 100));
     assert!(!nonces.used(MANIA, &[1; 16], 101));
     assert!(nonces.is_empty());
+}
+
+/// Pełna pamięć strażnika odmawia każdemu i nie zapomina żywych, a wygasłe zwalniają miejsce.
+#[test]
+fn a_full_memory_refuses_everyone_and_forgets_no_live_nonce() {
+    let mut nonces = Nonces::new(2, 2);
+    nonces.remember(MANIA, &[1; 16], 100, 0).unwrap();
+    nonces.remember(ZOSIA, &[1; 16], 200, 0).unwrap();
+    assert_eq!(
+        nonces.remember(7, &[1; 16], 300, 50),
+        Err(NonceError::Total)
+    );
+    assert_eq!(nonces.identities(), 2);
+    assert_eq!(
+        nonces.remember(MANIA, &[1; 16], 300, 50),
+        Err(NonceError::Used)
+    );
+    assert_eq!(nonces.remember(7, &[1; 16], 300, 101), Ok(()));
 }

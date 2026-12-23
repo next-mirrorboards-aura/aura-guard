@@ -3,7 +3,8 @@
 //! Wpis to numer tożsamości dzwoniącego i nonce, żywy do końca okna podpisu włącznie: podpis
 //! przechodzi sprawdzenie czasu jeszcze w tej chwili, a potem już nie. Każda tożsamość ma
 //! przydział żywych wpisów; pełny odmawia tylko jej, zamiast zapominać jej żywe wpisy (fail
-//! closed), a inne tożsamości tego nie odczuwają. Wpisy po terminie wypadają po drodze: każdy
+//! closed), a inne tożsamości tego nie odczuwają. Cała pamięć też ma limit ([`crate::memory`]):
+//! pełna odmawia każdemu, nigdy nie zapomina żywych. Wpisy po terminie wypadają po drodze: każdy
 //! zapis zdejmuje z kolejki wygasania tylko to, co już wygasło, więc żaden zapis nie przegląda
 //! całej pamięci. Restart strażnika zapomina wszystko; powtórki nie przepuszcza wtedy instancja
 //! strażnika w podpisie (FW-321): nowy proces ma nową.
@@ -13,10 +14,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mirrorboards_chain_sdk::call::NONCE_LENGTH;
 
-/// Domyślny przydział żywych wpisów na tożsamość: 4096, czyli średnio ponad 30 wywołań na
-/// sekundę przez całe okno.
-pub const PER_IDENTITY: usize = 4096;
-
 /// Odmowa zapisu nonce.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NonceError {
@@ -25,7 +22,10 @@ pub enum NonceError {
     Used,
     /// Przydział tej tożsamości jest pełny żywych wpisów.
     #[error("the nonce share of this identity is full")]
-    Full,
+    Identity,
+    /// Pamięć strażnika jest pełna żywych wpisów.
+    #[error("the nonce memory of this guard is full")]
+    Total,
 }
 
 type Nonce = [u8; NONCE_LENGTH];
@@ -33,6 +33,7 @@ type Nonce = [u8; NONCE_LENGTH];
 /// Pamięć nonce.
 #[derive(Debug)]
 pub struct Nonces {
+    max: usize,
     per_identity: usize,
     live: HashMap<u64, HashSet<Nonce>>,
     /// Kolejka wygasania: (koniec okna, tożsamość, nonce), od najwcześniejszego.
@@ -40,9 +41,10 @@ pub struct Nonces {
 }
 
 impl Nonces {
-    /// Pusta pamięć z przydziałem `per_identity` żywych wpisów na tożsamość.
-    pub fn new(per_identity: usize) -> Self {
+    /// Pusta pamięć na `max` żywych wpisów, z przydziałem `per_identity` na tożsamość.
+    pub fn new(max: usize, per_identity: usize) -> Self {
         Self {
+            max,
             per_identity,
             live: HashMap::new(),
             expiry: BTreeSet::new(),
@@ -61,18 +63,18 @@ impl Nonces {
     ) -> Result<(), NonceError> {
         self.forget_expired(now);
 
-        let nonces = self.live.entry(identity).or_default();
-        if nonces.contains(nonce) {
+        let nonces = self.live.get(&identity);
+        if nonces.is_some_and(|nonces| nonces.contains(nonce)) {
             return Err(NonceError::Used);
         }
-        if nonces.len() >= self.per_identity {
-            if nonces.is_empty() {
-                self.live.remove(&identity);
-            }
-            return Err(NonceError::Full);
+        if nonces.map_or(0, HashSet::len) >= self.per_identity {
+            return Err(NonceError::Identity);
+        }
+        if self.expiry.len() >= self.max {
+            return Err(NonceError::Total);
         }
 
-        nonces.insert(*nonce);
+        self.live.entry(identity).or_default().insert(*nonce);
         self.expiry.insert((expires, identity, *nonce));
         Ok(())
     }

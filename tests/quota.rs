@@ -45,3 +45,18 @@ fn a_share_counts_its_amount() {
 fn a_share_larger_than_the_limit_is_a_bug() {
     let _ = Quota::new(1, 2);
 }
+
+#[test]
+fn a_share_grows_within_both_limits_and_gives_everything_back() {
+    let quota = Quota::new(100, 60);
+    let mut mine = quota.take(1, 10).unwrap();
+    mine.grow(50).unwrap();
+    assert_eq!(mine.amount(), 60);
+    assert_eq!(mine.grow(1).err(), Some(QuotaError::Identity));
+    let mut other = quota.take(2, 30).unwrap();
+    assert_eq!(other.grow(11).err(), Some(QuotaError::Total));
+    assert_eq!((mine.amount(), other.amount()), (60, 30));
+    assert_eq!(quota.in_flight(), 90);
+    drop((mine, other));
+    assert_eq!((quota.in_flight(), quota.identities()), (0, 0));
+}

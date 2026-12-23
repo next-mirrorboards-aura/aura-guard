@@ -105,6 +105,10 @@ pub struct FakeChain {
     revoked: Mutex<HashSet<(u64, Vec<u8>)>>,
     down: AtomicBool,
     silent: AtomicBool,
+    /// Tożsamości, o których widok wie bez pytania węzła: odpowiada od razu, także gdy łańcuch milczy.
+    known: Mutex<HashSet<u64>>,
+    /// Tożsamości z pamięci widoku, których odwołań w niej nie ma.
+    unknown_keys: Mutex<HashSet<u64>>,
     wrong_numbers: AtomicBool,
     wrong_names: AtomicBool,
     queries: AtomicUsize,
@@ -329,6 +333,30 @@ impl FakeChain {
         self.silent.store(true, Ordering::SeqCst);
     }
 
+    /// Łańcuch znów odpowiada, także na pytania, które wiszą.
+    pub fn speak(&self) {
+        self.silent.store(false, Ordering::SeqCst);
+    }
+
+    /// Widok ma tożsamość `identity` i jej odwołania w pamięci.
+    pub fn know(&self, identity: u64) {
+        self.known.lock().unwrap().insert(identity);
+    }
+
+    /// Widok ma w pamięci samą tożsamość `identity`: o odwołanie jej klucza pyta węzeł.
+    pub fn know_without_keys(&self, identity: u64) {
+        self.know(identity);
+        self.unknown_keys.lock().unwrap().insert(identity);
+    }
+
+    /// Odpowiedź o tożsamości `identity`: z pamięci widoku albo z węzła.
+    async fn answer_of<T>(&self, identity: u64, value: T) -> Result<T, LedgerError> {
+        if self.known.lock().unwrap().contains(&identity) {
+            return Ok(value);
+        }
+        self.answer(value).await
+    }
+
     /// Węzeł odpowiada o tożsamości z innym numerem, niż o który pytano.
     pub fn answer_wrong_numbers(&self) {
         self.wrong_numbers.store(true, Ordering::SeqCst);
@@ -346,9 +374,11 @@ impl FakeChain {
     }
 
     async fn answer<T>(&self, value: T) -> Result<T, LedgerError> {
+        // Jak ledger: pierwsze odpytanie niczego nie wysyła (`View`).
+        tokio::task::yield_now().await;
         self.queries.fetch_add(1, Ordering::SeqCst);
-        if self.silent.load(Ordering::SeqCst) {
-            std::future::pending::<()>().await;
+        while self.silent.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
         if self.down.load(Ordering::SeqCst) {
             Err(LedgerError("the test chain is down".to_owned()))
@@ -404,7 +434,7 @@ impl View for SharedChain {
                 }
                 identity
             });
-        self.0.answer(found).await
+        self.0.answer_of(number, found).await
     }
 
     async fn identity(&self, name: &str) -> Result<Option<Identity>, LedgerError> {
@@ -421,7 +451,8 @@ impl View for SharedChain {
             .iter()
             .find(|i| i.name == asked)
             .cloned();
-        self.0.answer(found).await
+        let number = found.as_ref().map_or(0, |identity| identity.number);
+        self.0.answer_of(number, found).await
     }
 
     async fn revocation(&self, identity: u64, key: &[u8]) -> Result<Revocation, LedgerError> {
@@ -431,13 +462,15 @@ impl View for SharedChain {
             .lock()
             .unwrap()
             .contains(&(identity, key.to_vec()));
-        self.0
-            .answer(if revoked {
-                Revocation::Revoked
-            } else {
-                Revocation::NotRevoked
-            })
-            .await
+        let revocation = if revoked {
+            Revocation::Revoked
+        } else {
+            Revocation::NotRevoked
+        };
+        if self.0.unknown_keys.lock().unwrap().contains(&identity) {
+            return self.0.answer(revocation).await;
+        }
+        self.0.answer_of(identity, revocation).await
     }
 
     async fn serving(
@@ -672,6 +705,10 @@ pub struct Running {
 }
 
 impl Running {
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
     pub fn uri(&self) -> http::Uri {
         format!("http://{}", self.address).parse().unwrap()
     }
@@ -686,7 +723,7 @@ impl Running {
     }
 }
 
-async fn bound() -> Server {
+pub async fn bound() -> Server {
     let envelope = ServerEnvelope::read(&Variables::from_pairs([
         ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
         ("KOREA_SERVER_SHUTDOWN_NOTICE", "50ms"),
@@ -829,7 +866,7 @@ pub async fn slow_service(slow: Slow) -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = tokio::spawn(server.serve_http(slow, &[], async move {
+    let served = tokio::spawn(server.serve_http(slow, SERVICE_LIMITS, async move {
         let _ = stopped.await;
     }));
     Running {
@@ -845,7 +882,7 @@ pub async fn silent_service() -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = tokio::spawn(server.serve_http(Silent, &[], async move {
+    let served = tokio::spawn(server.serve_http(Silent, SERVICE_LIMITS, async move {
         let _ = stopped.await;
     }));
     Running {
@@ -967,7 +1004,7 @@ pub async fn bodiless_service(answer: Bodiless) -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = tokio::spawn(server.serve_http(answer, &[], async move {
+    let served = tokio::spawn(server.serve_http(answer, SERVICE_LIMITS, async move {
         let _ = stopped.await;
     }));
     Running {
@@ -983,7 +1020,7 @@ pub async fn unsized_service(answer: Unsized) -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = tokio::spawn(server.serve_http(answer, &[], async move {
+    let served = tokio::spawn(server.serve_http(answer, SERVICE_LIMITS, async move {
         let _ = stopped.await;
     }));
     Running {
@@ -999,7 +1036,7 @@ pub async fn canned_service(canned: Canned) -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = tokio::spawn(server.serve_http(canned, &[], async move {
+    let served = tokio::spawn(server.serve_http(canned, SERVICE_LIMITS, async move {
         let _ = stopped.await;
     }));
     Running {
@@ -1015,7 +1052,7 @@ pub async fn headers_service() -> Running {
     let server = bound().await;
     let address = server.local_addr();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = tokio::spawn(server.serve_http(Headers, &[], async move {
+    let served = tokio::spawn(server.serve_http(Headers, SERVICE_LIMITS, async move {
         let _ = stopped.await;
     }));
     Running {
@@ -1032,6 +1069,115 @@ pub fn token() -> GuardToken {
     GuardToken::from_bytes(&bytes)
 }
 
+/// Granice atrap usług za strażnikiem: szerokie, żeby nie zastąpiły granic strażnika.
+pub const SERVICE_LIMITS: korea::server::Limits = korea::server::Limits {
+    connections: 64,
+    streams: std::num::NonZeroU32::new(1024).unwrap(),
+    stream_window: 1 << 20,
+    connection_window: 16 << 20,
+    header_list: 64 * 1024,
+    socket_buffer: 256 * 1024,
+    preface: Duration::from_secs(10),
+    idle: Duration::from_secs(300),
+};
+
+/// Pamięć najmniejszego strażnika.
+pub fn plan() -> aura_guard::memory::Plan {
+    aura_guard::memory::Plan::of(aura_guard::memory::SMALLEST, MAX_CALLS).unwrap()
+}
+
+/// Strumienie, które strażnik przyjmuje na jednym połączeniu.
+pub const STREAMS: usize = aura_guard::memory::STREAMS as usize;
+
+/// Surowe ramki HTTP/2: żądania, których żaden porządny klient nie wyśle.
+pub mod frames {
+    /// Wstęp połączenia z pustymi ustawieniami.
+    pub fn preface() -> Vec<u8> {
+        [
+            &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+            &frame(4, 0, 0, &[]),
+        ]
+        .concat()
+    }
+
+    pub fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let length = u32::try_from(payload.len()).unwrap().to_be_bytes();
+        let stream = stream.to_be_bytes();
+        [&length[1..], &[kind, flags], &stream, payload].concat()
+    }
+
+    /// Blok nagłówków żądania `POST` na `path` z polami `fields`, bez kompresji.
+    pub fn head(path: &str, fields: &[(String, String)]) -> Vec<u8> {
+        let mut block = Vec::new();
+        let own = [
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", path),
+            (":authority", "a"),
+            ("content-type", "application/json"),
+        ];
+        let fields = fields.iter().map(|(name, value)| (&**name, &**value));
+        for (name, value) in own.into_iter().chain(fields) {
+            block.push(0);
+            text(&mut block, name);
+            text(&mut block, value);
+        }
+        block
+    }
+
+    /// Długość z przedrostkiem siedmiu bitów i napis (RFC 7541 §5).
+    fn text(block: &mut Vec<u8>, text: &str) {
+        let short = u8::try_from(text.len()).ok().filter(|length| *length < 127);
+        if let Some(length) = short {
+            block.push(length);
+        } else {
+            block.push(127);
+            let mut rest = text.len() - 127;
+            while rest >= 128 {
+                block.push(u8::try_from(rest % 128).unwrap() | 128);
+                rest /= 128;
+            }
+            block.push(u8::try_from(rest).unwrap());
+        }
+        block.extend(text.as_bytes());
+    }
+
+    /// Ramki nagłówków `block` strumienia `stream`, po najwyżej 16 KiB; strumień zostaje otwarty.
+    pub fn headers(stream: u32, block: &[u8]) -> Vec<u8> {
+        let mut chunks = block.chunks(16 << 10).peekable();
+        let (mut out, mut kind) = (Vec::new(), 1);
+        while let Some(chunk) = chunks.next() {
+            let flags = if chunks.peek().is_none() { 4 } else { 0 };
+            out.extend(frame(kind, flags, stream, chunk));
+            kind = 9;
+        }
+        out
+    }
+
+    /// Najwięcej krótkich pól, przy których lista nagłówków z [`head`] na `path` jest jeszcze poniżej
+    /// `limit` bajtów: tyle strażnik przyjmuje, a w pamięci zajmują najwięcej.
+    pub fn short_fields(path: &str, limit: usize) -> Vec<(String, String)> {
+        let own = "POST:methodhttp:schemea:authority:pathcontent-typeapplication/json".len()
+            + path.len()
+            + 5 * 32;
+        (0..(limit - 1 - own) / 35)
+            .map(|index| (format!("x{index:02x}"), String::new()))
+            .collect()
+    }
+
+    /// Następna ramka z `stream`: rodzaj, strumień i treść; `None`, gdy połączenie się skończyło.
+    pub async fn next(stream: &mut tokio::net::TcpStream) -> Option<(u8, u32, Vec<u8>)> {
+        use tokio::io::AsyncReadExt as _;
+        let mut head = [0; 9];
+        stream.read_exact(&mut head).await.ok()?;
+        let length = u32::from_be_bytes([0, head[0], head[1], head[2]]) as usize;
+        let mut payload = vec![0; length];
+        stream.read_exact(&mut payload).await.ok()?;
+        let id = u32::from_be_bytes([head[5], head[6], head[7], head[8]]);
+        Some((head[3], id, payload))
+    }
+}
+
 pub fn settings() -> Settings {
     Settings {
         chain_id: CHAIN_ID.to_owned(),
@@ -1040,7 +1186,6 @@ pub fn settings() -> Settings {
         catalog_version: CATALOG_VERSION,
         service_identity: TARGET.to_owned(),
         here: Here::Lease(LEASE.to_owned()),
-        nonces_per_identity: aura_guard::nonces::PER_IDENTITY,
         chain_timeout: aura_guard::CHAIN_TIMEOUT,
         body_timeout: aura_guard::BODY_TIMEOUT,
         stream_timeout: aura_guard::STREAM_TIMEOUT,
@@ -1048,8 +1193,7 @@ pub fn settings() -> Settings {
         max_calls: MAX_CALLS,
         calls_per_identity: aura_chain_sdk::cell::guard_envelope::DEFAULT_CALLS_PER_IDENTITY
             as usize,
-        body_bytes_in_flight: aura_guard::BODY_BYTES_IN_FLIGHT,
-        body_bytes_per_identity: aura_guard::BODY_BYTES_PER_IDENTITY,
+        memory: plan(),
     }
 }
 
@@ -1133,7 +1277,8 @@ pub async fn with_listens(
         stage,
         clock,
     );
-    let served = tokio::spawn(server.serve_http(guard, &[], async move {
+    let limits = guard.limits();
+    let served = tokio::spawn(server.serve_http(guard, limits, async move {
         let _ = stopped.await;
     }));
     Running {
@@ -1200,7 +1345,7 @@ pub async fn send_request(
     headers: &[(&str, String)],
 ) -> Answer {
     send_request_with(
-        &HttpClient::plaintext(),
+        &HttpClient::plaintext_http2_only(),
         guard,
         method,
         path,

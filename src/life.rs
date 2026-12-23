@@ -61,7 +61,7 @@ use crate::ratchet::Ratchet;
 use crate::stage::Stage;
 use crate::state::{StateDir, StateKey, own_dir};
 use crate::trust::{Follower, Following, Header, Owner, ParamsNode, TrustError};
-use crate::{BODY_BYTES_IN_FLIGHT, BODY_BYTES_PER_IDENTITY, Guard, Here, Settings, nonces};
+use crate::{Guard, Here, Settings};
 
 /// Najwięcej, o ile zegar strażnika może być wcześniejszy niż podpisany czas pakietu (FW-309):
 /// nadawca podpisuje dokładny czas, bez zaokrąglenia w dół, a zegar komórki może trochę odstawać.
@@ -235,10 +235,6 @@ pub struct Started {
     pub stage: watch::Receiver<Stage>,
     /// Adresat pakietu, którym jest ten strażnik: komórka wypycha go do `serve` razem ze stanem.
     pub addressee: Addressee,
-    /// Czy strażnik obsługuje ([`Stage::Serving`]): gotowość sondy zdrowia
-    /// (`korea::server::Server::ready_when`, N5 przeglądu kodu S3); bez wiązania
-    /// ([`Stage::Unbound`]) strażnik nie jest gotowy. Idzie za stanem, dopóki biegnie `life`.
-    pub serving: watch::Receiver<bool>,
 }
 
 impl std::fmt::Debug for Started {
@@ -275,8 +271,6 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
         token_file,
         nodes,
     } = prepare(common, at)?;
-    let (serving, serving_seen) = watch::channel(false);
-    let following = follow_serving(stage_seen.clone(), serving);
     let life = live(
         deliveries,
         addressee.clone(),
@@ -288,15 +282,9 @@ pub fn start(config: Config, deliveries: mpsc::Receiver<Delivery>) -> Result<Sta
     );
     Ok(Started {
         guard,
-        life: Box::pin(async move {
-            tokio::select! {
-                ended = life => ended,
-                never = following => match never {},
-            }
-        }),
+        life: Box::pin(life),
         stage: stage_seen,
         addressee,
-        serving: serving_seen,
     })
 }
 
@@ -308,8 +296,6 @@ pub struct StartedShared {
     pub ledger: Arc<ProvenLedger<AuraNode, MirrorboardsNode>>,
     /// Życie strażnika: kończy się tylko awarią.
     pub life: Pin<Box<dyn Future<Output = Ended> + Send>>,
-    /// Czy strażnik obsługuje ([`Stage::Serving`]).
-    pub serving: watch::Receiver<bool>,
 }
 
 impl std::fmt::Debug for StartedShared {
@@ -334,15 +320,13 @@ pub fn start_shared(config: SharedConfig) -> Result<StartedShared, String> {
     let Prepared {
         guard,
         stage,
-        stage_seen,
+        stage_seen: _,
         clock,
         latest,
         token_file,
         nodes,
     } = prepare(common, At::Place(placed))?;
     let ledger = Arc::clone(&nodes.ledger);
-    let (serving, serving_seen) = watch::channel(false);
-    let following = follow_serving(stage_seen, serving);
     let life = lead(
         key,
         None,
@@ -356,13 +340,7 @@ pub fn start_shared(config: SharedConfig) -> Result<StartedShared, String> {
     Ok(StartedShared {
         guard,
         ledger,
-        life: Box::pin(async move {
-            tokio::select! {
-                ended = life => ended,
-                never = following => match never {},
-            }
-        }),
-        serving: serving_seen,
+        life: Box::pin(life),
     })
 }
 
@@ -387,6 +365,7 @@ fn prepare(common: Common, at: At) -> Result<Prepared, String> {
         token_file,
         workload_digest: _,
         config_hash,
+        memory,
     } = common;
     let here = Here::of(&at);
     let uri = |address: SocketAddr| -> http::Uri {
@@ -406,15 +385,13 @@ fn prepare(common: Common, at: At) -> Result<Prepared, String> {
         catalog_version: envelope.catalog_version,
         service_identity: envelope.service_identity,
         here: here.clone(),
-        nonces_per_identity: nonces::PER_IDENTITY,
         chain_timeout: envelope.chain_timeout.get(),
         body_timeout: envelope.body_timeout.get(),
         stream_timeout: envelope.stream_timeout.get(),
         unary_timeout: envelope.unary_timeout.get(),
         max_calls,
         calls_per_identity,
-        body_bytes_in_flight: BODY_BYTES_IN_FLIGHT,
-        body_bytes_per_identity: BODY_BYTES_PER_IDENTITY,
+        memory,
     };
 
     let clock = GuardClock::new();
@@ -435,6 +412,7 @@ fn prepare(common: Common, at: At) -> Result<Prepared, String> {
         },
         ratchet,
         envelope.root_refresh.get(),
+        settings.chain_timeout,
         clock.as_clock(),
     ));
     let (stage, stage_seen) = watch::channel(Stage::AwaitingSecrets);
@@ -474,20 +452,6 @@ fn prepare(common: Common, at: At) -> Result<Prepared, String> {
         token_file,
         nodes,
     })
-}
-
-/// Pisze do `serving`, czy `stage` to [`Stage::Serving`]; po końcu stanu czeka bez końca.
-pub async fn follow_serving(
-    mut stage: watch::Receiver<Stage>,
-    serving: watch::Sender<bool>,
-) -> Infallible {
-    loop {
-        let now = matches!(*stage.borrow_and_update(), Stage::Serving { .. });
-        serving.send_if_modified(|was| std::mem::replace(was, now) != now);
-        if stage.changed().await.is_err() {
-            return std::future::pending().await;
-        }
-    }
 }
 
 /// Lekki klient i ledger na węzłach z konfiguracji.
@@ -1066,6 +1030,7 @@ mod tests {
             },
             ratchet,
             Duration::from_secs(3),
+            Duration::from_secs(5),
             GuardClock::new().as_clock(),
         ));
         let nodes = Nodes {

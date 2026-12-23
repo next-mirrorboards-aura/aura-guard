@@ -23,6 +23,8 @@ use korea::caller::CallerEnvelope;
 use korea::envelope::{Envelope, NonZeroDuration, Variables};
 use korea::server::ServerEnvelope;
 
+use crate::memory::Plan;
+
 /// Konfiguracja, którą ma każdy strażnik, sprawdzona w całości.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Common {
@@ -38,6 +40,8 @@ pub struct Common {
     pub workload_digest: [u8; 32],
     /// Skrót jawnej konfiguracji strażnika (FW-306): podane zmienne kopert strażnika.
     pub config_hash: [u8; 32],
+    /// Ile strażnik trzyma naraz, z limitu pamięci jego kontenera.
+    pub memory: Plan,
 }
 
 /// Konfiguracja strażnika komórki, sprawdzona w całości.
@@ -58,8 +62,13 @@ pub struct Config {
 impl Common {
     /// Koperty `aura_guard` i `korea_caller` ze zmiennych `variables` i punkt kontrolny. Odmawia, gdy
     /// koperta ma zmienną, której strażnik nie zna (`unknown` niesie też te spoza tych dwóch), i gdy
-    /// wartość koperty `aura_guard` nie ma swojego jedynego zapisu ([`read_guard`]).
-    fn read(variables: &Variables, unknown: Vec<String>) -> Result<Self, String> {
+    /// wartość koperty `aura_guard` nie ma swojego jedynego zapisu ([`read_guard`]). `memory` to limit
+    /// pamięci kontenera ze zmiennej o podanej nazwie.
+    fn read(
+        variables: &Variables,
+        unknown: Vec<String>,
+        (name, memory): (&str, u64),
+    ) -> Result<Self, String> {
         let unknown: Vec<String> = [
             GuardEnvelope::unknown(variables),
             CallerEnvelope::unknown(variables),
@@ -78,6 +87,12 @@ impl Common {
         let operator = guard.operator.as_deref().map(operator_key).transpose()?;
         let workload_digest = workload_digest(&guard)?;
         let config_hash = config_hash(variables)?;
+        let memory = usize::try_from(memory)
+            .map_err(|error| error.to_string())
+            .and_then(|memory| {
+                Plan::of(memory, guard.max_calls()).map_err(|error| error.to_string())
+            })
+            .map_err(|error| format!("{name}: {error}"))?;
         Ok(Self {
             guard,
             checkpoint,
@@ -85,6 +100,7 @@ impl Common {
             token_file: caller.guard_token_file,
             workload_digest,
             config_hash,
+            memory,
         })
     }
 }
@@ -97,8 +113,12 @@ impl Config {
     /// nie steruje serwerem strażnika, a jego własne `KOREA_SERVER_*` nie są dwuznaczne
     /// (K17 S6, Q-S6-1).
     pub fn read(variables: &Variables) -> Result<Self, String> {
-        let common = Common::read(variables, server_unknown(variables))?;
         let cell = CellEnvelope::read(variables).map_err(|error| error.to_string())?;
+        let common = Common::read(
+            variables,
+            server_unknown(variables),
+            ("AURA_CELL_GUARD_MEMORY", cell.guard_memory),
+        )?;
         let lease =
             Lease::parse(&cell.lease).map_err(|error| format!("AURA_CELL_LEASE: {error}"))?;
         let manifest_service = ManifestService::parse(&cell.manifest_service)
@@ -264,7 +284,12 @@ impl SharedConfig {
     /// Konfiguracja ze zmiennych `variables`: koperty `aura_guard`, `korea_caller` i `aura_shared`.
     /// Ustawienia serwera bierze w całości, bo środowisko daje tu provider, nie najemca.
     pub fn read(variables: &Variables) -> Result<Self, String> {
-        let common = Common::read(variables, SharedEnvelope::unknown(variables))?;
+        let shared = SharedEnvelope::read(variables).map_err(|error| error.to_string())?;
+        let common = Common::read(
+            variables,
+            SharedEnvelope::unknown(variables),
+            ("AURA_SHARED_MEMORY", shared.memory),
+        )?;
         let guard = &common.guard;
         if Reach::of(&guard.installation) != Reach::Localnet {
             return Err(format!(
@@ -284,7 +309,6 @@ impl SharedConfig {
                     .to_owned(),
             );
         }
-        let shared = SharedEnvelope::read(variables).map_err(|error| error.to_string())?;
         let place =
             Place::parse(&shared.place).map_err(|error| format!("AURA_SHARED_PLACE: {error}"))?;
         let address = Endpoint::parse(&shared.address)
@@ -329,9 +353,11 @@ pub struct SharedEnvelope {
     pub state_key_file: PathBuf,
     /// Ścieżka gniazda odczytu aury, w katalogu, do którego nie wejdzie nikt inny.
     pub ledger_socket: PathBuf,
+    /// Limit pamięci kontenera strażnika w bajtach ([`crate::memory`]).
+    pub memory: u64,
 }
 
-/// Koperta komórki, z której strażnik bierze tylko najem i usługę manifestu.
+/// Koperta komórki, z której strażnik bierze najem, usługę manifestu i limit swojej pamięci.
 #[derive(Debug, Clone, PartialEq, Eq, korea::Envelope)]
 #[envelope(kind = "aura_cell")]
 pub struct CellEnvelope {
@@ -340,6 +366,9 @@ pub struct CellEnvelope {
     /// Usługa manifestu najmu, w której żyje komórka (etykieta poda
     /// `akash.network/manifest-service`); bez wartości domyślnej.
     pub manifest_service: String,
+    /// Limit pamięci kontenera strażnika w bajtach; operator bierze go z limitu samego kontenera
+    /// ([`crate::memory`]).
+    pub guard_memory: u64,
 }
 
 /// Klucz nadawcy z koperty: punkt spoza małego podgrupowania (zapis sprawdza SDK).
@@ -516,6 +545,7 @@ mod tests {
         let config = Config::read(&variables(&[
             ("AURA_GUARD_MAX_CALLS", "8191"),
             ("AURA_GUARD_CALLS_PER_IDENTITY", "7"),
+            ("AURA_CELL_GUARD_MEMORY", "536870912"),
         ]))
         .unwrap();
         assert_eq!(
@@ -717,6 +747,7 @@ mod tests {
             ("KOREA_SERVER_LISTEN", "127.0.0.1:8791"),
             ("AURA_CELL_LEASE", LEASE),
             ("AURA_CELL_MANIFEST_SERVICE", "echo"),
+            ("AURA_CELL_GUARD_MEMORY", "67108864"),
             ("PATH", "/bin"),
         ]
     }
@@ -786,6 +817,7 @@ mod tests {
                 ("AURA_SHARED_ADDRESS", "localhost:8443"),
                 ("AURA_SHARED_STATE_KEY_FILE", "/run/echo/key"),
                 ("AURA_SHARED_LEDGER_SOCKET", "/run/echo/guard/guard.sock"),
+                ("AURA_SHARED_MEMORY", "67108864"),
             ])
             .collect();
         for (name, value) in changes {
@@ -1032,6 +1064,7 @@ mod tests {
                         ("KOREA_SERVER_LISTEN", "[::]:791"),
                         ("AURA_CELL_LEASE", LEASE),
                         ("AURA_CELL_MANIFEST_SERVICE", "echo"),
+                        ("AURA_CELL_GUARD_MEMORY", "67108864"),
                     ]),
             );
             assert_eq!(

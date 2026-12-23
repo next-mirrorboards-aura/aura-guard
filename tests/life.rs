@@ -657,6 +657,7 @@ async fn start_opens_the_state_directory_before_serving() {
             ("AURA_GUARD_EPOCH", "1"),
             ("AURA_CELL_LEASE", LEASE),
             ("AURA_CELL_MANIFEST_SERVICE", "echo"),
+            ("AURA_CELL_GUARD_MEMORY", "67108864"),
             (
                 "KOREA_CALLER_GUARD_TOKEN_FILE",
                 token_file.to_str().unwrap(),
@@ -804,48 +805,6 @@ async fn the_state_key_of_a_real_package_comes_back_as_a_proof_the_sender_checks
     };
     assert!(verify_held(&KEY, &public, &held));
     assert!(!verify_held(&[1; 32], &public, &held));
-}
-
-/// Gotowość sondy zdrowia idzie za stanem: tylko [`Stage::Serving`] to gotowość (N5 przeglądu
-/// kodu S3), a odmowa ją zabiera.
-#[tokio::test]
-async fn the_guard_is_ready_only_while_it_serves() {
-    let (stage, stage_seen) = watch::channel(Stage::AwaitingSecrets);
-    let (serving, mut ready) = watch::channel(true);
-    let following = tokio::spawn(life::follow_serving(stage_seen, serving));
-    let mut until = async |want: bool| {
-        tokio::time::timeout(PATIENCE, ready.wait_for(|ready| *ready == want))
-            .await
-            .expect("the readiness follows the stage in time")
-            .unwrap();
-    };
-    until(false).await;
-    stage.send_replace(Stage::Starting {
-        reason: "no trusted aura header yet".to_owned(),
-    });
-    stage.send_replace(Stage::Serving {
-        instance: [0; call::INSTANCE_LENGTH],
-        token: korea::caller::GuardToken::from_bytes(&[7; 32]),
-        sequence: 1,
-    });
-    until(true).await;
-    // Bez wiązania strażnik nie jest gotowy (K18.6).
-    stage.send_replace(Stage::Unbound {
-        sequence: 2,
-        reason: "elsewhere".to_owned(),
-    });
-    until(false).await;
-    stage.send_replace(Stage::Serving {
-        instance: [1; call::INSTANCE_LENGTH],
-        token: korea::caller::GuardToken::from_bytes(&[7; 32]),
-        sequence: 3,
-    });
-    until(true).await;
-    stage.send_replace(Stage::Refusing {
-        reason: "lapsed".to_owned(),
-    });
-    until(false).await;
-    following.abort();
 }
 
 /// Stan po wiązaniu `sequence` w obsłudze: instancja i token.

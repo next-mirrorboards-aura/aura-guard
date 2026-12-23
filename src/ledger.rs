@@ -56,7 +56,9 @@ use aura_chain_sdk::serving::{self, Idle};
 use aura_chain_sdk::{catalog, policy};
 use aura_policy::Policies;
 use buffa::Message;
+use bytes::Bytes;
 use connectrpc::client::{Http2Connection, SharedHttp2Connection};
+use futures::{FutureExt as _, StreamExt as _};
 use mirrorboards_chain_sdk::chain::node_config;
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{
@@ -66,10 +68,11 @@ use mirrorboards_chain_sdk::proof::{self, Proven};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::gate::{self, Bound, Gate, GateState, Ready, Service, Unready};
 use crate::ratchet::{BindingMark, PinMark, Raised, Ratchet, VersionMark};
+use crate::reads::{READS_AT_ONCE, Reads, Recent, Value};
 
 /// Domyślny odstęp pobrań korzenia z aury w tle: odstęp kroków updatera kopii na localnecie.
 pub const ROOT_REFRESH: Duration = Duration::from_secs(3);
@@ -78,8 +81,15 @@ pub const ROOT_REFRESH: Duration = Duration::from_secs(3);
 /// `max_clock_drift` klienta Mirrorboards w aurze (E5), ta sama stała co w SDK.
 pub use aura_chain_sdk::mirrorlink::MAX_CLOCK_DRIFT;
 
-/// Najwięcej odczytów w pamięci jednego korzenia; kolejne idą do węzła bez zapisu.
-pub const READS_PER_ROOT: usize = 4096;
+/// Najwięcej zasobów w pamięci jednego korzenia; kolejne idą do węzła bez zapisu.
+pub const RESOURCES_PER_ROOT: usize = 1024;
+
+/// Najdłużej tyle strażnik czyta dzwoniących na nowym korzeniu, zanim go opublikuje
+/// ([`ProvenLedger::warm`]).
+pub const WARM_TIME: Duration = Duration::from_secs(1);
+
+/// Najwięcej dzwoniących czytanych naraz na nowym korzeniu.
+const WARM_AT_ONCE: usize = 16;
 
 /// Najwięcej dzwoniących usług, których miejsce strażnik pamięta do następnej migawki; o kolejne pyta
 /// przy każdym wywołaniu.
@@ -298,8 +308,19 @@ pub fn policy_of(state: &GateState) -> (u64, bool) {
     }
 }
 
-/// Odczyty stanu łańcucha na jednej wysokości.
+/// Odczyty stanu łańcucha na jednej wysokości. Odczyt, którego wynik strażnik już ma, kończy się
+/// przy pierwszym odpytaniu, a każdy inny przy pierwszym odpytaniu niczego jeszcze nie zaczyna: kto nie
+/// dostanie miejsca na czekanie (`waiting`), nie kosztuje pytania węzła.
 pub trait View: Send + Sync + 'static {
+    /// Podpis dzwoniącego przeszedł: od teraz to, co widok przeczytał, może zostać w pamięci.
+    fn signed(&self) {}
+
+    /// Polityka wpuszcza klucz `key` tożsamości `identity`: strażnik może czytać tego dzwoniącego na
+    /// następnych korzeniach sam.
+    fn admitted(&self, identity: u64, key: &[u8]) {
+        let _ = (identity, key);
+    }
+
     /// Tożsamość o numerze `number`.
     fn identity_by_number(
         &self,
@@ -467,7 +488,9 @@ fn elsewhere(bound: &Target, own: &Target) -> Option<&'static str> {
 /// Stan łańcucha z kopii nagłówków w aurze i wpisów z dowodem z węzła Mirrorboards.
 pub struct ProvenLedger<A, M> {
     aura: Arc<A>,
-    mirrorboards: Arc<M>,
+    desk: Arc<Desk<M>>,
+    /// Dzwoniący, których strażnik czyta na każdym nowym korzeniu sam.
+    recent: Arc<Recent>,
     chain_id: String,
     installation: String,
     service_identity: String,
@@ -492,6 +515,26 @@ pub struct ProvenLedger<A, M> {
     floor: Floor,
     /// Odświeżenie zdarzeniem: najwyżej jedno oczekujące.
     woken: Notify,
+}
+
+/// Węzeł Mirrorboards z tym, czego trzeba każdemu odczytowi, i miejsca na odczyty obu łańcuchów.
+struct Desk<M> {
+    mirrorboards: Arc<M>,
+    clock: Clock,
+    /// Najdłuższy odczyt klucza, na który czeka wielu.
+    timeout: Duration,
+    slots: Arc<Semaphore>,
+}
+
+impl<M> Desk<M> {
+    /// Miejsce na jeden odczyt, do końca sprawdzenia jego dowodu: przechodzi do zadania, które go
+    /// sprawdza, bo ono biegnie dalej także wtedy, gdy nikt już nie czeka.
+    async fn slot(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.slots)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed")
+    }
 }
 
 /// Ostatnie, co strażnik wie z aury.
@@ -587,6 +630,21 @@ impl<A, M> std::fmt::Debug for ProvenLedger<A, M> {
     }
 }
 
+/// Czy bramka `state` z wiązaniem `bound` to zmiana wobec migawki `snapshot` w chwili `now`: także wtedy,
+/// gdy ta nie żyje albo jej nie ma.
+fn changed(
+    snapshot: &Result<Arc<Snapshot>, String>,
+    state: &GateState,
+    bound: Bound,
+    now: i128,
+) -> bool {
+    snapshot.as_ref().map_or(true, |snapshot| {
+        snapshot.anchor.expires.passed(now)
+            || snapshot.gate.state() != state
+            || snapshot.gate.bound() != bound
+    })
+}
+
 /// Głowa, z której jest treść polityki: usługa, jej przestrzeń, polityka, wersja i skrót treści.
 type ContentHead = (u64, u64, u64, u64, [u8; 32]);
 
@@ -628,7 +686,8 @@ struct Anchor {
     root: Vec<u8>,
     /// Koniec życia: wcześniejszy z czasów nagłówków aury i Mirrorboards + limit wieku.
     expires: Expiry,
-    reads: Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>,
+    /// Odczyty z tego korzenia; nagłówek aury z tym samym korzeniem bierze je bez zmian.
+    reads: Arc<Reads>,
     /// Zasoby aury przeczytane na nagłówku `header`.
     resources: Mutex<HashMap<u64, Option<Arc<Resource>>>>,
     /// Gdzie działają dzwoniące usługi, według numeru, na nagłówku `header` i korzeniu `root`.
@@ -647,13 +706,14 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
     /// Stan łańcucha Mirrorboards z bieżącego korzenia w aurze instalacji, której służy
     /// strażnik (`serving`), z węzła `aura` i z węzła `mirrorboards`, z zapadką `ratchet`
     /// i z zegarem strażnika `clock` ([`crate::clock`]); korzeń pobiera [`Self::keep_fresh`] co
-    /// `refresh`.
+    /// `refresh`, a jeden odczyt Mirrorboards trwa najwyżej `timeout`.
     pub fn new(
         aura: A,
         mirrorboards: M,
         serving: Serving,
         ratchet: Arc<Ratchet>,
         refresh: Duration,
+        timeout: Duration,
         clock: Clock,
     ) -> Self {
         let Serving {
@@ -668,7 +728,13 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         let aura_height = ratchet.aura_height(&installation);
         Self {
             aura: Arc::new(aura),
-            mirrorboards: Arc::new(mirrorboards),
+            desk: Arc::new(Desk {
+                mirrorboards: Arc::new(mirrorboards),
+                clock: Arc::clone(&clock),
+                timeout,
+                slots: Arc::new(Semaphore::new(READS_AT_ONCE)),
+            }),
+            recent: Arc::new(Recent::default()),
             chain_id,
             installation,
             service_identity,
@@ -722,7 +788,8 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                     _ = ticks.tick() => {}
                     () = self.woken.notified() => ticks.reset(),
                 }
-                let result = tokio::time::timeout(timeout, self.refresh_now())
+                // Czytanie dzwoniących na nowym korzeniu ma własny czas, więc nie odbiera go pobraniu.
+                let result = tokio::time::timeout(timeout + WARM_TIME, self.refresh_now())
                     .await
                     .unwrap_or_else(|_| Err(error(format!("aura did not answer in {timeout:?}"))));
                 if let Err(failure) = result {
@@ -822,7 +889,69 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             }
             return Err(failure);
         }
+        let anchor = match &fetched {
+            Fetched::Root { anchor, .. } => Arc::clone(anchor),
+            Fetched::Gone { .. } => return self.publish(fetched),
+        };
+        // Zmiana bramki albo wiązania nie czeka: wchodzi od razu, a dzwoniących strażnik czyta po niej.
+        if self.changes(&fetched) {
+            self.publish(fetched)?;
+            self.warm(anchor).await;
+            return Ok(());
+        }
+        self.warm(anchor).await;
         self.publish(fetched)
+    }
+
+    /// Czyta na korzeniu `anchor` tożsamości, odwołania i miejsca ostatnich dzwoniących, najdłużej
+    /// [`WARM_TIME`]: nowy korzeń zaczyna z pustą pamięcią, a znany dzwoniący nie ma na nim czekać
+    /// w jednej kolejce z obcymi. Czego nie zdąży albo nie przeczyta, przeczyta wywołanie.
+    async fn warm(&self, anchor: Arc<Anchor>) {
+        let reader = self.reader(anchor);
+        let reading = futures::stream::iter(self.recent.list()).for_each_concurrent(
+            WARM_AT_ONCE,
+            async |(identity, key)| {
+                let caller = reader.identity_by_number(identity).await;
+                let _ = reader.revocation(identity, &key).await;
+                if let Ok(Some(caller)) = caller
+                    && caller.service.is_set()
+                {
+                    let _ = self.place_of(&reader, identity, &caller.key).await;
+                }
+            },
+        );
+        if tokio::time::timeout(WARM_TIME, reading).await.is_err() {
+            tracing::debug!("the callers of the last root were not all read on the new one");
+        }
+    }
+
+    /// Miejsce dzwoniącej usługi `service` z kluczem `key` ([`place`]).
+    async fn place_of(
+        &self,
+        reader: &Reader<M>,
+        service: u64,
+        key: &[u8],
+    ) -> Result<Result<binding::Serving, Idle>, LedgerError> {
+        place(&*self.aura, reader, &self.chain_id, service, key).await
+    }
+
+    /// Czy `fetched` zmienia bramkę albo wiązanie bieżącej migawki albo ta już nie żyje.
+    fn changes(&self, fetched: &Fetched) -> bool {
+        let Fetched::Root { state, bound, .. } = fetched else {
+            return true;
+        };
+        let now = self.now();
+        let current = self.current.lock().expect("the root lock is not poisoned");
+        changed(&current.snapshot, state, *bound, now)
+    }
+
+    /// Odczyty na korzeniu `anchor` w sprawie samego strażnika: zostają w pamięci od razu.
+    fn reader(&self, anchor: Arc<Anchor>) -> Reader<M> {
+        Reader {
+            anchor,
+            desk: Arc::clone(&self.desk),
+            unsigned: Mutex::new(None),
+        }
     }
 
     /// Co z `fetched` wchodzi także bez zapisu zapadki. Otwiera bramka gotowa i wiązanie z tym
@@ -879,12 +1008,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 // Pierwsza migawka po okresie bez żywej migawki to zawsze zmiana, a zmiana
                 // wiązania też (przegląd zagrożeń K18.6, 1).
                 let now = self.now();
-                let changed = current.snapshot.as_ref().map_or(true, |snapshot| {
-                    snapshot.anchor.expires.passed(now)
-                        || *snapshot.gate.state() != state
-                        || snapshot.gate.bound() != bound
-                });
-                if changed {
+                if changed(&current.snapshot, &state, bound, now) {
                     current.epoch += 1;
                 }
                 match bound.ours() {
@@ -1017,11 +1141,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         };
         let anchor = Arc::new(self.fresh(&header, pinned)?);
         let mut marks = Marks::default();
-        let reader = Reader {
-            anchor: Arc::clone(&anchor),
-            mirrorboards: Arc::clone(&self.mirrorboards),
-            clock: Arc::clone(&self.clock),
-        };
+        let reader = self.reader(Arc::clone(&anchor));
         let identity = reader.identity(&self.service_identity).await?;
         let service = identity.as_ref().map(|identity| identity.number);
         // Wiązanie tylko z tożsamością usługi z tego samego korzenia: bez niej strażnik nie zna
@@ -1310,6 +1430,20 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         )
         .map_err(|stale| error(stale.to_string()))?;
 
+        let reads = {
+            let current = self.current.lock().expect("the root lock is not poisoned");
+            current
+                .snapshot
+                .as_ref()
+                .ok()
+                .map(|snapshot| &snapshot.anchor)
+                .filter(|last| {
+                    last.client_id == client_id
+                        && last.height == root.revision_height
+                        && last.root == root.root
+                })
+                .map_or_else(Arc::default, |last| Arc::clone(&last.reads))
+        };
         Ok(Anchor {
             aura_height: header.height,
             header: header.clone(),
@@ -1318,7 +1452,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             time: root.timestamp,
             root: root.root,
             expires: Expiry::new(expires, now),
-            reads: Mutex::new(HashMap::new()),
+            reads,
             resources: Mutex::new(HashMap::new()),
             callers: Mutex::new(HashMap::new()),
         })
@@ -1456,11 +1590,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             let current = self.current.lock().expect("the root lock is not poisoned");
             current.bound_since.ok_or(NotLocated::Unbound)?.1
         };
-        let reader = Reader {
-            anchor: Arc::clone(anchor),
-            mirrorboards: Arc::clone(&self.mirrorboards),
-            clock: Arc::clone(&self.clock),
-        };
+        let reader = self.reader(Arc::clone(anchor));
         let identity = match sought {
             Sought::Number(number) => reader.identity_by_number(*number).await?,
             Sought::Name(name) => reader.identity(name).await?,
@@ -1479,6 +1609,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         let market = Market {
             aura: &*self.aura,
             header: &anchor.header,
+            desk: &self.desk,
         };
         let serving = serving::serving(&market, &self.chain_id, number, &identity.key)
             .await?
@@ -1517,13 +1648,17 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             return Ok(read);
         }
         let height = below(&anchor.header)?;
+        let slot = self.desk.slot().await;
         let proven = self
             .aura
             .proven(resource::STORE_KEY, &resource::key(id), height)
             .await?;
         let app_hash = anchor.header.app_hash.clone();
-        let read = tokio::task::spawn_blocking(move || resource::proven(&app_hash, id, &proven))
-            .await
+        let read = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            resource::proven(&app_hash, id, &proven)
+        })
+        .await
             .map_err(|_| error("the check of a proof stopped"))?
             .map_err(|failure| match failure {
                 ResourceError::Proof(invalid) => {
@@ -1539,7 +1674,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             .resources
             .lock()
             .expect("the resources lock is not poisoned");
-        if reads.len() < READS_PER_ROOT {
+        if reads.len() < RESOURCES_PER_ROOT {
             reads.insert(id, read.clone());
         }
         Ok(read)
@@ -1575,10 +1710,10 @@ impl<A: Aura, M: Mirrorboards> Ledger for ProvenLedger<A, M> {
         let snapshot = self.snapshot()?;
         Ok(ProvenView {
             reader: Reader {
-                anchor: Arc::clone(&snapshot.anchor),
-                mirrorboards: Arc::clone(&self.mirrorboards),
-                clock: Arc::clone(&self.clock),
+                unsigned: Mutex::new(Some(Vec::new())),
+                ..self.reader(Arc::clone(&snapshot.anchor))
             },
+            recent: Arc::clone(&self.recent),
             gate: Arc::clone(&snapshot.gate),
             aura: Arc::clone(&self.aura),
             chain_id: self.chain_id.clone(),
@@ -1611,6 +1746,7 @@ impl<A: Aura, M: Mirrorboards> Ledger for ProvenLedger<A, M> {
 /// Widok jednego wywołania na jednej migawce: korzeń z aury i bramka.
 pub struct ProvenView<A, M> {
     reader: Reader<M>,
+    recent: Arc<Recent>,
     gate: Arc<Gate>,
     aura: Arc<A>,
     /// Chain-id łańcucha Mirrorboards.
@@ -1634,17 +1770,22 @@ impl<A, M: Mirrorboards> ProvenView<A, M> {
     }
 }
 
+/// Klucz magazynu tożsamości i jego sprawdzona wartość.
+type Read = (Vec<u8>, Value);
+
 /// Odczyty wpisów magazynu tożsamości z dowodem względem jednego korzenia z aury.
 struct Reader<M> {
     anchor: Arc<Anchor>,
-    mirrorboards: Arc<M>,
-    clock: Clock,
+    desk: Arc<Desk<M>>,
+    /// Odczyty sprzed podpisu dzwoniącego: zostają w pamięci dopiero, gdy podpis przejdzie
+    /// ([`View::signed`]). `None`, gdy przeszedł albo czyta sam strażnik.
+    unsigned: Mutex<Option<Vec<Read>>>,
 }
 
 impl<M: Mirrorboards> Reader<M> {
     /// Błąd, gdy nagłówek korzenia przekroczył limit wieku według zegara strażnika.
     fn alive(&self) -> Result<(), LedgerError> {
-        if self.anchor.expires.passed(nanos((self.clock)())) {
+        if self.anchor.expires.passed(nanos((self.desk.clock)())) {
             return Err(error(format!(
                 "the Mirrorboards header {} passed the age limit by the guard's clock",
                 self.anchor.height
@@ -1653,54 +1794,79 @@ impl<M: Mirrorboards> Reader<M> {
         Ok(())
     }
 
-    /// Wartość klucza `key` magazynu tożsamości, sprawdzona dowodem; `None`, gdy klucza nie ma.
-    async fn read(&self, key: &[u8]) -> Result<Option<Vec<u8>>, LedgerError> {
-        let snapshot = &self.anchor;
-        self.alive()?;
-
-        if let Some(value) = snapshot
-            .reads
-            .lock()
-            .expect("the reads lock is not poisoned")
-            .get(key)
-        {
-            return Ok(value.clone());
+    /// Odczyty widoku mogą od teraz zostać w pamięci.
+    fn signed(&self) {
+        let read = self.unsigned().take();
+        for (key, value) in read.into_iter().flatten() {
+            self.anchor.reads.keep(&key, &value);
         }
+    }
 
-        let height =
-            i64::try_from(snapshot.height - 1).map_err(|_| error("a height beyond i64"))?;
-        let proven = self.mirrorboards.proven(key, height).await?;
+    fn unsigned(&self) -> std::sync::MutexGuard<'_, Option<Vec<Read>>> {
+        self.unsigned
+            .lock()
+            .expect("the unsigned reads lock is not poisoned")
+    }
+
+    /// Wartość klucza `key` magazynu tożsamości, sprawdzona dowodem; `None`, gdy klucza nie ma.
+    async fn read(&self, key: &[u8]) -> Result<Value, LedgerError> {
+        self.alive()?;
+        let reads = &self.anchor.reads;
+        if let Some(value) = reads.known(key) {
+            return Ok(value);
+        }
+        // Do tego miejsca bez pytania węzła, żeby odmowa miejsca na czekanie nic nie kosztowała
+        // (kontrakt [`View`]).
+        tokio::task::yield_now().await;
+        let value = reads
+            .join(key, || {
+                let (anchor, desk) = (Arc::clone(&self.anchor), Arc::clone(&self.desk));
+                let key = key.to_vec();
+                async move {
+                    tokio::time::timeout(desk.timeout, desk.read(&anchor, key))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(error(format!("no answer within {:?}", desk.timeout)))
+                        })
+                }
+                .boxed()
+            })
+            .await?;
+        // Odczyt i sprawdzenie trwały: nagłówek mógł w tym czasie przekroczyć limit wieku.
+        self.alive()?;
+        // Następny wolny numer jest jeden na korzeń, więc zostaje bez względu na podpis.
+        match &mut *self.unsigned() {
+            Some(read) if key != numbers_key() => read.push((key.to_vec(), value.clone())),
+            _ => reads.keep(key, &value),
+        }
+        Ok(value)
+    }
+}
+
+impl<M: Mirrorboards> Desk<M> {
+    /// Pyta węzeł o klucz `key` na korzeniu `anchor` i sprawdza dowód.
+    async fn read(&self, anchor: &Anchor, key: Vec<u8>) -> Result<Value, LedgerError> {
+        let height = i64::try_from(anchor.height - 1).map_err(|_| error("a height beyond i64"))?;
+        let slot = self.slot().await;
+        let proven = self.mirrorboards.proven(&key, height).await?;
         // Skróty dowodu liczą się poza wątkami asynchronicznymi: długi dowód nie wstrzymuje innych
         // wywołań.
-        let root = snapshot.root.clone();
-        let owned = key.to_vec();
-        let value = proven.value.clone();
-        let checked = tokio::task::spawn_blocking(move || {
-            if value.is_empty() {
-                proof::verify_non_membership(&root, STORE_KEY, &proven.ops, &owned)
+        let root = anchor.root.clone();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            if proven.value.is_empty() {
+                proof::verify_non_membership(&root, STORE_KEY, &proven.ops, &key).map(|()| None)
             } else {
-                proof::verify_membership(&root, STORE_KEY, &proven.ops, &owned, &value)
+                proof::verify_membership(&root, STORE_KEY, &proven.ops, &key, &proven.value)
+                    .map(|()| Some(Bytes::from(proven.value)))
             }
         })
         .await
-        .map_err(|_| error("the check of a proof stopped"))?;
-        checked.map_err(|invalid| {
+        .map_err(|_| error("the check of a proof stopped"))?
+        .map_err(|invalid| {
             tracing::warn!(%invalid, height, "the Mirrorboards node gave an entry its proof does not prove");
             error(format!("the Mirrorboards node gave an invalid proof: {invalid}"))
-        })?;
-        // Odczyt i sprawdzenie trwały: nagłówek mógł w tym czasie przekroczyć limit wieku.
-        self.alive()?;
-
-        let value = (!proven.value.is_empty()).then_some(proven.value);
-        let mut reads = snapshot
-            .reads
-            .lock()
-            .expect("the reads lock is not poisoned");
-        if reads.len() < READS_PER_ROOT {
-            reads.insert(key.to_vec(), value.clone());
-        }
-
-        Ok(value)
+        })
     }
 }
 
@@ -1712,7 +1878,7 @@ impl<M: Mirrorboards> Reader<M> {
             None => 0,
             Some(value) => u64::from_be_bytes(
                 value
-                    .as_slice()
+                    .as_ref()
                     .try_into()
                     .map_err(|_| error("a proven next identity number that is not 8 bytes"))?,
             ),
@@ -1736,7 +1902,7 @@ impl<M: Mirrorboards> Reader<M> {
         };
 
         let number: [u8; 8] = value
-            .as_slice()
+            .as_ref()
             .try_into()
             .map_err(|_| error("a proven name whose number is not 8 bytes"))?;
         let identity = self.identity_by_number(u64::from_be_bytes(number)).await?;
@@ -1749,13 +1915,21 @@ impl<M: Mirrorboards> Reader<M> {
     async fn revocation(&self, identity: u64, key: &[u8]) -> Result<Revocation, LedgerError> {
         match self.read(&revocation_key(identity, key)).await? {
             None => Ok(Revocation::NotRevoked),
-            Some(value) if value == REVOKED_VALUE => Ok(Revocation::Revoked),
+            Some(value) if value.as_ref() == REVOKED_VALUE => Ok(Revocation::Revoked),
             Some(_) => Err(error("a proven revocation with an unknown value")),
         }
     }
 }
 
 impl<A: Aura, M: Mirrorboards> View for ProvenView<A, M> {
+    fn signed(&self) {
+        self.reader.signed();
+    }
+
+    fn admitted(&self, identity: u64, key: &[u8]) {
+        self.recent.note(identity, key);
+    }
+
     async fn identity_by_number(&self, number: u64) -> Result<Option<Identity>, LedgerError> {
         self.reader.identity_by_number(number).await
     }
@@ -1773,28 +1947,7 @@ impl<A: Aura, M: Mirrorboards> View for ProvenView<A, M> {
         service: u64,
         key: &[u8],
     ) -> Result<Result<binding::Serving, Idle>, LedgerError> {
-        let anchor = &self.reader.anchor;
-        let known = || {
-            anchor
-                .callers
-                .lock()
-                .expect("the callers lock is not poisoned")
-        };
-        if let Some(known) = known().get(&service) {
-            return Ok(known.clone());
-        }
-        let market = Market {
-            aura: &*self.aura,
-            header: &anchor.header,
-        };
-        let found = serving::serving(&market, &self.chain_id, service, key).await?;
-        // Odczyty trwały: korzeń mógł w tym czasie przekroczyć limit wieku.
-        self.reader.alive()?;
-        let mut callers = known();
-        if callers.len() < CALLERS_PER_ROOT {
-            callers.insert(service, found.clone());
-        }
-        Ok(found)
+        place(&*self.aura, &self.reader, &self.chain_id, service, key).await
     }
 
     fn expires(&self) -> Expiry {
@@ -1806,13 +1959,49 @@ impl<A: Aura, M: Mirrorboards> View for ProvenView<A, M> {
     }
 }
 
-/// Wiązania, najmy i depozyty aury z dowodem pod nagłówkiem `header`.
-struct Market<'a, A> {
-    aura: &'a A,
-    header: &'a Header,
+/// Gdzie działa usługa `service` z kluczem `key` na korzeniu `reader`, z pamięci tego korzenia albo
+/// z aury `aura`.
+async fn place<A: Aura, M: Mirrorboards>(
+    aura: &A,
+    reader: &Reader<M>,
+    chain_id: &str,
+    service: u64,
+    key: &[u8],
+) -> Result<Result<binding::Serving, Idle>, LedgerError> {
+    let anchor = &reader.anchor;
+    let known = || {
+        anchor
+            .callers
+            .lock()
+            .expect("the callers lock is not poisoned")
+    };
+    if let Some(known) = known().get(&service) {
+        return Ok(known.clone());
+    }
+    tokio::task::yield_now().await;
+    let market = Market {
+        aura,
+        header: &anchor.header,
+        desk: &reader.desk,
+    };
+    let found = serving::serving(&market, chain_id, service, key).await?;
+    // Odczyty trwały: korzeń mógł w tym czasie przekroczyć limit wieku.
+    reader.alive()?;
+    let mut callers = known();
+    if callers.len() < CALLERS_PER_ROOT {
+        callers.insert(service, found.clone());
+    }
+    Ok(found)
 }
 
-impl<A: Aura> Market<'_, A> {
+/// Wiązania, najmy i depozyty aury z dowodem pod nagłówkiem `header`.
+struct Market<'a, A, M> {
+    aura: &'a A,
+    header: &'a Header,
+    desk: &'a Desk<M>,
+}
+
+impl<A: Aura, M: Mirrorboards> Market<'_, A, M> {
     /// Wpis `key` magazynu `store`, sprawdzony i przeczytany przez `check` poza wątkami
     /// asynchronicznymi.
     async fn read<T, E>(
@@ -1827,21 +2016,25 @@ impl<A: Aura> Market<'_, A> {
         E: std::fmt::Display + Send + 'static,
     {
         let height = below(self.header)?;
+        let slot = self.desk.slot().await;
         let proven = self.aura.proven(store, key, height).await?;
         let app_hash = self.header.app_hash.clone();
-        tokio::task::spawn_blocking(move || check(&app_hash, &proven))
-            .await
-            .map_err(|_| error("the check of a proof stopped"))?
-            .map_err(|failure| {
-                tracing::warn!(%failure, what, height, "the guard cannot read an entry of aura");
-                error(format!(
-                    "the aura node gave an invalid proof of {what}: {failure}"
-                ))
-            })
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            check(&app_hash, &proven)
+        })
+        .await
+        .map_err(|_| error("the check of a proof stopped"))?
+        .map_err(|failure| {
+            tracing::warn!(%failure, what, height, "the guard cannot read an entry of aura");
+            error(format!(
+                "the aura node gave an invalid proof of {what}: {failure}"
+            ))
+        })
     }
 }
 
-impl<A: Aura> serving::Proofs for Market<'_, A> {
+impl<A: Aura, M: Mirrorboards> serving::Proofs for Market<'_, A, M> {
     type Error = LedgerError;
 
     fn height(&self) -> u64 {
@@ -1934,7 +2127,7 @@ impl AuraNode {
     /// Węzeł pod adresem gRPC `uri` z nagłówkami lekkiego klienta `latest`; łączy się przy
     /// pierwszym wpisie i po zerwaniu.
     pub fn new(uri: http::Uri, latest: Latest) -> Self {
-        let connection = Http2Connection::lazy_plaintext(uri.clone()).shared(16);
+        let connection = node_connection(uri.clone());
         let config = |limit| node_config(uri.clone(), limit);
         Self {
             chain: aura_chain_sdk::chain::Chain::new(
@@ -1983,7 +2176,7 @@ pub struct MirrorboardsNode {
 impl MirrorboardsNode {
     /// Klient węzła pod adresem gRPC `uri`; łączy się przy pierwszym pytaniu i po zerwaniu.
     pub fn new(uri: http::Uri) -> Self {
-        let connection = Http2Connection::lazy_plaintext(uri.clone()).shared(16);
+        let connection = node_connection(uri.clone());
         Self {
             chain: mirrorboards_chain_sdk::chain::Chain::new(
                 connection,
@@ -2000,6 +2193,18 @@ impl Mirrorboards for MirrorboardsNode {
             .await
             .map_err(|failure| error(format!("Mirrorboards: {failure}")))
     }
+}
+
+/// Połączenie z węzłem łańcucha pod adresem gRPC `uri`; łączy się przy pierwszym pytaniu. Okna
+/// (64 KiB na odpowiedź, 256 KiB na połączenie) ograniczają to, co węzeł wyśle, zanim ktoś to
+/// przeczyta.
+fn node_connection(uri: http::Uri) -> SharedHttp2Connection {
+    Http2Connection::builder()
+        .initial_stream_window_size(64 * 1024)
+        .initial_connection_window_size(256 * 1024)
+        .adaptive_window(false)
+        .lazy_plaintext(uri)
+        .shared(16)
 }
 
 /// Chwila w nanosekundach od epoki.

@@ -1332,23 +1332,23 @@ async fn a_node_behind_the_trusted_header_is_not_a_refusal() {
 /// odstępem odświeżeń, a następna aktualizacja idzie od frontu.
 #[tokio::test(start_paused = true)]
 async fn an_update_out_of_its_budget_goes_on_from_its_frontier_at_the_refresh() {
-    let t = Test::new(rotating(20), 3, DAYS_21);
-    // Cztery odpowiedzi `/commit` wyczerpują budżet aktualizacji.
-    t.node.pad.set(aura_guard::trust::TRUST_BUDGET / 4 - 1024);
+    let t = Test::new(rotating(60), 3, DAYS_21);
+    // Największe odpowiedzi `/commit`: droga do bloku 60 nie mieści się w budżecie aktualizacji.
+    t.node.pad.set(aura_chain_sdk::comet::COMMIT_LIMIT);
     let (follower, mut latest) = t.follower(t.checkpoint(3));
     with(follower, async {
         reach(&mut latest, 3).await;
-        t.node.top.set(20);
-        t.now.set(after(20, 1));
+        t.node.top.set(60);
+        t.now.set(after(60, 1));
         t.node.forget();
-        reach(&mut latest, 20).await;
+        reach(&mut latest, 60).await;
     })
     .await;
     let tops = t
         .node
         .asked()
         .iter()
-        .filter(|path| *path == "/commit?height=20")
+        .filter(|path| *path == "/commit?height=60")
         .count();
     assert!(tops > 1, "no update ran out of its budget");
     assert!(

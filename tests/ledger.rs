@@ -9,7 +9,7 @@
 //! z węzłem trzymają wektory Go w `aura-chain-sdk`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -570,6 +570,7 @@ struct NodeState {
     entries: Mutex<HashMap<Vec<u8>, Proven>>,
     asked: Mutex<Vec<(Vec<u8>, i64)>>,
     slow: Mutex<Option<(TestClock, Duration)>>,
+    silent: AtomicBool,
 }
 
 impl FakeMirrorboards {
@@ -591,6 +592,7 @@ impl FakeMirrorboards {
             entries: Mutex::new(entries),
             asked: Mutex::new(Vec::new()),
             slow: Mutex::new(None),
+            silent: AtomicBool::new(false),
         }))
     }
 
@@ -614,6 +616,9 @@ impl Mirrorboards for FakeMirrorboards {
         self.0.asked.lock().unwrap().push((key.to_vec(), height));
         if let Some((clock, by)) = self.0.slow.lock().unwrap().as_ref() {
             clock.advance(*by);
+        }
+        if self.0.silent.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
         }
         self.0
             .entries
@@ -679,6 +684,7 @@ fn setup_with(age: Duration, serving: Serving) -> Setup {
         serving,
         ratchet(state.path()),
         REFRESH,
+        aura_guard::CHAIN_TIMEOUT,
         clock.clock(),
     ));
     Setup {
@@ -994,10 +1000,15 @@ async fn the_root_and_its_reads_live_until_the_next_refresh_and_a_view_keeps_its
     // Nazwa usługi dla bramki, następny wolny numer i tożsamość.
     assert_eq!(s.node.asked().len(), 3);
 
-    // Ten sam korzeń: odczyt z pamięci.
+    // Ten sam korzeń: póki podpis nie przeszedł, tożsamość nie zostaje w pamięci (każdy może podać
+    // dowolny numer), a po nim już tak.
     let second = s.ledger.view().await.unwrap();
     second.identity_by_number(7).await.unwrap();
-    assert_eq!(s.node.asked().len(), 3);
+    assert_eq!(s.node.asked().len(), 4);
+    second.signed();
+    let next = s.ledger.view().await.unwrap();
+    next.identity_by_number(7).await.unwrap();
+    assert_eq!(s.node.asked().len(), 4);
 
     // Po odświeżeniu: nowy korzeń z aury, a odczyty od nowa, z jego wysokości.
     s.aura.to("higher");
@@ -1011,6 +1022,38 @@ async fn the_root_and_its_reads_live_until_the_next_refresh_and_a_view_keeps_its
     let key = delegation_key(&case("delegation key not revoked"));
     first.revocation(7, &key).await.unwrap();
     assert_eq!(s.node.asked().last().unwrap().1, 9);
+}
+
+/// Nowy korzeń zaczyna z pustą pamięcią, więc strażnik sam czyta na nim ostatnich dzwoniących, których
+/// podpis przeszedł: ich następne wywołanie nie czeka na łańcuch. O innych nie pyta.
+#[tokio::test]
+async fn the_last_callers_are_read_on_a_new_root_before_they_call() {
+    let s = fetched(Duration::from_secs(5)).await;
+    let key = delegation_key(&case("delegation key not revoked"));
+    let view = s.ledger.view().await.unwrap();
+    view.identity_by_number(7).await.unwrap();
+    view.revocation(7, &key).await.unwrap();
+    let on = |height: i64| {
+        let asked = s.node.asked();
+        asked.iter().filter(|(_, at)| *at == height).count()
+    };
+
+    // Dzwoniący bez podpisu nie zostaje w pamięci, więc na nowym korzeniu nikt o niego nie pyta.
+    s.aura.to("higher");
+    s.refresh().await.unwrap();
+    let without = on(12);
+    let s = fetched(Duration::from_secs(5)).await;
+    let view = s.ledger.view().await.unwrap();
+    view.admitted(7, &key);
+    s.aura.to("higher");
+    s.refresh().await.unwrap();
+    let asked = s.node.asked();
+    let warmed = asked.iter().filter(|(_, at)| *at == 12).count();
+    assert_eq!(
+        warmed,
+        without + 3,
+        "the next number, the identity and its revocation"
+    );
 }
 
 /// Odświeżanie, które nie przechodzi, zostawia ostatni korzeń, a ten żyje do swojego końca.
@@ -1062,6 +1105,7 @@ async fn the_guard_clock_before_the_secrets_is_the_wall_clock() {
             serving(ABSENT),
             ratchet(state.path()),
             REFRESH,
+            aura_guard::CHAIN_TIMEOUT,
             GuardClock::new().as_clock(),
         );
         refused(ledger.refresh_now().await, part);
@@ -1081,6 +1125,34 @@ async fn a_number_not_on_the_chain_costs_one_read_per_root() {
         s.node.asked(),
         vec![(name_key(ABSENT), 9), (numbers_key(), 9)]
     );
+}
+
+/// Odczyt, na który węzeł nie odpowiada, kończy się dla wszystkich, którzy na niego czekają, po czasie od
+/// pierwszego: kto dołącza, nie przedłuża go, a następne pytanie idzie do węzła od nowa.
+#[tokio::test(start_paused = true)]
+async fn a_read_the_node_never_answers_ends_for_everyone_who_joined_it() {
+    let s = fetched(Duration::from_secs(5)).await;
+    let before = s.node.asked().len();
+    s.node.0.silent.store(true, Ordering::SeqCst);
+    let view = s.ledger.view().await.unwrap();
+    let read = async |after: Duration| {
+        tokio::time::sleep(after).await;
+        let ended = view.identity_by_number(7).await;
+        (ended, tokio::time::Instant::now())
+    };
+    let started = tokio::time::Instant::now();
+    let half = aura_guard::CHAIN_TIMEOUT / 2;
+    let both = tokio::join!(read(Duration::ZERO), read(half));
+    for (ended, at) in <[_; 2]>::from(both) {
+        refused(ended, "no answer within");
+        assert!(at - started < aura_guard::CHAIN_TIMEOUT + half / 2);
+    }
+    assert_eq!(s.node.asked().len(), before + 1);
+
+    // Drugie pytanie: najpierw następny wolny numer jeszcze raz, potem sama tożsamość.
+    s.node.0.silent.store(false, Ordering::SeqCst);
+    assert!(view.identity_by_number(7).await.unwrap().is_some());
+    assert_eq!(s.node.asked().len(), before + 3);
 }
 
 /// Odczyt, który trwał, aż nagłówek przekroczył limit wieku, nie daje wyniku (przegląd K12, N2),
@@ -1131,6 +1203,7 @@ async fn the_root_is_kept_fresh_in_the_background() {
         serving(ABSENT),
         ratchet(state.path()),
         Duration::from_millis(20),
+        aura_guard::CHAIN_TIMEOUT,
         clock.clock(),
     ));
     // Limit pobrania z zapasem na obciążony serwer testów: przy 50 ms pobrania (z zapisem zapadki)
@@ -1357,6 +1430,7 @@ async fn the_ratchet_holds_across_a_restart() {
             serving(ECHO),
             ratchet(dir.path()),
             REFRESH,
+            aura_guard::CHAIN_TIMEOUT,
             clock.clock(),
         )
     };
@@ -1727,6 +1801,7 @@ async fn the_binding_ratchet_holds_across_a_restart() {
         serving(ECHO),
         ratchet(dir.path()),
         REFRESH,
+        aura_guard::CHAIN_TIMEOUT,
         clock.clock(),
     );
     restarted.refresh_now().await.unwrap();
@@ -2017,6 +2092,7 @@ async fn a_header_above_the_floor_refreshes_at_once() {
         serving(ABSENT),
         ratchet(dir.path()),
         hour,
+        aura_guard::CHAIN_TIMEOUT,
         clock.clock(),
     ));
     let (current, higher) = (
@@ -2610,6 +2686,25 @@ async fn a_calling_service_runs_only_while_its_lease_goes_on_and_pays() {
     for store in [market::MARKET_STORE, market::ESCROW_STORE] {
         s.aura.corrupt(Some(store));
         view.serving(7, &echo_key()).await.unwrap_err();
+    }
+}
+
+/// Miejsce usługi, która ostatnio dzwoniła, strażnik czyta na nowym korzeniu sam, a innej dopiero, gdy
+/// zadzwoni.
+#[tokio::test]
+async fn the_place_of_a_recent_service_is_read_before_it_calls() {
+    for recent in [true, false] {
+        let s = shared();
+        s.refresh().await.unwrap();
+        if recent {
+            let view = s.ledger.view().await.unwrap();
+            view.admitted(7, b"a key");
+        }
+        s.refresh().await.unwrap();
+        let view = s.ledger.view().await.unwrap();
+        let asked = s.aura.asked().len();
+        let _ = view.serving(7, &echo_key()).await.unwrap();
+        assert_eq!(s.aura.asked().len() == asked, recent);
     }
 }
 

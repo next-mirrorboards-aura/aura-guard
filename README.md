@@ -139,7 +139,7 @@ z ostrzeżeniem. Pod tagiem (format v4) leży, czyj to stan: instalacja, usługa
 (`AURA_CELL_LEASE`) albo miejsce wspólnej usługi (`AURA_SHARED_PLACE`); stan strażnika innej usługi
 albo innego miejsca z tym samym kluczem strażnik
 pomija z błędem i wchodzi od punktu. Zapis jest atomowy, co 64 bloki i przy każdej zmianie zbioru walidatorów;
-błąd zapisu i stan dłuższy, niż strażnik by otworzył (limit liczony z 10 000 walidatorów), to
+błąd zapisu i stan dłuższy, niż strażnik by otworzył (limit liczony z 1000 walidatorów), to
 tylko ostrzeżenie. Zapisany stan starszy niż połowa okresu zaufania daje ostrzeżenie: restart po
 końcu okresu potrzebuje nowego punktu. Katalog stanu musi być trwały (nie `emptyDir`), inaczej
 restart nie ma z czego wstać i gubi zapadkę.
@@ -343,7 +343,7 @@ z pakietu to wysokość stanu, czyli nagłówek − 1):
    do końca życia procesu; każde inne wiązanie to stan **bez wiązania** (`Unbound`, z licznikiem
    wiązania, które strażnik widzi). Bez wiązania strażnik odmawia wywołań `unbound`
    (`failed_precondition`, z licznikiem w nagłówku `aura-binding-sequence`, 0 bez wiązania;
-   wywołanie się nie wykonało), widok odpowiada z licznikiem wiązania 0, sonda zdrowia nie jest gotowa, a dostawa
+   wywołanie się nie wykonało), widok odpowiada z licznikiem wiązania 0, a dostawa
    dostaje `KeyHeld` bez dowodu trzymania klucza. Proces, klucz stanu, pamięć nonce, token i jego
    plik zostają; wiązanie z tym strażnikiem wraca do obsługi. Migawka bez życia nie zmienia stanu
    (odmawia ledger). Przy pierwszej obsłudze strażnik losuje 32-bajtowy token, zapisuje go
@@ -372,13 +372,12 @@ komórki, nie do dzwoniących; w `Unbound` także powód dla komórki jest ogól
 Nawet w `Serving` wywołanie, którego migawka nie ma wiązania z jego instancją, dostaje `unbound`
 (wiązanie gdzie indziej) albo `other_guard` (nowsze wiązanie z tym strażnikiem), zanim stan
 nadąży za migawką.
-`life::start` oddaje też stan (`Started::stage`, dla komórki) i gotowość (`Started::serving`:
-`true` tylko w `Serving`), za którą idzie sonda zdrowia.
+`life::start` oddaje też stan (`Started::stage`, dla komórki).
 
 ## Widok strażnika
 
 Pod swoim adresem strażnik odpowiada sam na `aura.guard.v1.Guard/View` (`aura-chain-sdk`), w każdym
-protokole, bez podpisu i bez przydziałów: chain-id aury i Mirrorboards, wysokość stanu aury, z którego
+protokole, bez podpisu, bez przydziałów i bez czytania ciała (pytanie jest puste): chain-id aury i Mirrorboards, wysokość stanu aury, z którego
 ma bieżący korzeń, wysokość stanu Mirrorboards, który tym korzeniem czyta, i czas nagłówka tego
 korzenia. To jawne wysokości bez treści stanu, z pamięci strażnika: pytanie nie idzie do węzłów.
 Od K18.7 (§3) widok podaje też usługę (numer tożsamości z wpisu o nazwie z koperty, przeczytany
@@ -423,6 +422,9 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    wiązania z instancją wywołania `unbound` albo `other_guard`, także bez pytania łańcucha.
 5. Delegacja (FW-103): numer tożsamości z delegacji służy tylko do pytania łańcucha Mirrorboards.
    Wszystkie pytania łańcucha jednego wywołania idą przez jeden widok kopii (jedna wysokość).
+   Odpowiedź, której widok nie ma w pamięci, wymaga miejsca na czekanie, a bez niego odmowa jest od
+   razu (`calls_exhausted`): 16 miejsc wspólnych przed podpisem, 32 po nim, w tym 4 na tożsamość
+   (`src/waiting.rs`). Odczyty sprzed podpisu zostają w pamięci dopiero, gdy podpis przejdzie.
    Strażnik sprawdza podpis i treść delegacji kluczem tożsamości z łańcucha, zaraz potem podpis
    wywołania kluczem z delegacji, dopiero wtedy pyta o odwołanie; po nim, na świeżym zegarze,
    jeszcze okres delegacji i okno wywołania. Każde pytanie łańcucha ma limit czasu
@@ -447,9 +449,10 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    strażnika nie może być większy niż limit strumieni usługi na połączeniu strażnika
    (`KOREA_SERVER_MAX_STREAMS` usługi): strażnik ma do niej jedno połączenie HTTP/2.
 8. Ciało: przed czytaniem strażnik rezerwuje jego bajty, tyle, ile zapowiada `Content-Length`,
-   a bez niego `MAX_BODY_BYTES`, czyli jedną wiadomość w kopercie (1 MiB + 5 B; większy
-   `Content-Length` to od razu `body_too_large`). Rezerwacja
-   mieści się w przydziale tożsamości (8 MiB) i w limicie strażnika (32 MiB); bez miejsca
+   a bez niego po 64 KiB w miarę, jak przychodzi, najwyżej `MAX_BODY_BYTES`, czyli jedną wiadomość
+   w kopercie (1 MiB + 5 B; większy `Content-Length` to od razu `body_too_large`). Rezerwacja
+   mieści się w przydziale tożsamości i w limicie strażnika, które wynikają z jego pamięci
+   ([Pamięć](#pamięć)); bez miejsca
    `bodies_exhausted`, więc jedna tożsamość z wolnymi ciałami nie blokuje innych. Bajty wracają,
    gdy usługa weźmie ciało, a nie dopiero z jej odpowiedzią. Ciało ma najwyżej zarezerwowane
    bajty i dochodzi w czasie `AURA_GUARD_BODY_TIMEOUT`, w buforze;
@@ -458,7 +461,8 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    kończy się w kopercie, to `body_unreadable`. Jego SHA-256 musi się zgadzać z podpisem, a okno
    podpisu i okres delegacji nie mogą się skończyć, zanim ciało dojdzie.
 9. Pamięć nonce: numer tożsamości i nonce raz w oknie (włącznie z jego końcem). Każda tożsamość
-   ma przydział 4096 żywych wpisów; pełny odmawia tylko jej, nie zapomina. Wpisy po terminie
+   ma przydział żywych wpisów, a strażnik ich limit ([Pamięć](#pamięć)); pełny odmawia, nie
+   zapomina. Wpisy po terminie
    wypadają z kolejki wygasania przy kolejnych zapisach, bez przeglądania całej pamięci.
    Restart zapomina wszystko.
 10. Przekazanie przez h2c, z odpowiedzią usługi (nagłówkami) w limicie czasu. Strumień (Connect
@@ -525,8 +529,9 @@ rozpakowywania. Większe dane idą przez XS3 (AF-Q143).
   service”.
 - Strumień nie ma łącznego limitu bajtów. Bajty idą przez strażnika z backpressure: strażnik
   trzyma najwyżej 4 bajty nagłówka koperty, a z odpowiedzi, której dzwoniący nie odbiera,
-  najwyżej jedno okno strumienia HTTP/2 do usługi (`SERVICE_STREAM_WINDOW`, 256 KiB). Okno
-  połączenia z usługą to `max_calls` takich okien (domyślnie 32 MiB), więc odpowiedzi, których
+  najwyżej jedno okno strumienia HTTP/2 do usługi (`SERVICE_STREAM_WINDOW`, 32 KiB) i jedną ramkę,
+  bo następną bierze dopiero, gdy poprzednia wyszła do gniazda (`src/paced.rs`). Okno
+  połączenia z usługą to `max_calls` takich okien (domyślnie 4 MiB), więc odpowiedzi, których
   nikt nie czyta, nie zatrzymują odpowiedzi innych wywołań. Gwarancja wynika z tej arytmetyki
   okien (test `the_connection_window_holds_the_stream_windows_of_all_calls`) i z tego, że
   strażnik naprawdę ogłasza te okna usłudze: test `the_guard_opens_the_service_connection_with_its_windows`
@@ -616,7 +621,7 @@ poprawka: jedna wartość ma jeden skrót konfiguracji. Test
 | `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
 | `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia: Connect, gRPC i gRPC-Web (nagłówki odpowiedzi usługi); domyślnie `10s` |
 | `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na wywołanie Connect bez strumienia, czyli całą akcję; domyślnie `5m` |
-| `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, od 1 do `MOST_CALLS` z SDK (8191, okna HTTP/2 wszystkich wywołań mieszczą się w jednym połączeniu z usługą), nie większy niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `DEFAULT_MAX_CALLS` z SDK (128) |
+| `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, od 1 do `MOST_CALLS` z SDK (8191), nie większy niż pozwala pamięć strażnika ([Pamięć](#pamięć)) ani niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `DEFAULT_MAX_CALLS` z SDK (128) |
 | `AURA_GUARD_CALLS_PER_IDENTITY` | przydział wywołań w locie jednej tożsamości, nie większy niż `AURA_GUARD_MAX_CALLS`; domyślnie `DEFAULT_CALLS_PER_IDENTITY` z SDK (32) |
 
 Każdy czas koperty (`*_TIMEOUT`, `AURA_GUARD_ROOT_REFRESH`) ma najwyżej dobę i jest zapisany
@@ -626,15 +631,36 @@ wyszedłby poza zegar monotoniczny, to błąd aktualizacji lekkiego klienta, nie
 Najem komórki strażnik czyta z `AURA_CELL_LEASE` (`owner/dseq/gseq/oseq/provider`), a usługę
 manifestu z `AURA_CELL_MANIFEST_SERVICE` (wymagana, bez wartości domyślnej), tych samych zmiennych
 co komórka; skrót konfiguracji ich nie obejmuje (najem wiąże raport i pakiet, a obie wartości
-wiązanie usługi na łańcuchu). Skrót
+wiązanie usługi na łańcuchu). Limit pamięci swojego kontenera czyta z `AURA_CELL_GUARD_MEMORY`
+([Pamięć](#pamięć)). Skrót
 konfiguracji (`Config::config_hash`) liczy strażnik z podanych zmiennych swoich kopert, z wartościami
 bez przycinania, tak jak nadawca z koperty w SDL. Wartość spoza UTF-8 zatrzymuje strażnika tylko
 w zmiennej z jego przedrostkiem; pozostałych zmiennych procesu nie czyta.
 
-Sondę zdrowia `grpc.health.v1.Health` strażnik obsługuje bez podpisu od startu; mówi `SERVING`
-tylko w stanie `Serving`, a od zamykania `NOT_SERVING` (`korea::server::Server::ready_when`).
+Port strażnika przyjmuje tylko HTTP/2 (h2c): połączenie HTTP/1.1 kończy się od razu, z wpisem
+w dzienniku. Sondy zdrowia na nim nie ma; gotowość komórki podaje `aura-cell` na swoim porcie sondy.
 
 Strażnika usługi na najmie uruchamia `aura-cell` w komórce (S4), także na localnecie.
+
+### Pamięć
+
+Strażnik wie, ile pamięci ma jego kontener, i z tego liczy, ile trzyma naraz (`src/memory.rs`):
+połączenia, bajty ciał i nonce. Gdy miejsca nie ma, odmawia, zanim pamięci zabraknie. Limit podaje
+w bajtach ten, kto uruchamia kontener: `AURA_CELL_GUARD_MEMORY` w komórce, `AURA_SHARED_MEMORY`
+we wspólnej usłudze. Brak wartości, mniej niż 64 MiB albo więcej wywołań w locie, niż ta pamięć
+uniesie, to odmowa startu. Skrót konfiguracji limitu nie obejmuje: żadne sprawdzenie od niego nie
+zależy.
+
+| Pamięć | Ciała 1 MiB naraz | Ciała 1 MiB naraz jednej tożsamości |
+|---|---|---|
+| 64 MiB | 6 | 2 |
+| 128 MiB | 20 | 5 |
+| 256 MiB | 47 | 11 |
+
+Nagłówki żądania mają najwyżej 4 KiB (nazwy, wartości i 32 bajty na pole); większe dostają 431.
+Brama przed strażnikiem może przepuścić najwyżej 8 KiB nazw i wartości w 100 polach
+(`GATEWAY_HEADERS`, `GATEWAY_FIELDS`): powyżej biblioteka HTTP/2 kończy całe połączenie zamiast
+jednego żądania, a za bramą to połączenie dzielą wszyscy.
 
 ### Wspólna usługa
 
@@ -660,6 +686,7 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
 | `AURA_SHARED_ADDRESS` | adres `host:port`, pod którym łączą się dzwoniący |
 | `AURA_SHARED_SEALING_KEY` | klucz pieczętowania z wiązania usługi kluczy, 64 małe cyfry szesnastkowe; inna usługa go nie podaje |
 | `AURA_SHARED_STATE_KEY_FILE` | plik klucza stanu: 32 bajty, zwykły plik użytkownika strażnika, bez praw dla innych |
+| `AURA_SHARED_MEMORY` | limit pamięci kontenera strażnika w bajtach ([Pamięć](#pamięć)) |
 | `AURA_SHARED_LEDGER_SOCKET` | ścieżka gniazda odczytu aury, w katalogu 0700 użytkownika strażnika |
 
 ## Układ
@@ -670,6 +697,11 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
 - `src/local.rs`: gniazdo odczytu aury (`Resources`, `Locate`) na migawkach z `src/ledger.rs`.
 - `src/clock.rs`: zegar strażnika z dolną granicą od przyjęcia sekretów.
 - `src/config.rs`: koperty strażnika, punkt kontrolny, limity i odmowa nieznanych zmiennych.
+- `src/memory.rs`: granice strażnika z limitu pamięci jego kontenera.
+- `src/waiting.rs`: miejsca na czekanie na łańcuch.
+- `src/reads.rs`: odczyty łańcucha w pamięci, wspólne odczyty w toku i ostatni dzwoniący, których
+  strażnik czyta na nowym korzeniu, zanim zadzwonią.
+- `src/paced.rs`: odpowiedź ramka po ramce.
 - `src/quota.rs`: przydziały w locie (wywołania i bajty ciał) na tożsamość i dla strażnika.
 - `src/check.rs`: sprawdzenie wywołania.
 - `src/caller.rs`: klucz dzwoniącego i reguły rodzaju delegacji, te same przy wejściu wywołania i przy
