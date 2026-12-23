@@ -43,10 +43,16 @@ Sam strażnik sprawdza też:
   strażnika pochodzą z jednego korzenia, który żyje także po sprawdzeniu dowodu i po przyjściu
   ciała (korzeń, który przekroczył limit wieku w czasie wywołania, to `chain_unavailable`);
 - wysokość nagłówka aury nie cofa się, a korzeń tego samego klienta też nie; nowy klient
-  (po odpięciu i przypięciu) zaczyna od swojej.
+  (po odpięciu i przypięciu) zaczyna od swojej;
+- stan aury migawki (nagłówek − 1) jest co najmniej na progu: najwyższej wysokości stanu
+  z dostaw sekretów dla tego strażnika (FW-309, `ledger::Floor`); próg tylko rośnie, a widok
+  poniżej niego odmawia (`chain_unavailable`). Odpowiedzi w locie próg nie zamyka.
 
 Korzeń pobiera tylko zadanie w tle, co `AURA_GUARD_ROOT_REFRESH` (domyślnie 3 s, odstęp updatera
 kopii; odstęp na zegarze monotonicznym, każde pobranie najwyżej `AURA_GUARD_CHAIN_TIMEOUT`).
+Nagłówek lekkiego klienta wyższy niż próg, gdy ostatnia migawka nie żyje albo jest poniżej
+progu, budzi pobranie od razu; odstęp liczy się wtedy od nowa, a nagłówki w czasie pobrania dają
+jedno następne pobranie.
 Wywołania nigdy go nie pobierają, więc koszt aury nie zależy od dzwoniących: biorą ostatni
 korzeń, dopóki nie minie `czas nagłówka + max_age_seconds` (wcześniejszego z nagłówków aury
 i Mirrorboards) według zegara strażnika. Odczyty sprawdzone na korzeniu żyją razem z nim
@@ -275,7 +281,8 @@ sprawdza lekki klient.
 ## Życie strażnika
 
 Strażnik (`life::start`, `life::live`) obsługuje wywołania dopiero wtedy, gdy ma klucz stanu
-i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
+i ma migawkę ze stanu aury na wysokości, którą wymaga pakiet (plan K17 S3, FW-309; wysokość
+z pakietu to wysokość stanu, czyli nagłówek − 1):
 
 1. **Czeka na sekrety** (`AwaitingSecrets`). Pakiet otwiera w komórce `serve` swoim kluczem HPKE
    (`open_in_cell`), wyjmuje z niego klucz stanu (`Delivered::into_state_key`: jeden sekret
@@ -289,7 +296,7 @@ i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
    odmowa dostawy (FW-309, `CLOCK_LAG`: nadawca podpisuje dokładną chwilę, a zegar komórki może
    trochę odstawać). Strażnik czeka wtedy dalej.
 2. **Przyjmuje** jeden klucz na życie procesu: każda następna dostawa dostaje w obsłudze odpowiedź
-   „już mam klucz”, a przed nią odmowę `KeyHeld` ze stanem, np. „czekam na wysokość 5, zaufana 4”
+   „już mam klucz”, a przed nią odmowę `KeyHeld` ze stanem, np. „stan aury 4 poniżej wysokości 5”
    (pomyłka w wysokości nie wisi jako sukces; nowy klucz to nowy proces). Przyjęcie i „już mam
    klucz” niosą dowód trzymania klucza: HMAC-SHA256(klucz stanu, `aura-cell/v1/held` ‖ klucz HPKE
    dostawy), który nadawca sprawdza swoim kluczem stanu (`aura_chain_sdk::secrets::verify_held`);
@@ -302,8 +309,12 @@ i ufa aurze na wysokości, którą wymaga pakiet (plan K17 S3, FW-309):
    potwierdził nadawca. Pakiet jest pod klucz HPKE nowej komórki, więc jego czas jest nie
    wcześniejszy niż jej start, a zatem niż koniec poprzedniego procesu.
 3. **Wstaje** (`Starting`): lekki klient biegnie z kluczem, ledger odświeża korzeń, a strażnik
-   czeka, aż zaufany nagłówek aury ma co najmniej najmniejszą wysokość z pakietu, a potem na
-   pierwszą żywą migawkę. Najem, usługę i skrót konfiguracji wiąże pakiet: `serve` otwiera go
+   czeka na pierwszą żywą migawkę ze stanu aury co najmniej na najmniejszej wysokości z pakietu;
+   migawka poniżej niej to dalej `Starting` z wysokością w powodzie, jakie by nie było jej
+   wiązanie. Każda następna dostawa dla tego strażnika (także odpowiedziana „już mam klucz”)
+   podnosi próg do swojej wysokości; w obsłudze stan zostaje, a nowe wywołania poniżej progu
+   odmawia ledger. Dostawa dla innego adresata albo z przyszłości dostaje tę samą odmowę co
+   pierwsza i progu nie rusza. Najem, usługę i skrót konfiguracji wiąże pakiet: `serve` otwiera go
    odbiorcą z danych tego strażnika.
 4. **Obsługuje** (`Serving`) za wiązaniem usługi z tym najmem z każdej migawki (FW-316, K18.6),
    do końca życia procesu; każde inne wiązanie to stan **bez wiązania** (`Unbound`, z licznikiem

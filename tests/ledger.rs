@@ -23,11 +23,11 @@ use aura_guard::clock::{Clock, GuardClock};
 use aura_guard::gate::{Bound, GateState, Unready};
 use aura_guard::ledger::{
     Aura, AuraNode, Expiry, Ledger, LedgerError, MAX_CLOCK_DRIFT, Mirrorboards, ProvenLedger,
-    Serving, Standing, View,
+    Serving, Stale, Standing, View,
 };
 use aura_guard::ratchet::Ratchet;
 use aura_guard::state::StateDir;
-use aura_guard::trust::Header;
+use aura_guard::trust::{Header, Latest};
 use buffa::Message as _;
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{REVOCATIONS_PREFIX, identity_key, name_key, numbers_key};
@@ -35,6 +35,7 @@ use mirrorboards_chain_sdk::proof::Op;
 use mirrorboards_chain_sdk::proof::Proven;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
 use serde::Deserialize;
+use tokio::sync::watch;
 
 const CHAIN_ID: &str = "mirrorboards-test";
 /// Usługa strażnika w testach bramki: tożsamość 7 wektorów (przestrzeń 5).
@@ -263,6 +264,10 @@ struct AuraState {
     contents: AtomicUsize,
     /// Magazyn, którego wpisy bramki węzeł daje ze zmienioną wartością.
     corrupt: Mutex<Option<String>>,
+    /// Nagłówki lekkiego klienta, które budzą odświeżenie; bez nich żaden.
+    latest: watch::Sender<Result<Header, String>>,
+    /// Czy pytanie o nagłówek czeka, aż test je puści.
+    hold: watch::Sender<bool>,
 }
 
 impl FakeAura {
@@ -280,7 +285,24 @@ impl FakeAura {
             delay: Mutex::new(Duration::ZERO),
             contents: AtomicUsize::new(0),
             corrupt: Mutex::new(None),
+            latest: watch::Sender::new(Err("no trusted aura header yet".to_owned())),
+            hold: watch::Sender::new(false),
         }))
+    }
+
+    /// Lekki klient ufa nagłówkowi wysokości `height`.
+    fn trust(&self, height: u64) {
+        let _previous = self.0.latest.send_replace(Ok(Header {
+            chain_id: INSTALLATION.to_owned(),
+            height,
+            time: i128::from(self.0.time.load(Ordering::SeqCst)),
+            app_hash: Vec::new(),
+        }));
+    }
+
+    /// Pytania o nagłówek czekają (`true`), aż test je puści (`false`); liczą się od razu.
+    fn hold(&self, held: bool) {
+        self.0.hold.send_replace(held);
     }
 
     /// Aura przechodzi do stanu `name`.
@@ -359,6 +381,8 @@ impl FakeAura {
 impl Aura for FakeAura {
     async fn header(&self) -> Result<Header, LedgerError> {
         self.0.headers.fetch_add(1, Ordering::SeqCst);
+        let mut hold = self.0.hold.subscribe();
+        drop(hold.wait_for(|held| !*held).await);
         let delay = *self.0.delay.lock().unwrap();
         tokio::time::sleep(delay).await;
         let (state, stores) = self.stores();
@@ -379,6 +403,10 @@ impl Aura for FakeAura {
                 .clone()
                 .unwrap_or_else(|| stores.root()),
         })
+    }
+
+    fn latest(&self) -> Latest {
+        self.0.latest.subscribe()
     }
 
     async fn proven(&self, store: &str, key: &[u8], height: i64) -> Result<Proven, LedgerError> {
@@ -1714,4 +1742,206 @@ async fn the_standing_tells_the_binding_of_its_snapshot() {
     s.aura.bind(None);
     s.refresh().await.unwrap();
     assert_eq!(s.ledger.standing().unwrap().ours, None);
+}
+
+/// Próg stanu (FW-309) dotyczy stanu pod nagłówkiem, nie nagłówka: migawka z nagłówka L dowodzi
+/// stanu L−1, więc próg L jej nie wpuszcza, a próg L−1 tak. Widok i stan strażnika poniżej progu
+/// odmawiają, a migawka mówi, z jakiego stanu jest. Próg tylko rośnie.
+#[tokio::test]
+async fn the_floor_admits_the_state_under_the_header_not_the_header() {
+    let s = setup(Duration::from_secs(5));
+    let current = u64::try_from(state("current").height).unwrap();
+    let floor = s.ledger.floor();
+    floor.raise(current);
+    s.refresh().await.unwrap();
+    // Nagłówek current + 1 (stan current) przy progu current: wpuszcza.
+    assert_eq!(s.aura.asked()[0].2, i64::try_from(current).unwrap());
+    assert_eq!(s.ledger.view().await.unwrap().height(), HEIGHT);
+    assert_eq!(s.ledger.standing().unwrap().aura_height, current);
+    let published = s.ledger.published().borrow().clone().unwrap();
+    assert_eq!(published.state_height, current);
+    assert_eq!(published.live(current), Ok(()));
+
+    // Próg równy nagłówkowi (current + 1): ta sama migawka odmawia.
+    floor.raise(current + 1);
+    let below = format!(
+        "the aura state at height {current} is below the height {} the secrets require",
+        current + 1
+    );
+    refused(s.ledger.view().await, &below);
+    refused(s.ledger.standing(), &below);
+    assert_eq!(
+        published.live(current + 1),
+        Err(Stale::Below {
+            state: current,
+            floor: current + 1
+        })
+    );
+
+    // Niższy próg go nie obniża.
+    floor.raise(current);
+    assert_eq!(floor.height(), current + 1);
+    refused(s.ledger.view().await, &below);
+
+    // Stan na progu: wpuszcza.
+    s.aura.to("higher");
+    assert_eq!(state("higher").height, state("current").height + 1);
+    s.refresh().await.unwrap();
+    assert_eq!(s.ledger.standing().unwrap().aura_height, current + 1);
+    s.ledger.view().await.unwrap();
+
+    // Najwyższy próg typu: odmowa bez przepełnienia.
+    floor.raise(u64::MAX);
+    refused(
+        s.ledger.view().await,
+        &format!("below the height {} the secrets require", u64::MAX),
+    );
+    refused(s.ledger.standing(), "below the height");
+}
+
+/// Odświeżenie, którego zapadki nie da się zapisać, publikuje to, co zamyka (cała migawka albo
+/// migawka z wiązaniem pokazanej), ze stanem aury swojego pobrania: poniżej progu ta migawka nie
+/// żyje dla strażnika, a widok odmawia (FW-309).
+#[tokio::test]
+async fn a_closing_snapshot_without_the_ratchet_keeps_the_height_of_its_state() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.bind(Some(ours(5)));
+    s.aura.to("pinned");
+    s.refresh().await.unwrap();
+    let mut published = s.ledger.published();
+    published.borrow_and_update();
+
+    let permissions = |mode: u32| {
+        std::fs::set_permissions(s.state.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    permissions(0o500);
+    let floor = 100;
+    s.ledger.floor().raise(floor);
+    let unpinned = u64::try_from(state("unpinned").height).unwrap();
+    assert!(unpinned < floor);
+
+    // Nowe wiązanie z bramką niegotową: wchodzi z wiązaniem pokazanej migawki.
+    s.aura.bind(Some(ours(7)));
+    s.aura.to("unpinned");
+    refused(s.refresh().await, "the ratchet");
+    assert!(published.has_changed().unwrap());
+    let without = published.borrow_and_update().clone().unwrap();
+    assert_eq!(without.gate.bound(), Bound::Ours { sequence: 5 });
+    assert_eq!(without.state_height, unpinned);
+    assert_eq!(
+        without.live(floor),
+        Err(Stale::Below {
+            state: unpinned,
+            floor
+        })
+    );
+    refused(s.ledger.view().await, "below the height 100");
+
+    // To samo wiązanie z bramką niegotową: cała migawka.
+    s.aura.bind(Some(ours(5)));
+    refused(s.refresh().await, "the ratchet");
+    assert!(published.has_changed().unwrap());
+    let whole = published.borrow_and_update().clone().unwrap();
+    // Zapadka w pamięci zna już licznik 7.
+    assert_eq!(whole.gate.bound(), Bound::Older { sequence: 5 });
+    assert_eq!(whole.state_height, unpinned);
+    assert!(matches!(whole.live(floor), Err(Stale::Below { .. })));
+    refused(s.ledger.view().await, "below the height 100");
+    permissions(0o700);
+}
+
+/// Czeka, aż `what`, oddając wątek runtime'u: zatrzymany czas testu nie rusza się sam, dopóki
+/// test nie czeka bezczynnie.
+async fn settle(what: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !what() {
+        assert!(std::time::Instant::now() < deadline, "it did not settle");
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Oddaje wątek runtime'u kilka razy: zadania obudzone zdarzeniem biegną.
+async fn spin() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Nagłówek lekkiego klienta, który dowodzi stanu na progu, gdy ostatnia migawka jest poniżej
+/// progu, pobiera korzeń od razu, a nie po odstępie (FW-309); nagłówek na samym progu nie.
+/// Nagłówki w czasie pobrania dają jedno następne pobranie, a odstęp liczy się od pobrania
+/// zdarzeniem.
+#[tokio::test(start_paused = true)]
+async fn a_header_above_the_floor_refreshes_at_once() {
+    let clock = TestClock::at(ROOT_TIME + 5 * SECOND);
+    let aura = FakeAura::new(clock.now() - SECOND);
+    let dir = tempfile::tempdir().unwrap();
+    let hour = Duration::from_secs(3600);
+    let ledger = Arc::new(ProvenLedger::new(
+        aura.clone(),
+        FakeMirrorboards::new(),
+        serving(ABSENT),
+        ratchet(dir.path()),
+        hour,
+        clock.clock(),
+    ));
+    let (current, higher) = (
+        u64::try_from(state("current").height).unwrap(),
+        u64::try_from(state("higher").height).unwrap(),
+    );
+    ledger.floor().raise(higher);
+    let published = ledger.published();
+    let state_height = || published.borrow().as_ref().map(|shown| shown.state_height);
+    let task = tokio::spawn(Arc::clone(&ledger).keep_fresh(Duration::from_secs(60)));
+
+    // Pierwsze pobranie od razu: stan poniżej progu.
+    settle(|| state_height() == Some(current)).await;
+    assert_eq!(aura.headers(), 1);
+    refused(ledger.view().await, "below the height");
+
+    // Nagłówek na progu dowodzi stanu pod progiem: nie budzi.
+    aura.trust(higher);
+    spin().await;
+    assert_eq!(aura.headers(), 1);
+
+    // Po pół odstępu nagłówek nad progiem: pobranie od razu. Nagłówki w jego czasie (i nowy
+    // próg, który już jest) dają jedno następne.
+    tokio::time::advance(hour / 2).await;
+    aura.to("higher");
+    aura.hold(true);
+    aura.trust(higher + 1);
+    settle(|| aura.headers() == 2).await;
+    for height in higher + 2..higher + 6 {
+        aura.trust(height);
+        spin().await;
+    }
+    ledger.floor().raise(higher);
+    spin().await;
+    assert_eq!(aura.headers(), 2);
+    aura.hold(false);
+    settle(|| aura.headers() == 3).await;
+    settle(|| state_height() == Some(higher)).await;
+    spin().await;
+    ledger.view().await.unwrap();
+    assert_eq!(aura.headers(), 3);
+
+    // Odstęp od pobrania zdarzeniem: tik z początku (po godzinie) nie przychodzi, przychodzi
+    // godzina po zdarzeniu.
+    tokio::time::advance(hour / 2 + Duration::from_secs(1)).await;
+    spin().await;
+    assert_eq!(aura.headers(), 3);
+    tokio::time::advance(hour / 2).await;
+    settle(|| aura.headers() == 4).await;
+    settle(|| state_height() == Some(higher)).await;
+
+    // Najwyższy próg i najwyższy nagłówek typu: nagłówek nie dowodzi stanu na progu, bez
+    // przepełnienia i bez pobrania.
+    ledger.floor().raise(u64::MAX);
+    aura.trust(u64::MAX);
+    spin().await;
+    assert_eq!(aura.headers(), 4);
+    assert!(!task.is_finished());
+    task.abort();
 }

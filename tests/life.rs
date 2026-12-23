@@ -21,7 +21,7 @@ use aura_chain_sdk::secrets::{
 };
 use aura_guard::clock::{Clock, GuardClock};
 use aura_guard::gate::{Bound, GateState, Unready};
-use aura_guard::ledger::Ledger as _;
+use aura_guard::ledger::{Floor, Ledger as _};
 use aura_guard::life::{
     self, Accepted, Addressee, Delivery, DeliveryRefused, Ended, Running as Life, Start,
 };
@@ -58,6 +58,10 @@ struct FakeStart {
 }
 
 impl Start for FakeStart {
+    fn floor(&self) -> Floor {
+        self.chain.floor()
+    }
+
     fn start(
         self,
         key: StateKey,
@@ -328,9 +332,9 @@ fn signed_for(instance: [u8; call::INSTANCE_LENGTH]) -> Vec<(&'static str, Strin
     ]
 }
 
-/// Przed sekretami i przed zaufaną aurą na wysokości z pakietu strażnik odmawia, nie dotykając
-/// łańcucha ani usługi; pakiet z przyszłości i pakiet bez samego klucza stanu to odmowy dostawy
-/// (FW-309). Token powstaje dopiero przy wejściu w obsługę, a echo czyta go z pliku.
+/// Przed sekretami i przed migawką ze stanu aury na wysokości z pakietu strażnik odmawia, nie
+/// dotykając łańcucha ani usługi; pakiet z przyszłości i pakiet bez samego klucza stanu to odmowy
+/// dostawy (FW-309). Token powstaje dopiero przy wejściu w obsługę, a echo czyta go z pliku.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height() {
     let mut world = World::new().await;
@@ -391,7 +395,7 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
     assert!(format!("{:?}", handed.key).contains(".."));
     // Każda następna dostawa przed obsługą: strażnik ma klucz, ale mówi, na co czeka (L1).
     let held = world
-        .deliver(delivered([1; 32], ago(5), 9))
+        .deliver(delivered([1; 32], ago(5), 5))
         .await
         .unwrap_err();
     assert!(
@@ -399,7 +403,8 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
         "{held}"
     );
 
-    let _previous = handed.latest.send_replace(Ok(header(4)));
+    world.chain.state(4);
+    let _previous = handed.latest.send_replace(Ok(header(5)));
     let Stage::Starting { reason } = world
         .until(|stage| {
             matches!(stage, Stage::Starting { reason } if reason.contains("below the height 5"))
@@ -422,7 +427,7 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
     // Powód stanu (N2) idzie do dziennika, nie do dzwoniącego.
     assert!(!message.contains("height"), "{message}");
 
-    let _previous = handed.latest.send_replace(Ok(header(5)));
+    world.chain.state(5);
     let Stage::Serving { instance, .. } = world
         .until(|stage| matches!(stage, Stage::Serving { .. }))
         .await
@@ -1037,4 +1042,198 @@ async fn a_lower_binding_of_this_guard_does_not_serve() {
 
     world.chain.bind(Bound::Ours { sequence: 5 });
     assert_eq!(served(&mut world, 5).await, instance);
+}
+
+/// Wysokość z pakietu w testach progu stanu.
+const FLOOR: u64 = 20;
+
+/// Powód stanu [`Stage::Starting`] przy migawce ze stanu aury `state` poniżej [`FLOOR`].
+fn below(state: u64) -> String {
+    format!("the aura state at height {state} is below the height {FLOOR} the secrets require")
+}
+
+/// FW-309: wysokość z pakietu to wysokość stanu aury. Migawka z wiązaniem z tym strażnikiem ze
+/// stanu o jeden niższego, choć lekki klient ufa nagłówkowi o wiele wyższemu, nie daje obsługi:
+/// strażnik wstaje z wysokością w powodzie i odmawia; migawka ze stanu na tej wysokości daje
+/// obsługę.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_guard_serves_only_from_an_aura_state_at_the_height_of_its_secrets() {
+    let mut world = World::new().await;
+    world.chain.state(FLOOR - 1);
+    assert_eq!(
+        world.deliver(delivered(KEY, ago(10), FLOOR)).await,
+        Ok(now())
+    );
+    assert_eq!(world.chain.floor().height(), FLOOR);
+    let handed = world.handed().await;
+    let _previous = handed.latest.send_replace(Ok(header(FLOOR + 5)));
+    let reason = below(FLOOR - 1);
+    world
+        .until(|stage| matches!(stage, Stage::Starting { reason: shown } if *shown == reason))
+        .await;
+    assert!(!world.token_file.exists());
+    let message = refused(
+        &say_raw(&world.guard, BODY, &signed(BODY)).await,
+        "unavailable",
+        "not_serving",
+    );
+    assert!(message.contains("is starting"), "{message}");
+
+    world.chain.state(FLOOR);
+    let instance = served(&mut world, 1).await;
+    passes(&world, instance).await;
+}
+
+/// Przed pierwszą obsługą migawka poniżej progu to [`Stage::Starting`] z wysokością, jakie by nie
+/// było jej wiązanie: wiązanie ze stanu pod progiem nie daje stanu bez wiązania. Na progu wiązanie
+/// rozstrzyga jak zawsze.
+#[tokio::test(flavor = "multi_thread")]
+async fn below_the_floor_before_serving_the_guard_starts_whatever_the_binding() {
+    for bound in [
+        Bound::Elsewhere {
+            sequence: 1,
+            what: "lease",
+        },
+        Bound::Older { sequence: 1 },
+    ] {
+        let mut world = World::new().await;
+        world.chain.state(FLOOR - 1);
+        world.chain.bind(bound);
+        assert_eq!(
+            world.deliver(delivered(KEY, ago(10), FLOOR)).await,
+            Ok(now())
+        );
+        let handed = world.handed().await;
+        let _previous = handed.latest.send_replace(Ok(header(FLOOR + 5)));
+        let reason = below(FLOOR - 1);
+        world
+            .until(|stage| matches!(stage, Stage::Starting { reason: shown } if *shown == reason))
+            .await;
+
+        world.chain.state(FLOOR);
+        world
+            .until(|stage| matches!(stage, Stage::Unbound { sequence: 1, .. }))
+            .await;
+        assert!(!world.token_file.exists());
+    }
+}
+
+/// Dostawa w obsłudze z wyższą wysokością niż stan bieżącej migawki: odpowiedź dalej „już mam
+/// klucz” z dowodem, stan zostaje [`Stage::Serving`], a próg rośnie i nowe wywołania odmawia
+/// ledger, dopóki stan aury nie dojdzie do tej wysokości (FW-309). Dostawa, której strażnik nie
+/// przyjąłby jako pierwszej, dostaje tę samą odmowę co wtedy i progu nie rusza; niższa wysokość
+/// go nie obniża.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_delivery_raises_the_floor_while_the_guard_serves() {
+    let mut world = World::new().await;
+    world.chain.state(FLOOR / 2);
+    let (_handed, instance) = world.serving(FLOOR / 2).await;
+    passes(&world, instance).await;
+
+    let other_hpke = [0x4c; 32];
+    let Ok(Accepted::AlreadyHeld { held }) = world
+        .deliver_for(delivered([1; 32], ago(5), FLOOR), other_hpke)
+        .await
+    else {
+        panic!("the guard already holds a key")
+    };
+    assert!(verify_held(&KEY, &other_hpke, &held));
+    assert_eq!(world.chain.floor().height(), FLOOR);
+    refused(
+        &say_raw(&world.guard, BODY, &signed_for(instance)).await,
+        "unavailable",
+        "chain_unavailable",
+    );
+    assert!(matches!(
+        *world.stage.borrow(),
+        Stage::Serving { instance: shown, sequence: 1, .. } if shown == instance
+    ));
+    // Pod progiem dostawa dalej dostaje „już mam klucz”.
+    assert!(matches!(
+        world.deliver(delivered(KEY, ago(5), FLOOR)).await,
+        Ok(Accepted::AlreadyHeld { .. })
+    ));
+
+    world.chain.state(FLOOR);
+    passes(&world, instance).await;
+
+    // Pakiet dla innego adresata i pakiet z przyszłości: odmowa jak przy przyjęciu, próg stoi.
+    let mut other = delivered(KEY, ago(5), FLOOR * 5);
+    other.terms.epoch = 2;
+    assert_eq!(
+        world.deliver(other).await,
+        Err(DeliveryRefused::NotForThisGuard { what: "key epoch" })
+    );
+    let later = seconds_now() + 125;
+    assert!(matches!(
+        world.deliver(delivered(KEY, later, FLOOR * 5)).await,
+        Err(DeliveryRefused::IssuedLater { issued_at, .. }) if issued_at == later
+    ));
+    assert_eq!(world.chain.floor().height(), FLOOR);
+    passes(&world, instance).await;
+
+    // Niższa wysokość nie obniża progu.
+    assert!(matches!(
+        world.deliver(delivered(KEY, ago(5), 1)).await,
+        Ok(Accepted::AlreadyHeld { .. })
+    ));
+    assert_eq!(world.chain.floor().height(), FLOOR);
+    world.chain.state(FLOOR - 1);
+    refused(
+        &say_raw(&world.guard, BODY, &signed_for(instance)).await,
+        "unavailable",
+        "chain_unavailable",
+    );
+    assert!(matches!(
+        *world.stage.borrow(),
+        Stage::Serving { instance: shown, .. } if shown == instance
+    ));
+}
+
+/// Wysokość z pakietu ponad każdy stan aury (np. pomyłka nadawcy): pierwsza dostawa zostawia
+/// strażnika w [`Stage::Starting`] z wysokością i odmową, a taka dostawa w obsłudze podnosi próg,
+/// nowe wywołania odmawia ledger, a stan zostaje [`Stage::Serving`]. Najwyższa wysokość typu nie
+/// przepełnia niczego (FW-309).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inflated_height_holds_back_new_calls() {
+    let inflated = 1_000_000_000;
+    let mut world = World::new().await;
+    world.chain.state(100);
+    assert_eq!(
+        world.deliver(delivered(KEY, ago(10), inflated)).await,
+        Ok(now())
+    );
+    let handed = world.handed().await;
+    let _previous = handed.latest.send_replace(Ok(header(101)));
+    let reason =
+        format!("the aura state at height 100 is below the height {inflated} the secrets require");
+    world
+        .until(|stage| matches!(stage, Stage::Starting { reason: shown } if *shown == reason))
+        .await;
+    refused(
+        &say_raw(&world.guard, BODY, &signed(BODY)).await,
+        "unavailable",
+        "not_serving",
+    );
+
+    let mut world = World::new().await;
+    world.chain.state(100);
+    let (_handed, instance) = world.serving(100).await;
+    passes(&world, instance).await;
+    for inflated in [inflated, u64::MAX] {
+        assert!(matches!(
+            world.deliver(delivered(KEY, ago(5), inflated)).await,
+            Ok(Accepted::AlreadyHeld { .. })
+        ));
+        assert_eq!(world.chain.floor().height(), inflated);
+        refused(
+            &say_raw(&world.guard, BODY, &signed_for(instance)).await,
+            "unavailable",
+            "chain_unavailable",
+        );
+        assert!(matches!(
+            *world.stage.borrow(),
+            Stage::Serving { instance: shown, .. } if shown == instance
+        ));
+    }
 }

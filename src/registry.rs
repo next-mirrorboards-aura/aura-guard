@@ -413,7 +413,9 @@ fn judge(published: Option<&Published>, judged: &Judged) -> Result<(), Refusal> 
         .map_err(|denied| Refusal::new(Reason::PolicyDenied, denied.to_string()))
 }
 
-/// Żywa migawka albo [`on_stale`].
+/// Żywa migawka albo [`on_stale`]. Próg stanu aury (FW-309, [`Published::live`]) odpowiedzi
+/// w locie nie zamyka: wywołanie przeszło na migawce na progu, a próg rośnie tylko przy dostawie
+/// sekretów (nowe wywołania odmawia wtedy ledger).
 fn alive(published: Option<&Published>) -> Result<&Published, Refusal> {
     published
         .filter(|published| !published.passed())
@@ -502,6 +504,7 @@ pub(crate) mod tests {
             gate: Arc::new(Gate::new(epoch, state, bound)),
             expires: Expiry::new(now + life, now),
             clock: Arc::new(SystemTime::now),
+            state_height: 1,
         })
     }
 

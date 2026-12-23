@@ -24,12 +24,19 @@
 //! (limit instalacji z przypięcia, FW-11). Odczyty sprawdzone na korzeniu żyją razem z nim.
 //! Wysokość nagłówka aury nigdy się nie cofa, a korzeń tego samego klienta też nie.
 //!
+//! Próg stanu ([`Floor`], FW-309): najmniejsza wysokość stanu aury, którą wymagają sekrety
+//! strażnika. Migawka żyje, gdy nie minął jej koniec życia i jej stan (nagłówek − 1,
+//! [`Anchor::state_height`]) jest co najmniej na progu ([`Published::live`]); widok poniżej progu
+//! odmawia. Próg tylko rośnie. Nagłówek lekkiego klienta wyższy niż próg, gdy ostatnia migawka nie
+//! żyje albo jest poniżej progu, budzi odświeżenie od razu, bez czekania na odstęp.
+//!
 //! Węzeł Mirrorboards, który kłamie, nie obciąża strażnika bez granic: odpowiedź ma najwyżej
 //! [`MIRRORBOARDS_MESSAGE_LIMIT`] bajtów, ścieżka dowodu najwyżej `proof::MAX_DEPTH` operacji,
 //! dowody liczą się poza wątkami asynchronicznymi, a o tożsamość o numerze spoza łańcucha
 //! (nie mniejszym niż następny wolny numer) strażnik węzła nie pyta.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,7 +60,7 @@ use mirrorboards_chain_sdk::identity::{
 use mirrorboards_chain_sdk::proof::{self, Proven};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
 use sha2::{Digest, Sha256};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::gate::{self, Bound, Gate, GateState, Ready, Service, Unready};
 use crate::ratchet::{BindingMark, PinMark, Raised, Ratchet, VersionMark};
@@ -115,7 +122,7 @@ pub trait Ledger: Send + Sync + 'static {
     fn published(&self) -> watch::Receiver<Option<Published>>;
 }
 
-/// Bramka migawki z końcem jej życia na zegarze strażnika.
+/// Bramka migawki z końcem jej życia na zegarze strażnika i wysokością stanu aury, z którego jest.
 #[derive(Clone)]
 pub struct Published {
     /// Bramka migawki.
@@ -124,12 +131,88 @@ pub struct Published {
     pub expires: Expiry,
     /// Zegar strażnika.
     pub clock: Clock,
+    /// Wysokość stanu aury, z którego są dowody migawki ([`Anchor::state_height`]).
+    pub state_height: u64,
 }
 
 impl Published {
-    /// Czy koniec życia migawki minął.
+    /// Czy koniec życia migawki minął. Odpowiedzi w locie (rejestr) patrzą tylko na to: próg stanu
+    /// ich nie zamyka, bo przeszły na migawce, która w chwili wywołania była na progu.
     pub fn passed(&self) -> bool {
         self.expires.passed(nanos((self.clock)()))
+    }
+
+    /// Czy migawka żyje przy progu stanu `floor` (FW-309): nie minął jej koniec życia, a jej stan
+    /// jest co najmniej na progu.
+    pub fn live(&self, floor: u64) -> Result<(), Stale> {
+        liveness(
+            &self.expires,
+            self.state_height,
+            floor,
+            nanos((self.clock)()),
+        )
+    }
+}
+
+/// Czemu migawka nie żyje.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Stale {
+    /// Minął koniec jej życia.
+    #[error("the snapshot passed its age limit")]
+    Passed,
+    /// Jej stan aury jest poniżej progu, który wymagają sekrety (FW-309).
+    #[error("the aura state at height {state} is below the height {floor} the secrets require")]
+    Below {
+        /// Wysokość stanu migawki.
+        state: u64,
+        /// Próg.
+        floor: u64,
+    },
+}
+
+/// Jedyna definicja żywej migawki: koniec życia `expires` nie minął w chwili `now`, a stan
+/// `state` jest co najmniej na progu `floor`.
+fn liveness(expires: &Expiry, state: u64, floor: u64, now: i128) -> Result<(), Stale> {
+    if expires.passed(now) {
+        return Err(Stale::Passed);
+    }
+    if state < floor {
+        return Err(Stale::Below { state, floor });
+    }
+    Ok(())
+}
+
+/// Próg stanu aury (FW-309): najmniejsza wysokość stanu, z której strażnik ocenia nowe wywołania.
+/// Zaczyna od 0 (bez dostawy) i tylko rośnie; kopie dzielą jeden próg.
+#[derive(Debug, Clone)]
+pub struct Floor(Arc<watch::Sender<u64>>);
+
+impl Default for Floor {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+}
+
+impl Floor {
+    /// Podnosi próg do `height`, gdy jest wyższa; niższa niczego nie zmienia.
+    pub fn raise(&self, height: u64) {
+        self.0.send_if_modified(|floor| {
+            let higher = height > *floor;
+            if higher {
+                *floor = height;
+            }
+            higher
+        });
+    }
+
+    /// Bieżący próg.
+    pub fn height(&self) -> u64 {
+        *self.0.borrow()
+    }
+
+    /// Próg i każde jego podniesienie.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.0.subscribe()
     }
 }
 
@@ -282,6 +365,9 @@ pub trait Aura: Send + Sync + 'static {
     /// Najnowszy nagłówek aury, któremu ufa lekki klient strażnika.
     fn header(&self) -> impl Future<Output = Result<Header, LedgerError>> + Send;
 
+    /// Nagłówki lekkiego klienta, gdy przychodzą: budzą odświeżenie ([`ProvenLedger::keep_fresh`]).
+    fn latest(&self) -> Latest;
+
     /// Wpis pod kluczem `key` magazynu aury `store` na wysokości `height`, z dowodem, w odpowiedzi
     /// najwyżej [`AURA_MESSAGE_LIMIT`] bajtów.
     fn proven(
@@ -352,6 +438,10 @@ pub struct ProvenLedger<A, M> {
     /// Publikacja każdej migawki, pod blokadą `current`.
     published: watch::Sender<Option<Published>>,
     fetching: tokio::sync::Mutex<()>,
+    /// Próg stanu aury z sekretów (FW-309).
+    floor: Floor,
+    /// Odświeżenie zdarzeniem: najwyżej jedno oczekujące.
+    woken: Notify,
 }
 
 /// Ostatnie, co strażnik wie z aury.
@@ -486,6 +576,14 @@ struct Anchor {
     reads: Mutex<HashMap<Vec<u8>, Option<Vec<u8>>>>,
 }
 
+impl Anchor {
+    /// Wysokość stanu aury, z którego są dowody: nagłówek − 1 (nagłówek ma co najmniej
+    /// wysokość 2, `fetch`).
+    fn state_height(&self) -> u64 {
+        self.aura_height - 1
+    }
+}
+
 impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
     /// Stan łańcucha Mirrorboards z bieżącego korzenia w aurze instalacji, której służy
     /// strażnik (`serving`), z węzła `aura` i z węzła `mirrorboards`, z zapadką `ratchet`
@@ -531,7 +629,14 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             content: Mutex::new(None),
             published: watch::Sender::new(None),
             fetching: tokio::sync::Mutex::new(()),
+            floor: Floor::default(),
+            woken: Notify::new(),
         }
+    }
+
+    /// Próg stanu aury, z którego ledger ocenia nowe wywołania (FW-309).
+    pub fn floor(&self) -> Floor {
+        self.floor.clone()
     }
 
     /// Odstęp pobrań korzenia w tle.
@@ -546,19 +651,72 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
     /// Pobiera korzeń co [`Self::refresh`] (odstęp na zegarze monotonicznym, także po błędzie),
     /// każde pobranie najwyżej `timeout`, póki żyje; błędy idą do dziennika, a widoki odmawiają,
     /// gdy ostatni korzeń minie koniec życia. Wywołania korzenia nie pobierają: koszt aury nie
-    /// zależy od dzwoniących.
+    /// zależy od dzwoniących. Zdarzenie ([`Self::wake_on_headers`]) pobiera od razu, a odstęp
+    /// liczy się wtedy od nowa; zdarzenia w czasie pobrania dają jedno następne pobranie.
     pub async fn keep_fresh(self: Arc<Self>, timeout: Duration) {
         let mut ticks = tokio::time::interval(self.refresh);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let refreshing = async {
+            loop {
+                tokio::select! {
+                    _ = ticks.tick() => {}
+                    () = self.woken.notified() => ticks.reset(),
+                }
+                let result = tokio::time::timeout(timeout, self.refresh_now())
+                    .await
+                    .unwrap_or_else(|_| Err(error(format!("aura did not answer in {timeout:?}"))));
+                if let Err(failure) = result {
+                    tracing::warn!(%failure, "no fresh root from aura");
+                }
+            }
+        };
+        tokio::join!(self.wake_on_headers(), refreshing);
+    }
+
+    /// Budzi odświeżenie przy każdym nowym nagłówku lekkiego klienta i każdym podniesieniu progu,
+    /// gdy nagłówek dowodzi stanu na progu, a ostatnia migawka nie żyje albo jest poniżej progu
+    /// (FW-309): strażnik nie czeka na odstęp, gdy wysokość z sekretów już jest w aurze.
+    async fn wake_on_headers(&self) -> Infallible {
+        let mut latest = self.aura.latest();
+        let mut floor = self.floor.subscribe();
         loop {
-            ticks.tick().await;
-            let result = tokio::time::timeout(timeout, self.refresh_now())
-                .await
-                .unwrap_or_else(|_| Err(error(format!("aura did not answer in {timeout:?}"))));
-            if let Err(failure) = result {
-                tracing::warn!(%failure, "no fresh root from aura");
+            let height = latest
+                .borrow_and_update()
+                .as_ref()
+                .ok()
+                .map(|header| header.height);
+            floor.mark_unchanged();
+            if height.is_some_and(|height| self.behind(height)) {
+                self.woken.notify_one();
+            }
+            tokio::select! {
+                changed = latest.changed() => if changed.is_err() {
+                    // Lekki klient skończył: zostaje odstęp.
+                    return std::future::pending().await;
+                },
+                Ok(()) = floor.changed() => {}
             }
         }
+    }
+
+    /// Czy nagłówek lekkiego klienta `header` (wysokość) dowodzi stanu na progu, a ostatnia
+    /// migawka nie żyje albo jest poniżej progu.
+    fn behind(&self, header: u64) -> bool {
+        let floor = self.floor.height();
+        if header <= floor {
+            return false;
+        }
+        let now = self.now();
+        let current = self.current.lock().expect("the root lock is not poisoned");
+        current.snapshot.as_ref().map_or(true, |snapshot| {
+            liveness(
+                &snapshot.anchor.expires,
+                snapshot.anchor.state_height(),
+                floor,
+                now,
+            )
+            .is_err()
+        })
     }
 
     /// Pobiera i sprawdza korzeń z bramką teraz; jedno pobranie naraz. Błąd pobrania (węzeł,
@@ -676,6 +834,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                     gate: Arc::clone(&gate),
                     expires: anchor.expires.clone(),
                     clock: Arc::clone(&self.clock),
+                    state_height: anchor.state_height(),
                 }));
                 current.snapshot = Ok(Arc::new(Snapshot {
                     anchor,
@@ -711,17 +870,24 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         Ok(())
     }
 
-    /// Ostatnia migawka, gdy jej korzeń jeszcze żyje.
+    /// Ostatnia migawka, gdy żyje: jej korzeń nie minął końca życia, a jej stan aury jest co
+    /// najmniej na progu (FW-309).
     fn snapshot(&self) -> Result<Arc<Snapshot>, LedgerError> {
         let now = self.now();
+        let floor = self.floor.height();
         let current = self.current.lock().expect("the root lock is not poisoned");
-        match &current.snapshot {
-            Err(reason) => Err(error(reason.clone())),
-            Ok(snapshot) if snapshot.anchor.expires.passed(now) => Err(error(format!(
+        let snapshot = current
+            .snapshot
+            .as_ref()
+            .map_err(|reason| error(reason.clone()))?;
+        let anchor = &snapshot.anchor;
+        match liveness(&anchor.expires, anchor.state_height(), floor, now) {
+            Err(Stale::Passed) => Err(error(format!(
                 "the last root from aura (Mirrorboards header {}) passed the age limit by the guard's clock",
-                snapshot.anchor.height
+                anchor.height
             ))),
-            Ok(snapshot) => Ok(Arc::clone(snapshot)),
+            Err(below) => Err(error(below.to_string())),
+            Ok(()) => Ok(Arc::clone(snapshot)),
         }
     }
 
@@ -1116,7 +1282,7 @@ impl<A: Aura, M: Mirrorboards> Ledger for ProvenLedger<A, M> {
         // Obie wysokości nagłówków są co najmniej 2 (`fetch`, `pinned`).
         Ok(Standing {
             installation: self.installation.clone(),
-            aura_height: anchor.aura_height - 1,
+            aura_height: anchor.state_height(),
             chain_id: self.chain_id.clone(),
             mirrorboards_height: anchor.height - 1,
             mirrorboards_time: anchor.time,
@@ -1369,6 +1535,10 @@ impl AuraNode {
 impl Aura for AuraNode {
     async fn header(&self) -> Result<Header, LedgerError> {
         self.latest.borrow().clone().map_err(error)
+    }
+
+    fn latest(&self) -> Latest {
+        self.latest.clone()
     }
 
     async fn proven(&self, store: &str, key: &[u8], height: i64) -> Result<Proven, LedgerError> {

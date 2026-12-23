@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aura_guard::clock::GuardClock;
 use aura_guard::gate::{Bound, Gate, GateState, Ready};
-use aura_guard::ledger::{Expiry, Ledger, LedgerError, Published, Standing, View};
+use aura_guard::ledger::{Expiry, Floor, Ledger, LedgerError, Published, Stale, Standing, View};
 use aura_guard::stage::Stage;
 use aura_guard::{Guard, Settings};
 use aura_policy::Policies;
@@ -87,7 +87,9 @@ pub fn at(seconds: i64) -> Timestamp {
 /// typu w tej instalacji. Liczy pytania; może nie odpowiadać albo milczeć. Korzeń widoku żyje
 /// bez końca, póki test nie ustawi mu końca życia. Bramka to polityka `mania/echo`, która
 /// wpuszcza każdego ([`ALLOW_ANYONE`]), póki test nie ustawi innej; każda zmiana bramki albo końca
-/// życia podnosi epokę i idzie do rejestru strażnika jak nowa migawka.
+/// życia podnosi epokę i idzie do rejestru strażnika jak nowa migawka. Migawki są ze stanu aury
+/// na wysokości, którą ustawia test (bez tego najwyższej), a widok poniżej progu stanu (FW-309)
+/// odmawia jak ledger.
 #[derive(Default)]
 pub struct FakeChain {
     identities: Vec<Identity>,
@@ -105,6 +107,10 @@ pub struct FakeChain {
     /// Zmiany bramki: epoka to 1 + ich liczba.
     changes: AtomicU64,
     published: tokio::sync::watch::Sender<Option<Published>>,
+    /// Wysokość stanu aury migawek, gdy test ją ustawia; bez tego [`u64::MAX`].
+    state_height: Mutex<Option<u64>>,
+    /// Próg stanu aury (FW-309).
+    floor: Floor,
 }
 
 /// Kanoniczna reguła: zgoda na wywołanie każdej metody dla każdego.
@@ -222,6 +228,21 @@ impl FakeChain {
         self.publish();
     }
 
+    /// Migawki są ze stanu aury na wysokości `height`; nowa migawka bez zmiany epoki.
+    pub fn state(&self, height: u64) {
+        *self.state_height.lock().unwrap() = Some(height);
+        self.publish();
+    }
+
+    /// Próg stanu aury, który podnosi życie strażnika.
+    pub fn floor(&self) -> Floor {
+        self.floor.clone()
+    }
+
+    fn state_height(&self) -> u64 {
+        self.state_height.lock().unwrap().unwrap_or(u64::MAX)
+    }
+
     /// Migawki nie ma: aura udowodniła stan bez korzenia.
     pub fn gone(&self) {
         self.published.send_replace(None);
@@ -262,6 +283,7 @@ impl FakeChain {
             gate: self.current_gate(),
             expires: self.expiry(),
             clock: Arc::new(SystemTime::now),
+            state_height: self.state_height(),
         }));
     }
 
@@ -324,6 +346,10 @@ impl Ledger for SharedChain {
     type View = Self;
 
     async fn view(&self) -> Result<Self, LedgerError> {
+        let (state, floor) = (self.0.state_height(), self.0.floor.height());
+        if state < floor {
+            return Err(LedgerError(Stale::Below { state, floor }.to_string()));
+        }
         Ok(self.clone())
     }
 

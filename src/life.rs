@@ -9,10 +9,13 @@
 //!    a każda następna dostawa dostaje odpowiedź „już mam klucz” (jeden klucz na życie procesu).
 //!    Przyjęcie i „już mam klucz” niosą dowód trzymania klucza stanu dla klucza HPKE tej dostawy
 //!    (`aura_chain_sdk::secrets::held_proof`), który nadawca sprawdza swoim kluczem stanu.
+//!    Wysokość z pakietu (wysokość stanu aury) podnosi próg ledgera ([`Floor`], FW-309) przy
+//!    przyjęciu i przy każdej następnej dostawie dla tego strażnika; próg nie spada.
 //! 3. [`Stage::Starting`]: lekki klient aury biegnie z kluczem stanu, a ledger odświeża korzeń.
-//!    Strażnik przechodzi dalej, gdy zaufany nagłówek aury ma co najmniej wysokość z pakietu
-//!    (FW-309): stary pakiet nie cofa strażnika do aury sprzed swojego podpisu. Do pierwszej
-//!    żywej migawki ledgera strażnik dalej wstaje (przegląd zagrożeń K18.6, 3).
+//!    Do pierwszej żywej migawki ledgera ze stanem aury co najmniej na progu strażnik dalej
+//!    wstaje (FW-309, przegląd zagrożeń K18.6, 3): stary pakiet nie cofa strażnika do aury sprzed
+//!    swojego podpisu. Migawka poniżej progu to [`Stage::Starting`] z wysokością, bez względu na
+//!    jej wiązanie.
 //! 4. Obsługa za wiązaniem (FW-316, K18.6): strażnik słucha każdej migawki ledgera do końca
 //!    życia. Wiązanie usługi z jego najmem, usługą manifestu i konfiguracją
 //!    ([`Bound::Ours`]) to [`Stage::Serving`], każde inne to [`Stage::Unbound`], także przed
@@ -22,8 +25,8 @@
 //!    losuje nową 16-bajtową instancję (FW-321), także bez [`Stage::Unbound`] między nimi;
 //!    ten sam licznik po chwili bez migawki zostawia instancję. Strażnik przyjmuje tylko
 //!    wywołania podpisane dla bieżącej instancji, więc wywołanie poprzedniego procesu albo
-//!    poprzedniego wiązania nie przechodzi mimo pustej pamięci nonce. Migawka bez życia nie
-//!    zmienia stanu: odmawia wtedy ledger.
+//!    poprzedniego wiązania nie przechodzi mimo pustej pamięci nonce. Migawka bez życia (także
+//!    poniżej progu, który podniosła późniejsza dostawa) nie zmienia stanu: odmawia wtedy ledger.
 //! 5. [`Stage::Refusing`]: błąd, którego strażnik sam nie naprawi (stan zaufania, którego nie
 //!    przyjmie, wygasłe zaufanie, plik tokenu, którego nie zapisze), to odmowa wszystkiego do
 //!    końca procesu, bez wyjścia (M5). Proces kończy tylko awaria lekkiego klienta albo
@@ -49,7 +52,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::clock::{Clock, GuardClock};
 use crate::config::Config;
 use crate::gate::Bound;
-use crate::ledger::{AuraNode, Ledger, MirrorboardsNode, ProvenLedger, Published, Serving};
+use crate::ledger::{
+    AuraNode, Floor, Ledger, MirrorboardsNode, ProvenLedger, Published, Serving, Stale,
+};
 use crate::ratchet::Ratchet;
 use crate::stage::Stage;
 use crate::state::{StateDir, StateKey};
@@ -184,6 +189,10 @@ pub enum Ended {
 
 /// Lekki klient i odświeżanie korzenia, które strażnik uruchamia po przyjęciu klucza stanu.
 pub trait Start: Send + 'static {
+    /// Próg stanu aury ledgera, z którego strażnik obsługuje (FW-309): strażnik podnosi go przed
+    /// [`Self::start`].
+    fn floor(&self) -> Floor;
+
     /// Uruchamia lekkiego klienta aury z kluczem `key` na zegarze `clock`, z nagłówkami do
     /// `latest`, i odświeżanie korzenia.
     fn start(
@@ -379,6 +388,10 @@ struct Nodes {
 }
 
 impl Start for Nodes {
+    fn floor(&self) -> Floor {
+        self.ledger.floor()
+    }
+
     fn start(
         self,
         key: StateKey,
@@ -461,7 +474,8 @@ pub async fn live<S: Start>(
     start: S,
 ) -> Ended {
     stage.send_replace(Stage::AwaitingSecrets);
-    let (key, held, min_height) = loop {
+    let floor = start.floor();
+    let (key, held) = loop {
         let Some(Delivery { key, hpke, answer }) = deliveries.recv().await else {
             stage.send_replace(Stage::Refusing {
                 reason: "the cell closed the delivery of secrets before any came".to_owned(),
@@ -470,10 +484,14 @@ pub async fn live<S: Start>(
         };
         match accept(&key, &addressee, &clock) {
             Ok((state_key, held)) => {
+                // FW-309: wysokość z pakietu to wysokość stanu aury (stan po bloku), poniżej
+                // której ledger nie ocenia wywołań, a strażnik nie wchodzi w obsługę; próg stoi,
+                // zanim komórka dostanie odpowiedź i zanim ruszy odświeżanie.
+                floor.raise(key.terms.min_height);
                 let _answered = answer.send(Ok(Accepted::Now {
                     held: held.held(&hpke),
                 }));
-                break (state_key, held, key.terms.min_height);
+                break (state_key, held);
             }
             Err(refused) => {
                 tracing::warn!(%refused, "the guard refused a delivery of secrets");
@@ -493,18 +511,23 @@ pub async fn live<S: Start>(
     } = start.start(key, clock.as_clock(), latest);
     let mut light = light;
     let mut refresh = refresh;
-    let mut held = pin!(answer_held(deliveries, stage.subscribe(), held));
+    let mut held = pin!(answer_held(
+        deliveries,
+        stage.subscribe(),
+        held,
+        Admission {
+            addressee,
+            clock,
+            floor: floor.clone(),
+        },
+    ));
 
     let progress = pin!(async {
-        // FW-309: zaufana aura co najmniej na wysokości z pakietu. Bramka czyta ten sam kanał
-        // co ledger.
+        // Do pierwszego zaufanego nagłówka powód daje lekki klient. Wysokości pilnuje próg
+        // migawek, nie nagłówek.
         loop {
             let reason = match &*gate.borrow_and_update() {
-                Ok(header) if header.height >= min_height => break,
-                Ok(header) => format!(
-                    "the trusted aura height {} is below the height {min_height} the secrets require",
-                    header.height
-                ),
+                Ok(_) => break,
                 Err(reason) => reason.clone(),
             };
             starting(&stage, reason);
@@ -516,8 +539,8 @@ pub async fn live<S: Start>(
         // Najem i skrót konfiguracji wiąże pakiet: `serve` otwiera go odbiorcą z najmu, usługi
         // i skrótu tego strażnika, więc klucz stanu przyszedł z pakietu dla tej komórki i tej
         // konfiguracji. Wywołania strażnik przyjmuje dopiero z wiązaniem usługi z tym najmem na
-        // łańcuchu (FW-316), sprawdzonym dowodem w każdej migawce.
-        follow_binding(&stage, published, &token_file).await
+        // łańcuchu (FW-316), sprawdzonym dowodem w każdej migawce na progu stanu (FW-309).
+        follow_binding(&stage, published, floor.subscribe(), &token_file).await
     });
 
     let lasting = tokio::select! {
@@ -538,31 +561,41 @@ pub async fn live<S: Start>(
 
 /// Stan strażnika za wiązaniem usługi z migawek `published` (K18.6), do końca życia: wiązanie
 /// z tym strażnikiem to [`Stage::Serving`] z instancją jego licznika, każde inne
-/// [`Stage::Unbound`]; przed pierwszą żywą migawką [`Stage::Starting`]. Token powstaje i idzie do
-/// `token_file` przy pierwszej obsłudze; plik, którego strażnik nie zapisze, to odmowa na zawsze.
+/// [`Stage::Unbound`]; przed pierwszą żywą migawką na progu stanu `floor` (FW-309)
+/// [`Stage::Starting`]. Token powstaje i idzie do `token_file` przy pierwszej obsłudze; plik,
+/// którego strażnik nie zapisze, to odmowa na zawsze.
 async fn follow_binding(
     stage: &watch::Sender<Stage>,
     mut published: watch::Receiver<Option<Published>>,
+    mut floor: watch::Receiver<u64>,
     token_file: &Path,
 ) -> Infallible {
     let mut token: Option<GuardToken> = None;
     // Instancja ostatniej obsługi i licznik jej wiązania.
     let mut serving: Option<([u8; INSTANCE_LENGTH], u64)> = None;
     loop {
-        let bound = published
-            .borrow_and_update()
-            .as_ref()
-            .filter(|published| !published.passed())
-            .map(|published| published.gate.bound());
+        let required = *floor.borrow_and_update();
+        // Żywość i próg przed wiązaniem: migawka poniżej progu nie mówi nic o wiązaniu.
+        let bound = match published.borrow_and_update().as_ref() {
+            None => Err(Stale::Passed),
+            Some(published) => published.live(required).map(|()| published.gate.bound()),
+        };
         match bound {
+            // Migawka poniżej progu przed pierwszą obsługą: strażnik dalej wstaje, z wysokością.
+            // Po obsłudze stan zostaje, a odmawia ledger.
+            Err(below @ Stale::Below { .. }) => {
+                if serving.is_none() {
+                    starting(stage, below.to_string());
+                }
+            }
             // Bez żywej migawki stan zostaje (odmawia ledger), a przed pierwszą strażnik dalej
             // wstaje.
-            None => {
+            Err(Stale::Passed) => {
                 if serving.is_none() && matches!(*stage.borrow(), Stage::Starting { .. }) {
                     starting(stage, "no live snapshot of aura yet".to_owned());
                 }
             }
-            Some(Bound::Ours { sequence }) => {
+            Ok(Bound::Ours { sequence }) => {
                 let instance = match serving {
                     Some((instance, seen)) if seen == sequence => instance,
                     Some((_, seen)) if seen > sequence => {
@@ -601,11 +634,14 @@ async fn follow_binding(
                 }
                 serving = Some((instance, sequence));
             }
-            Some(other) => unbound(stage, other),
+            Ok(other) => unbound(stage, other),
         }
-        if published.changed().await.is_err() {
-            // Odświeżanie skończyło: jego koniec rozstrzyga gałąź `refresh`.
-            return std::future::pending().await;
+        tokio::select! {
+            changed = published.changed() => if changed.is_err() {
+                // Odświeżanie skończyło: jego koniec rozstrzyga gałąź `refresh`.
+                return std::future::pending().await;
+            },
+            Ok(()) = floor.changed() => {}
         }
     }
 }
@@ -713,19 +749,43 @@ fn refuse(stage: &watch::Sender<Stage>, reason: String) {
     stage.send_replace(Stage::Refusing { reason });
 }
 
-/// Odpowiada na każdą dostawę po przyjęciu: „już mam klucz” z dowodem z klucza `held`
-/// w obsłudze, a poza nią odmowa ze stanem z `stage`; po zamknięciu kanału czeka bez końca.
+/// Sprawdzenie dostaw po przyjęciu: adresat i zegar strażnika jak przy przyjęciu i próg stanu,
+/// który podnosi każda dostawa dla tego strażnika.
+struct Admission {
+    addressee: Addressee,
+    clock: GuardClock,
+    floor: Floor,
+}
+
+/// Odpowiada na każdą dostawę po przyjęciu: dostawa, której strażnik nie przyjąłby jako pierwszej
+/// (inny adresat, podpis z przyszłości), dostaje tę samą odmowę i nie rusza progu; każda inna
+/// podnosi próg stanu do swojej wysokości (FW-309) i dostaje „już mam klucz” z dowodem z klucza
+/// `held` w obsłudze, a poza nią odmowę ze stanem z `stage`. Po zamknięciu kanału czeka bez końca.
 async fn answer_held(
     mut deliveries: mpsc::Receiver<Delivery>,
     stage: watch::Receiver<Stage>,
     held: StateKey,
+    admission: Admission,
 ) -> Infallible {
     // Kopia klucza do dowodów żyje tylko do odmowy na zawsze: potem nikt nie dostaje dowodu (N4).
     let mut held = Some(held);
-    while let Some(Delivery { hpke, answer, .. }) = deliveries.recv().await {
+    while let Some(Delivery { key, hpke, answer }) = deliveries.recv().await {
         if matches!(*stage.borrow(), Stage::Refusing { .. }) {
             held = None;
         }
+        if let Err(refused) = admitted(&key, &admission.addressee, &admission.clock) {
+            tracing::warn!(%refused, "the guard refused a delivery of secrets");
+            let _answered = answer.send(Err(refused));
+            continue;
+        }
+        // Nadawca uznaje dostawę za skończoną po „już mam klucz”, więc jej wysokość obowiązuje:
+        // nowe wywołania poniżej niej odmawia ledger, także w obsłudze. Próg podnosi tylko
+        // dostawa, którą otworzyła komórka (`aura-cell` `secrets.rs`, `open_in_cell` z SDK):
+        // otwarcie sprawdza klucz nadawcy z konfiguracji strażnika i jego podpis nad warunkami
+        // pakietu z wysokością, a klucz HPKE oferty otwiera najwyżej jeden pakiet. Wysokość
+        // pochodzi więc tylko od uprawnionego nadawcy; strażnik dodatkowo sprawdził wyżej
+        // adresata ([`Addressee::differs`]), w tym klucz nadawcy w `opened_for`.
+        admission.floor.raise(key.terms.min_height);
         let answered = match (stage.borrow().reason(), &held) {
             (None, Some(held)) => Ok(Accepted::AlreadyHeld {
                 held: held.held(&hpke),
@@ -739,13 +799,14 @@ async fn answer_held(
     std::future::pending().await
 }
 
-/// Klucz stanu z dostawy `delivered`, gdy go strażnik przyjmuje, dwa razy: dla lekkiego klienta
-/// i dla dowodów trzymania. Przyjęcie ustala dolną granicę zegara `clock`.
-fn accept(
+/// Odmowa dostawy `delivered`, której ten strażnik (`addressee`) nie przyjmuje: pakiet dla innego
+/// adresata albo podpisany później niż teraz na zegarze `clock` plus [`CLOCK_LAG`] (FW-309).
+/// Zegara nie zmienia.
+fn admitted(
     delivered: &DeliveredKey,
     addressee: &Addressee,
     clock: &GuardClock,
-) -> Result<(StateKey, StateKey), DeliveryRefused> {
+) -> Result<(), DeliveryRefused> {
     if let Some(what) = addressee.differs(delivered) {
         return Err(DeliveryRefused::NotForThisGuard { what });
     }
@@ -758,7 +819,18 @@ fn accept(
     if issued_at > now.saturating_add(CLOCK_LAG.as_secs()) {
         return Err(DeliveryRefused::IssuedLater { issued_at, now });
     }
-    let issued = UNIX_EPOCH + Duration::from_secs(issued_at);
+    Ok(())
+}
+
+/// Klucz stanu z dostawy `delivered`, gdy go strażnik przyjmuje ([`admitted`]), dwa razy: dla
+/// lekkiego klienta i dla dowodów trzymania. Przyjęcie ustala dolną granicę zegara `clock`.
+fn accept(
+    delivered: &DeliveredKey,
+    addressee: &Addressee,
+    clock: &GuardClock,
+) -> Result<(StateKey, StateKey), DeliveryRefused> {
+    admitted(delivered, addressee, clock)?;
+    let issued = UNIX_EPOCH + Duration::from_secs(delivered.terms.issued_at);
     assert!(
         clock.floor_at(issued),
         "the guard takes one package in its life"
