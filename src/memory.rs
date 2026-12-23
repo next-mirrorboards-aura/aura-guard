@@ -28,9 +28,9 @@ const KIB: usize = 1024;
 const USED_PERCENT: usize = 85;
 
 /// To, co nie rośnie z ruchem: procesy z bibliotekami (10 MiB), wolumeny w pamięci (2), stan zaufania
-/// w czasie odświeżenia (3: przy `MAX_VALIDATORS` walidatorach jeden krok lekkiego klienta), odczyty łańcuchów w toku
-/// z wywołaniami, które na nie czekają (4), okna połączeń z węzłami i pamięć odczytów (3). Do 1 MiB na
-/// bufory połączeń, które czekają na miejsce, bierze zapas.
+/// w czasie odświeżenia (3: przy `MAX_VALIDATORS` walidatorach jeden krok lekkiego klienta), odczyty
+/// łańcuchów w toku z wywołaniami, które na nie czekają (4), okna połączeń z węzłami i pamięć odczytów
+/// (3). Połączenia, które czekają na miejsce, bierze zapas: najwyżej 64 bufory odbioru, do 4 MiB.
 const FIXED: usize = 22 << 20;
 
 /// Jedno wywołanie w locie: okno odpowiedzi usługi i jedna ramka, której dzwoniący jeszcze nie
@@ -41,8 +41,8 @@ const CALL: usize = SERVICE_STREAM_WINDOW as usize + FRAME;
 const FRAME: usize = 16 * KIB;
 
 /// Strumienie na jedno połączenie od dzwoniącego. Za bramą połączenie dzielą wszyscy, a pełne
-/// Envoy uzupełnia następnym. Liczbę zna z SDK
-/// także polityka trasy u providera, więc brama nie wysyła więcej.
+/// Envoy uzupełnia następnym. Liczbę zna z SDK także polityka trasy u providera, więc brama nie
+/// wysyła więcej.
 pub const STREAMS: u32 = CALLS_PER_CONNECTION;
 
 /// Najwięcej bajtów nagłówków jednego żądania, liczonych jak w HTTP/2: nazwa, wartość i 32 bajty na
