@@ -486,8 +486,9 @@ pub async fn live<S: Start>(
             Ok((state_key, held)) => {
                 // FW-309: wysokość z pakietu to wysokość stanu aury (stan po bloku), poniżej
                 // której ledger nie ocenia wywołań, a strażnik nie wchodzi w obsługę; próg stoi,
-                // zanim komórka dostanie odpowiedź i zanim ruszy odświeżanie.
-                floor.raise(key.terms.min_height);
+                // zanim komórka dostanie odpowiedź i zanim ruszy odświeżanie. Przed startem
+                // ledger nie ma migawki, więc nie ma stanu, nad który próg mógłby wyjść.
+                raise(&floor, key.terms.min_height, None);
                 let _answered = answer.send(Ok(Accepted::Now {
                     held: held.held(&hpke),
                 }));
@@ -519,6 +520,7 @@ pub async fn live<S: Start>(
             addressee,
             clock,
             floor: floor.clone(),
+            published: published.clone(),
         },
     ));
 
@@ -750,11 +752,31 @@ fn refuse(stage: &watch::Sender<Stage>, reason: String) {
 }
 
 /// Sprawdzenie dostaw po przyjęciu: adresat i zegar strażnika jak przy przyjęciu i próg stanu,
-/// który podnosi każda dostawa dla tego strażnika.
+/// który podnosi każda dostawa dla tego strażnika, z migawkami ledgera do dziennika.
 struct Admission {
     addressee: Addressee,
     clock: GuardClock,
     floor: Floor,
+    published: watch::Receiver<Option<Published>>,
+}
+
+/// Podnosi próg `floor` do wysokości `height` z dostawy. Gdy próg wychodzi ponad stan żywej
+/// migawki `published`, ostrzega w dzienniku raz na to podniesienie: nowe wywołania czekają, aż
+/// stan aury dojdzie do progu (FW-309).
+fn raise(floor: &Floor, height: u64, published: Option<&Published>) {
+    let Some(was) = floor.raise(height) else {
+        return;
+    };
+    if let Some(published) = published.filter(|published| !published.passed())
+        && published.state_height < height
+    {
+        tracing::warn!(
+            was,
+            floor = height,
+            state = published.state_height,
+            "the secrets require an aura state above the live snapshot: new calls wait for it"
+        );
+    }
 }
 
 /// Odpowiada na każdą dostawę po przyjęciu: dostawa, której strażnik nie przyjąłby jako pierwszej
@@ -785,7 +807,11 @@ async fn answer_held(
         // pakietu z wysokością, a klucz HPKE oferty otwiera najwyżej jeden pakiet. Wysokość
         // pochodzi więc tylko od uprawnionego nadawcy; strażnik dodatkowo sprawdził wyżej
         // adresata ([`Addressee::differs`]), w tym klucz nadawcy w `opened_for`.
-        admission.floor.raise(key.terms.min_height);
+        raise(
+            &admission.floor,
+            key.terms.min_height,
+            admission.published.borrow().as_ref(),
+        );
         let answered = match (stage.borrow().reason(), &held) {
             (None, Some(held)) => Ok(Accepted::AlreadyHeld {
                 held: held.held(&hpke),
@@ -858,8 +884,88 @@ fn token() -> GuardToken {
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Arc;
+    use std::time::Duration;
 
-    use super::{forget_token, token_dir};
+    use aura_chain_sdk::binding::{ManifestService, Target};
+    use aura_chain_sdk::cell::lease::Lease;
+    use aura_chain_sdk::light::Checkpoint;
+    use tokio::sync::watch;
+
+    use super::{Nodes, Start, forget_token, token_dir};
+    use crate::clock::GuardClock;
+    use crate::ledger::{AuraNode, Ledger as _, MirrorboardsNode, ProvenLedger, Serving};
+    use crate::ratchet::Ratchet;
+    use crate::state::StateDir;
+    use crate::trust::{Following, Owner};
+
+    const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
+
+    /// Próg, który życie strażnika podnosi przez [`Start::floor`] węzłów z konfiguracji, to próg
+    /// ledgera, który ocenia wywołania (FW-309): jeden próg, nie kopia.
+    #[tokio::test]
+    async fn the_floor_of_the_nodes_is_the_floor_of_their_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::open(dir.path()).unwrap();
+        let ratchet = Arc::new(Ratchet::open(Arc::clone(&state)).unwrap());
+        let lease = Lease::parse(LEASE).unwrap();
+        let uri: http::Uri = "http://127.0.0.1:9".parse().unwrap();
+        let (_latest, latest_seen) = watch::channel(Err("no trusted aura header yet".to_owned()));
+        let ledger = Arc::new(ProvenLedger::new(
+            AuraNode::new(uri.clone(), latest_seen),
+            MirrorboardsNode::new(uri.clone()),
+            Serving {
+                chain_id: "mirrorboards-test".to_owned(),
+                installation: "aura-test".to_owned(),
+                service_identity: "mania/echo".to_owned(),
+                service_type: "xboards.echo.v1.Echo".to_owned(),
+                catalog_version: 1,
+                target: Target {
+                    lease: lease.clone(),
+                    manifest_service: ManifestService::parse("echo").unwrap(),
+                    guard_config_hash: [4; 32],
+                },
+            },
+            ratchet,
+            Duration::from_secs(3),
+            GuardClock::new().as_clock(),
+        ));
+        let nodes = Nodes {
+            rpc: "127.0.0.1:9".parse().unwrap(),
+            aura: uri,
+            owner: Owner {
+                installation: "aura-test".to_owned(),
+                service_identity: "mania/echo".to_owned(),
+                lease,
+            },
+            following: Following {
+                checkpoint: Checkpoint {
+                    chain_id: "aura-test".to_owned(),
+                    height: 3,
+                    hash: [1; 32],
+                },
+                refresh: Duration::from_secs(3),
+                timeout: Duration::from_secs(3),
+            },
+            chain_timeout: Duration::from_secs(3),
+            state,
+            ledger: Arc::clone(&ledger),
+        };
+
+        assert_eq!(nodes.floor().raise(20), Some(0));
+        assert_eq!(ledger.floor().height(), 20);
+        let mut raised = ledger.floor().subscribe();
+        raised.mark_unchanged();
+        assert_eq!(nodes.floor().raise(30), Some(20));
+        assert!(raised.has_changed().unwrap());
+        assert_eq!(*raised.borrow(), 30);
+        // Niższa wysokość przez ledger nie obniża progu węzłów.
+        assert_eq!(ledger.floor().raise(10), None);
+        assert_eq!(nodes.floor().height(), 30);
+        // Bez migawki widok odmawia i tak; próg nie zastępuje korzenia.
+        let refused = ledger.view().await.unwrap_err();
+        assert!(refused.0.contains("no root from aura yet"), "{refused}");
+    }
 
     #[test]
     fn the_token_of_a_former_guard_is_gone_before_the_guard_awaits_its_secrets() {

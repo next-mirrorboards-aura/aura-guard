@@ -312,10 +312,11 @@ z pakietu to wysokość stanu, czyli nagłówek − 1):
    czeka na pierwszą żywą migawkę ze stanu aury co najmniej na najmniejszej wysokości z pakietu;
    migawka poniżej niej to dalej `Starting` z wysokością w powodzie, jakie by nie było jej
    wiązanie. Każda następna dostawa dla tego strażnika (także odpowiedziana „już mam klucz”)
-   podnosi próg do swojej wysokości; w obsłudze stan zostaje, a nowe wywołania poniżej progu
-   odmawia ledger. Dostawa dla innego adresata albo z przyszłości dostaje tę samą odmowę co
-   pierwsza i progu nie rusza. Najem, usługę i skrót konfiguracji wiąże pakiet: `serve` otwiera go
-   odbiorcą z danych tego strażnika.
+   podnosi próg do swojej wysokości. Późniejsza dostawa z wysokością ponad stan żywej migawki
+   wstrzymuje nowe wywołania (odmowa `chain_unavailable`), dopóki stan aury do niej nie dojdzie;
+   strażnik pozostaje w obsłudze, a dziennik ostrzega raz przy takim podniesieniu. Dostawa dla
+   innego adresata albo z przyszłości dostaje tę samą odmowę co pierwsza i progu nie rusza. Najem,
+   usługę i skrót konfiguracji wiąże pakiet: `serve` otwiera go odbiorcą z danych tego strażnika.
 4. **Obsługuje** (`Serving`) za wiązaniem usługi z tym najmem z każdej migawki (FW-316, K18.6),
    do końca życia procesu; każde inne wiązanie to stan **bez wiązania** (`Unbound`, z licznikiem
    wiązania, które strażnik widzi). Bez wiązania strażnik odmawia wywołań `unbound`

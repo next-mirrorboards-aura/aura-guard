@@ -1906,8 +1906,8 @@ async fn a_header_above_the_floor_refreshes_at_once() {
     spin().await;
     assert_eq!(aura.headers(), 1);
 
-    // Po pół odstępu nagłówek nad progiem: pobranie od razu. Nagłówki w jego czasie (i nowy
-    // próg, który już jest) dają jedno następne.
+    // Po pół odstępu nagłówek nad progiem: pobranie od razu. Nagłówki w jego czasie dają jedno
+    // następne.
     tokio::time::advance(hour / 2).await;
     aura.to("higher");
     aura.hold(true);
@@ -1917,8 +1917,6 @@ async fn a_header_above_the_floor_refreshes_at_once() {
         aura.trust(height);
         spin().await;
     }
-    ledger.floor().raise(higher);
-    spin().await;
     assert_eq!(aura.headers(), 2);
     aura.hold(false);
     settle(|| aura.headers() == 3).await;
@@ -1936,12 +1934,21 @@ async fn a_header_above_the_floor_refreshes_at_once() {
     settle(|| aura.headers() == 4).await;
     settle(|| state_height() == Some(higher)).await;
 
+    // Próg rośnie ponad żywą migawkę, a nagłówek już jest nad nowym progiem: pobranie od razu,
+    // bez nowego nagłówka.
+    spin().await;
+    assert_eq!(aura.headers(), 4);
+    ledger.floor().raise(higher + 1);
+    settle(|| aura.headers() == 5).await;
+    spin().await;
+    assert_eq!(aura.headers(), 5);
+
     // Najwyższy próg i najwyższy nagłówek typu: nagłówek nie dowodzi stanu na progu, bez
     // przepełnienia i bez pobrania.
     ledger.floor().raise(u64::MAX);
     aura.trust(u64::MAX);
     spin().await;
-    assert_eq!(aura.headers(), 4);
+    assert_eq!(aura.headers(), 5);
     assert!(!task.is_finished());
     task.abort();
 }

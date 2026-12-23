@@ -194,15 +194,19 @@ impl Default for Floor {
 }
 
 impl Floor {
-    /// Podnosi próg do `height`, gdy jest wyższa; niższa niczego nie zmienia.
-    pub fn raise(&self, height: u64) {
+    /// Podnosi próg do `height`, gdy jest wyższa, i zwraca próg sprzed podniesienia; niższa
+    /// niczego nie zmienia (`None`).
+    pub fn raise(&self, height: u64) -> Option<u64> {
+        let mut was = None;
         self.0.send_if_modified(|floor| {
             let higher = height > *floor;
             if higher {
+                was = Some(*floor);
                 *floor = height;
             }
             higher
         });
+        was
     }
 
     /// Bieżący próg.
