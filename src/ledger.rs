@@ -149,23 +149,18 @@ impl Published {
     /// Czy koniec życia migawki minął. Odpowiedzi w locie (rejestr) patrzą tylko na to: próg stanu
     /// ich nie zamyka, bo przeszły na migawce, która w chwili wywołania była na progu.
     pub fn passed(&self) -> bool {
-        self.expires.passed(nanos((self.clock)()))
+        self.expires.passed(self.now())
     }
 
-    /// Czy `expires`, koniec życia innej migawki, minął na zegarze tej.
-    pub fn after(&self, expires: &Expiry) -> bool {
-        expires.passed(nanos((self.clock)()))
+    /// Teraz na zegarze strażnika, w nanosekundach od epoki.
+    pub(crate) fn now(&self) -> i128 {
+        nanos((self.clock)())
     }
 
     /// Czy migawka żyje przy progu stanu `floor` (FW-309): nie minął jej koniec życia, a jej stan
     /// jest co najmniej na progu.
     pub fn live(&self, floor: u64) -> Result<(), Stale> {
-        liveness(
-            &self.expires,
-            self.state_height,
-            floor,
-            nanos((self.clock)()),
-        )
+        liveness(&self.expires, self.state_height, floor, self.now())
     }
 }
 

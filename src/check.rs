@@ -39,8 +39,6 @@ pub(crate) struct Pending {
     caller: Caller,
     identity: u64,
     call: VerifiedCall,
-    /// Koniec okresu delegacji; delegacja usługi go nie ma.
-    delegation_ends: Option<Timestamp>,
     /// Koniec życia korzenia, na którym sprawdzono dzwoniącego (nanosekundy od epoki).
     root_expires: Expiry,
     /// Fakty oceny bramki, do ponownej oceny odpowiedzi.
@@ -173,6 +171,7 @@ pub(crate) async fn before_body<L: Ledger>(
         .map_err(delegation_refusal)?;
     in_window(&call, millis(at))?;
     // Reguły rodzaju: dopiero tu usługa kosztuje pytania aury, po podpisie, który znał jej klucz.
+    // Delegacja usługi nie ma końca okresu (AF-Q320).
     let (credential, delegation_ends) = match authorized {
         UnrevokedDelegation::Client(client) => {
             let credential = Credential {
@@ -182,7 +181,7 @@ pub(crate) async fn before_body<L: Ledger>(
                 kind: Kind::Client,
             };
             caller::admits(settings, &view, &issuer, &credential.kind).await?;
-            (credential, Some(client.not_after().clone()))
+            (credential, Some(instant(client.not_after())))
         }
         UnrevokedDelegation::Service(unbound) => {
             let kind = Kind::Service {
@@ -268,21 +267,22 @@ pub(crate) async fn before_body<L: Ledger>(
         path,
     )
     .map_err(|denied| Refusal::new(Reason::PolicyDenied, denied.to_string()))?;
+    let delegation = match delegation_ends {
+        Some(_) => Delegation::Client,
+        None => Delegation::Service,
+    };
     let judged = Judged {
         epoch: gate.epoch(),
         service: service.number,
         owner: issuer.owner,
         credential: Arc::new(credential),
+        delegation_ends,
         path: path.to_owned(),
         instance: run.instance,
         binding_sequence: run.sequence,
         streaming: response::streams(headers),
     };
 
-    let delegation = match delegation_ends {
-        Some(_) => Delegation::Client,
-        None => Delegation::Service,
-    };
     let caller = Caller::new(&issuer.name, issuer.number, delegation).map_err(|_| {
         Refusal::new(
             Reason::IdentityUnknown,
@@ -294,7 +294,6 @@ pub(crate) async fn before_body<L: Ledger>(
         caller,
         identity: issuer.number,
         call,
-        delegation_ends,
         root_expires: view.expires(),
         judged,
     })
@@ -316,18 +315,8 @@ pub(crate) fn after_body(
 
     let at = clock();
     in_window(&pending.call, millis(at))?;
-    // Okres delegacji jest prawostronnie otwarty: `[not_before, not_after)`.
     let now = timestamp(at);
-    if pending
-        .delegation_ends
-        .as_ref()
-        .is_some_and(|ends| instant(&now) >= instant(ends))
-    {
-        return Err(Refusal::new(
-            Reason::DelegationExpired,
-            "the delegation ended while the body arrived",
-        ));
-    }
+    pending.judged.delegated_at(instant(&now))?;
     // To, co strażnik przeczytał z łańcucha (tożsamość, brak odwołania), jest prawdą tylko
     // na korzeniu, który jeszcze żyje.
     if pending.root_expires.passed(instant(&now)) {

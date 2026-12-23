@@ -252,7 +252,9 @@ Klucz dzwoniącego też może stracić ważność w trakcie odpowiedzi. Na każd
 pyta łańcuchy, raz na klucz, o to samo co przy wejściu wywołania (`src/caller.rs`): czy klucz
 delegacji nie jest odwołany, czy tożsamość ma dalej klucz, który podpisał delegację, a przy usłudze
 także czy działa ona dalej w najmie albo miejscu z delegacji. Zły klucz kończy wszystkie swoje
-odpowiedzi tą samą odmową, którą dostałoby nowe wywołanie. Gdy łańcuch nie odpowie, odpowiedź żyje
+odpowiedzi tą samą odmową, którą dostałoby nowe wywołanie. Koniec okresu delegacji urządzenia nie
+zmienia nic na łańcuchu, więc pilnuje go zegar strażnika: odpowiedź kończy się `delegation_expired`
+najpóźniej po 1 s. Gdy łańcuch nie odpowie, odpowiedź żyje
 najwyżej do końca życia ostatniej migawki, na której klucz był dobry, i kończy się
 `chain_unavailable`. Nowe wywołania na to sprawdzenie nie czekają.
 

@@ -61,6 +61,8 @@ pub(crate) struct Judged {
     pub owner: u64,
     /// Klucz dzwoniącego z tym, od czego zależy jego ważność.
     pub credential: Arc<Credential>,
+    /// Koniec okresu delegacji w nanosekundach od epoki; delegacja usługi go nie ma.
+    pub delegation_ends: Option<i128>,
     /// Ścieżka żądania, ta sama, którą strażnik przekazuje usłudze.
     pub path: String,
     /// Instancja strażnika, dla której sprawdzono podpis wywołania (FW-321).
@@ -70,6 +72,20 @@ pub(crate) struct Judged {
     /// Czy wywołanie to strumień ([`crate::response::streams`]): strumień kończy się przy utracie
     /// wiązania odmową [`Reason::Moved`], a wywołanie Connect bez strumienia biegnie dalej.
     pub streaming: bool,
+}
+
+impl Judged {
+    /// Czy w chwili `now` (nanosekundy od epoki) trwa okres delegacji, prawostronnie otwarty:
+    /// `[not_before, not_after)`. Na łańcuchu nic się wtedy nie zmienia, więc pilnuje tego zegar.
+    pub(crate) fn delegated_at(&self, now: i128) -> Result<(), Refusal> {
+        if self.delegation_ends.is_some_and(|ends| now >= ends) {
+            return Err(Refusal::new(
+                Reason::DelegationExpired,
+                "the delegation has ended since the call began",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Najwięcej kluczy dzwoniących, o które rejestr pyta łańcuchy naraz.
@@ -367,11 +383,14 @@ impl Registry {
                 return;
             }
         };
-        // Klucza, którego od końca życia ostatniej dobrej migawki nie udało się sprawdzić, strażnik nie
-        // uznaje dalej, także gdy bramka się nie zmieniła.
+        // Bez względu na to, czy bramka się zmieniła: klucza po końcu okresu delegacji i klucza, którego od
+        // końca życia ostatniej dobrej migawki nie udało się sprawdzić, strażnik nie uznaje dalej.
         if let Some(published) = &published {
-            for open in entries.open.values() {
-                if !open.has_verdict() && published.after(&open.proven()) {
+            let now = published.now();
+            for open in entries.open.values().filter(|open| !open.has_verdict()) {
+                if let Err(refusal) = open.judged.delegated_at(now) {
+                    open.close(refusal);
+                } else if open.proven().passed(now) {
                     open.close(on_stale());
                 }
             }
@@ -641,6 +660,7 @@ pub(crate) mod tests {
                 key: vec![3; 33],
                 kind: crate::caller::Kind::Client,
             }),
+            delegation_ends: None,
             path: "/xboards.echo.v1.Echo/Say".to_owned(),
             instance: [0; 16],
             binding_sequence: 1,

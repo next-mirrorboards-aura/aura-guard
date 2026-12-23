@@ -2866,6 +2866,50 @@ async fn watched(
     })
 }
 
+/// Strumień kończy się z okresem delegacji swojego klucza, choć na łańcuchu nic się nie zmienia; strumień
+/// klucza, którego delegacja trwa, nie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_ends_with_its_delegation() {
+    let (_chain, echo, guard) = pair().await;
+    let now = now().seconds;
+    let short = watched(&guard, delegation_of(1, &MANIA, now - 60, now + 3)).await;
+    let long = watched(&guard, delegation_of(1, &MANIA, now - 60, now + 3600)).await;
+    rejected(
+        &ended(short).await,
+        ErrorCode::Unauthenticated,
+        "delegation_expired",
+    );
+    assert!(!long.is_finished());
+    long.abort();
+    guard.stop().await;
+    echo.stop().await;
+}
+
+/// Klucz z wieloma strumieniami kosztuje na nowej migawce tyle pytań łańcucha co z jednym.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_is_asked_about_once_for_all_its_streams() {
+    let (chain, echo, guard) = pair().await;
+    let mut streams = Vec::new();
+    for _ in 0..4 {
+        streams.push(watched(&guard, delegation()).await);
+    }
+    // Ostatnia migawka sprzed strumieni jest już sprawdzona, gdy przyjdzie następna.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for height in 10..13 {
+        let before = chain.queries();
+        chain.state(height);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // O tożsamość i o odwołanie jej klucza.
+        assert_eq!(chain.queries() - before, 2, "at {height}");
+    }
+    assert!(streams.iter().all(|stream| !stream.is_finished()));
+    for stream in streams {
+        stream.abort();
+    }
+    guard.stop().await;
+    echo.stop().await;
+}
+
 /// Koniec strumienia, na który test czeka.
 async fn ended(
     stream: tokio::task::JoinHandle<connectrpc::ConnectError>,
