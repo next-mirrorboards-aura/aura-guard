@@ -44,8 +44,8 @@ pub const TARGET: &str = "mania/echo";
 pub const MAX_CALLS: usize = aura_chain_sdk::cell::guard_envelope::DEFAULT_MAX_CALLS as usize;
 /// Najem komórki strażnika w testach (`AURA_CELL_LEASE`).
 pub const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f";
-/// Wersja wpisu katalogu echo, którą obsługuje strażnik testów.
-pub const CATALOG_VERSION: u64 = 1;
+/// Wersja wpisu katalogu echo, którą obsługuje strażnik testów; inna niż numer dzwoniącego i niż 1.
+pub const CATALOG_VERSION: u64 = 3;
 /// Instancja strażnika testów (FW-321).
 pub const INSTANCE: [u8; call::INSTANCE_LENGTH] = [0xa5; call::INSTANCE_LENGTH];
 /// Token strażnika tylko do testów.

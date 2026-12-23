@@ -186,7 +186,7 @@ async fn the_service_gets_the_caller_and_the_body_but_not_the_signature() {
         "aura-caller-identity: mania",
         "aura-caller-number: 1",
         "aura-caller-namespace: mania",
-        "aura-catalog-version: 1",
+        "aura-catalog-version: 3",
         token.as_str(),
         "content-type: application/json",
         "x-request-id: 7",
@@ -1162,11 +1162,11 @@ async fn a_call_signed_for_another_run_of_the_guard_is_refused_before_the_chain(
             answer
                 .connect_error()
                 .1
-                .contains("serves version 1 of xboards.echo.v1.Echo"),
+                .contains("serves version 3 of xboards.echo.v1.Echo"),
             "{}",
             answer.connect_error().1
         );
-        assert_eq!(answer.headers["aura-catalog-version"], "1");
+        assert_eq!(answer.headers["aura-catalog-version"], "3");
         assert_eq!(answer.headers.get("aura-guard-instance"), None);
     }
     let other_type = Signature {
@@ -2592,9 +2592,9 @@ async fn the_pinned_policy_of_the_service_lets_the_caller_in_or_not() {
     refused(&answer, "failed_precondition", "no_catalog_entry");
     assert_eq!(
         answer.connect_error().1,
-        "no_catalog_entry: the catalog of aura has no entry of xboards.echo.v1.Echo in version 1"
+        "no_catalog_entry: the catalog of aura has no entry of xboards.echo.v1.Echo in version 3"
     );
-    assert_eq!(answer.headers["aura-catalog-version"], "1");
+    assert_eq!(answer.headers["aura-catalog-version"], "3");
 
     chain.gate(ready(2, ALLOW_NAMESPACE_99));
     let answer = call().await;
@@ -2780,7 +2780,7 @@ async fn a_snapshot_without_the_binding_of_the_call_refuses_before_the_stage_fol
     chain.bind(Bound::Ours { sequence: 3 });
     let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
     refused(&answer, "failed_precondition", "other_guard");
-    assert_eq!(answer.headers["aura-catalog-version"], "1");
+    assert_eq!(answer.headers["aura-catalog-version"], "3");
     assert_eq!(answer.headers.get("aura-binding-sequence"), None);
     assert_eq!(chain.queries(), queries);
 
