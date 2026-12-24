@@ -3033,7 +3033,10 @@ async fn a_snapshot_without_the_binding_of_the_call_refuses_before_the_stage_fol
     let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
     let (_, message) = answer.connect_error();
     refused(&answer, "failed_precondition", "unbound");
-    assert_eq!(message, "unbound: the service is bound to another lease");
+    assert_eq!(
+        message,
+        "unbound: the binding of the service does not point to this guard"
+    );
     assert_eq!(answer.headers["aura-binding-sequence"], "2");
     assert_eq!(answer.headers.get("aura-catalog-version"), None);
 
@@ -3042,7 +3045,7 @@ async fn a_snapshot_without_the_binding_of_the_call_refuses_before_the_stage_fol
     refused(&answer, "failed_precondition", "unbound");
     assert_eq!(
         answer.connect_error().1,
-        "unbound: no binding of the service to this lease"
+        "unbound: no binding of the service to this guard"
     );
     assert_eq!(answer.headers["aura-binding-sequence"], "0");
 
@@ -3084,7 +3087,7 @@ async fn an_unbound_guard_refuses_calls_and_answers_its_view() {
     refused(&answer, "failed_precondition", "unbound");
     assert_eq!(
         answer.connect_error().1,
-        "unbound: the service is bound to another lease"
+        "unbound: the binding of the service does not point to this guard"
     );
     assert_eq!(answer.headers["aura-binding-sequence"], "4");
 

@@ -60,8 +60,8 @@ pub fn error_code(reason: Reason) -> ErrorCode {
 /// z wiązaniem, które wskazuje coś innego niż ten strażnik.
 pub fn unbound_detail(sequence: u64) -> &'static str {
     match sequence {
-        0 => "no binding of the service to this lease",
-        _ => "the service is bound to another lease",
+        0 => "no binding of the service to this guard",
+        _ => "the binding of the service does not point to this guard",
     }
 }
 
