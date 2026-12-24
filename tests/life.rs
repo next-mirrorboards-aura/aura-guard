@@ -798,8 +798,9 @@ async fn the_state_key_of_a_real_package_comes_back_as_a_proof_the_sender_checks
     };
     let key = secrets::open_in_cell(&package, &recipient, hpke)
         .unwrap()
-        .for_guard()
-        .unwrap();
+        .for_cell(false)
+        .unwrap()
+        .guard;
     let world = World::new().await;
     let Ok(Accepted::Now { held }) = world.deliver_for(key, public).await else {
         panic!("the guard takes the state key")

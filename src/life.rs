@@ -1,7 +1,7 @@
 //! Życie strażnika (plan K17 S3): od dostawy sekretów przez start do obsługi wywołań.
 //!
 //! 1. [`Stage::AwaitingSecrets`]: strażnik czeka na klucz stanu z pakietu sekretów, który
-//!    otworzyła komórka (`serve`: `open_in_cell` i `Delivered::for_guard` z SDK; strażnik
+//!    otworzyła komórka (`serve`: `open_in_cell` i `Delivered::for_cell` z SDK; strażnik
 //!    nie trzyma klucza HPKE ani nie widzi pakietu, FW-183). Pakiet podpisany później niż teraz
 //!    na zegarze strażnika plus [`CLOCK_LAG`] to odmowa dostawy (FW-309). Odmowa wraca do
 //!    komórki, a strażnik czeka dalej.
