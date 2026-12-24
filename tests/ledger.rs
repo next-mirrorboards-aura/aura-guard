@@ -785,6 +785,7 @@ fn setup_for(age: Duration, service: &str) -> Setup {
 
 /// To samo dla strażnika, który służy `serving`.
 fn setup_with(age: Duration, serving: Serving) -> Setup {
+    Logs::install();
     let clock = TestClock::at(ROOT_TIME + nanos(age));
     let aura = FakeAura::new(clock.now() - SECOND);
     let node = FakeMirrorboards::new();
@@ -1757,6 +1758,7 @@ impl Drop for Served {
 
 impl Served {
     async fn new(router: connectrpc::Router) -> Self {
+        Logs::install();
         let envelope = ServerEnvelope::read(&Variables::from_pairs([
             ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
             ("KOREA_SERVER_SHUTDOWN_NOTICE", "50ms"),
@@ -4447,7 +4449,10 @@ async fn the_relay_gives_the_largest_entry_and_the_absence_beside_it() {
 
 /// Odczyty katalogu przez `Relay` mają własne miejsce: idą po jednym, a w tym czasie osiem stron
 /// wiązań i pytanie `Ledger` dostaje swoje.
-#[tokio::test(flavor = "multi_thread")]
+///
+/// Wszystko biegnie na jednym wątku i jednym połączeniu, które już stoi, więc pytania dochodzą do
+/// strażnika w kolejności wysłania: gdy węzeł ma wszystkie strony, oba pytania o katalog już doszły.
+#[tokio::test]
 async fn the_relay_reads_the_catalog_in_a_place_of_its_own() {
     let s = shared();
     s.refresh().await.unwrap();
@@ -4458,6 +4463,13 @@ async fn the_relay_reads_the_catalog_in_a_place_of_its_own() {
     let (connection, config) = connect(&path);
     let client = RelayClient::new(connection.clone(), config.clone());
     let ledger = LedgerClient::new(connection, config);
+    let question = |id| {
+        ledger.resources(ResourcesRequest {
+            ids: vec![id],
+            ..Default::default()
+        })
+    };
+    question(1).await.unwrap();
 
     s.aura.0.cataloging.send_replace(true);
     s.aura.0.paging.send_replace(true);
@@ -4497,16 +4509,9 @@ async fn the_relay_reads_the_catalog_in_a_place_of_its_own() {
     while waiting() != (CATALOG_READS, RELAY_READS) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(waiting(), (CATALOG_READS, RELAY_READS));
-    let found = ledger
-        .resources(ResourcesRequest {
-            ids: vec![1],
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let found = question(2).await.unwrap();
     assert_eq!(found.into_owned().found.len(), 1);
+    assert_eq!(waiting(), (CATALOG_READS, RELAY_READS));
 
     s.aura.0.cataloging.send_replace(false);
     for entry in entries {
