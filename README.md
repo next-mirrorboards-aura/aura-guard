@@ -685,8 +685,8 @@ Strażnika usługi na najmie uruchamia `aura-cell` w komórce (S4), także na lo
 Strażnik wie, ile pamięci ma jego kontener, i z tego liczy, ile trzyma naraz (`src/memory.rs`):
 połączenia, bajty ciał i nonce. Gdy miejsca na połączenie albo ciało nie ma, odmawia, zanim pamięci zabraknie. Limit podaje
 w bajtach ten, kto uruchamia kontener: `AURA_CELL_GUARD_MEMORY` w komórce, `AURA_SHARED_MEMORY`
-we wspólnej usłudze. Brak wartości, mniej niż 64 MiB albo więcej wywołań w locie, niż ta pamięć
-uniesie, to odmowa startu. Skrót konfiguracji limitu nie obejmuje: żadne sprawdzenie od niego nie
+we wspólnej usłudze. Brak wartości, mniej niż 64 MiB w komórce i 72 MiB we wspólnej usłudze
+(odmowa nazywa tę wartość) albo więcej wywołań w locie, niż ta pamięć uniesie, to odmowa startu. Skrót konfiguracji limitu nie obejmuje: żadne sprawdzenie od niego nie
 zależy. Tabela niżej to strażnik komórki. Strażnik wspólnej usługi liczy ponad to 2,5 MiB na osiem
 odczytów `Relay` (każdy do dwóch stron wiązań), więc potrzebuje co najmniej 72 MiB i ma o dwa
 połączenia mniej niż w tabeli.

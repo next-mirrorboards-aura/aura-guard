@@ -23,8 +23,12 @@ use crate::ledger::{AURA_CONTENT_MESSAGE_LIMIT, AURA_MESSAGE_LIMIT, MIRRORBOARDS
 use crate::local::relay::RELAY_READS;
 use crate::{MAX_BODY_BYTES, SERVICE_STREAM_WINDOW};
 
-/// Najmniejsza pamięć kontenera strażnika: 64 MiB.
+/// Najmniejsza pamięć kontenera strażnika komórki: 64 MiB.
 pub const SMALLEST: usize = 64 << 20;
+
+/// Najmniejsza pamięć kontenera strażnika wspólnej usługi: 72 MiB, bo liczy też odczyty `Relay`
+/// ([`RELAY`]).
+pub const SMALLEST_SHARED: usize = 72 << 20;
 
 const KIB: usize = 1024;
 
@@ -163,9 +167,17 @@ pub struct Plan {
 /// Limit pamięci, w którym strażnik się nie zmieści.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TooSmall {
-    /// Poniżej najmniejszego kontenera.
-    #[error("a guard needs a memory limit of at least {SMALLEST} bytes, not {0}")]
-    Limit(usize),
+    /// Poniżej najmniejszego kontenera tego strażnika.
+    #[error(
+        "a guard needs a memory limit of at least {} MiB ({smallest} bytes), not {limit}",
+        smallest >> 20
+    )]
+    Limit {
+        /// Limit pamięci kontenera.
+        limit: usize,
+        /// Najmniejsza pamięć tego strażnika.
+        smallest: usize,
+    },
     /// Wywołania w locie nie zostawiają miejsca na resztę.
     #[error("{max_calls} calls in flight do not fit in a memory limit of {limit} bytes")]
     Calls {
@@ -183,7 +195,7 @@ impl Plan {
     ///
     /// [`TooSmall`], gdy limit nie starcza na najmniejszego strażnika z tyloma wywołaniami.
     pub const fn of(limit: usize, max_calls: usize) -> Result<Self, TooSmall> {
-        Self::planned(limit, max_calls, FIXED)
+        Self::planned(limit, max_calls, SMALLEST, FIXED)
     }
 
     /// Podział limitu `limit` (bajty) strażnika wspólnej usługi z `max_calls` wywołaniami w locie
@@ -193,13 +205,18 @@ impl Plan {
     ///
     /// [`TooSmall`], gdy limit nie starcza na najmniejszego strażnika z tyloma wywołaniami.
     pub const fn shared(limit: usize, max_calls: usize) -> Result<Self, TooSmall> {
-        Self::planned(limit, max_calls, FIXED + RELAY)
+        Self::planned(limit, max_calls, SMALLEST_SHARED, FIXED + RELAY)
     }
 
-    /// Podział limitu `limit` z częścią stałą `fixed`.
-    const fn planned(limit: usize, max_calls: usize, fixed: usize) -> Result<Self, TooSmall> {
-        if limit < SMALLEST {
-            return Err(TooSmall::Limit(limit));
+    /// Podział limitu `limit` strażnika o najmniejszej pamięci `smallest` z częścią stałą `fixed`.
+    const fn planned(
+        limit: usize,
+        max_calls: usize,
+        smallest: usize,
+        fixed: usize,
+    ) -> Result<Self, TooSmall> {
+        if limit < smallest {
+            return Err(TooSmall::Limit { limit, smallest });
         }
         let used = limit / 100 * USED_PERCENT;
         let fixed = fixed.saturating_add(max_calls.saturating_mul(CALL));
@@ -249,10 +266,11 @@ const _: () = assert!(
     .is_ok()
 );
 
-/// Domyślny strażnik wspólnej usługi mieści się w 72 MiB, z odczytami `Relay`.
+/// Domyślny strażnik wspólnej usługi mieści się w swoim najmniejszym kontenerze, z odczytami
+/// `Relay`: inaczej ten crate się nie kompiluje.
 const _: () = assert!(
     Plan::shared(
-        72 << 20,
+        SMALLEST_SHARED,
         aura_chain_sdk::cell::guard_envelope::DEFAULT_MAX_CALLS as usize
     )
     .is_ok()
@@ -262,7 +280,9 @@ const _: () = assert!(
 mod tests {
     use aura_chain_sdk::cell::guard_envelope::DEFAULT_MAX_CALLS;
 
-    use super::{CALL, FIXED, MAX_BODY_BYTES, Plan, RELAY, SMALLEST, TooSmall, UNIT};
+    use super::{
+        CALL, FIXED, MAX_BODY_BYTES, Plan, RELAY, SMALLEST, SMALLEST_SHARED, TooSmall, UNIT,
+    };
 
     const CALLS: usize = DEFAULT_MAX_CALLS as usize;
 
@@ -306,20 +326,36 @@ mod tests {
             assert_eq!(plan.connections, connections, "{mebibytes}");
             assert_eq!(Plan::of(limit, CALLS).unwrap().connections, of_a_cell);
         }
-        // Najmniejszy kontener strażnika komórki nie mieści odczytów `Relay`.
-        assert_eq!(
-            Plan::shared(SMALLEST, CALLS),
-            Err(TooSmall::Calls {
-                max_calls: CALLS,
-                limit: SMALLEST
-            })
-        );
+        // Poniżej 72 MiB odmowa nazywa najmniejszą pamięć strażnika wspólnej usługi.
+        assert!(Plan::shared(SMALLEST_SHARED, CALLS).is_ok());
+        for limit in [SMALLEST, SMALLEST_SHARED - 1] {
+            let refused = Plan::shared(limit, CALLS).unwrap_err();
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "a guard needs a memory limit of at least 72 MiB (75497472 bytes), not {limit}"
+                )
+            );
+        }
     }
 
     #[test]
     fn a_limit_too_small_for_the_guard_or_its_calls_is_refused() {
         for limit in [0, 63 << 20, SMALLEST - 1] {
-            assert_eq!(Plan::of(limit, 1), Err(TooSmall::Limit(limit)));
+            let refused = Plan::of(limit, 1).unwrap_err();
+            assert_eq!(
+                refused,
+                TooSmall::Limit {
+                    limit,
+                    smallest: SMALLEST
+                }
+            );
+            assert_eq!(
+                refused.to_string(),
+                format!(
+                    "a guard needs a memory limit of at least 64 MiB (67108864 bytes), not {limit}"
+                )
+            );
         }
         assert!(Plan::of(SMALLEST, CALLS).is_ok());
         for max_calls in [1000, usize::MAX] {
