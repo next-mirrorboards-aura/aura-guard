@@ -254,7 +254,7 @@ pub(crate) async fn issuer<V: View>(
                 "the chain has no identity of the delegation",
             )
         })?;
-    // Druga warstwa (przegląd K8): odpowiedź węzła dotyczy tożsamości, o którą pytał strażnik.
+    // Druga warstwa: odpowiedź węzła dotyczy tożsamości, o którą pytał strażnik.
     if identity.number != number {
         return Err(wrong_answer());
     }

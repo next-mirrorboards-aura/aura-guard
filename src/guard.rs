@@ -388,7 +388,7 @@ impl<L: Ledger> Inner<L> {
             )
         })?;
 
-        // Bajty ciała przed ciałem (przegląd K8, B1): wszystkie, które zapowiada `Content-Length`,
+        // Bajty ciała przed ciałem: wszystkie, które zapowiada `Content-Length`,
         // a bez niego po trochu, w miarę jak przychodzą. Wracają, gdy usługa weźmie ciało.
         let (body, reserved) = body::receive(
             body,
@@ -963,7 +963,7 @@ mod tests {
     }
 
     /// Unarne jest tylko wywołanie Connect bez strumienia; strumień Connect, gRPC i gRPC-Web to
-    /// strumień, bo strażnik nie zna rodzaju metody (przegląd zagrożeń K18.6, 4).
+    /// strumień, bo strażnik nie zna rodzaju metody.
     #[test]
     fn only_a_connect_call_without_a_stream_is_unary() {
         for stream in [
@@ -974,7 +974,7 @@ mod tests {
             "application/grpc+proto",
             "application/grpc-web",
             "application/grpc-web+proto",
-            // Parametry po `;` nie robią z gRPC wywołania unarnego (przegląd kodu K18.6).
+            // Parametry po `;` nie robią z gRPC wywołania unarnego.
             "application/grpc; charset=utf-8",
             "application/grpc-web+proto; a=b",
             "application/connect+json;charset=utf-8",

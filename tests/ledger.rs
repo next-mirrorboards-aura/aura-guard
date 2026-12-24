@@ -1224,7 +1224,7 @@ async fn the_guard_clock_before_the_secrets_is_the_wall_clock() {
     }
 }
 
-/// Numer spoza łańcucha (przegląd K12, Ś2): niepodpisany dzwoniący podaje w delegacji dowolny
+/// Numer spoza łańcucha: niepodpisany dzwoniący podaje w delegacji dowolny
 /// numer, a strażnik pyta węzeł tylko o następny wolny numer, raz na korzeń.
 #[tokio::test]
 async fn a_number_not_on_the_chain_costs_one_read_per_root() {
@@ -1524,7 +1524,7 @@ async fn the_relay_reads_while_callers_hold_every_shared_place() {
     }
 }
 
-/// Odczyt, który trwał, aż nagłówek przekroczył limit wieku, nie daje wyniku (przegląd K12, N2),
+/// Odczyt, który trwał, aż nagłówek przekroczył limit wieku, nie daje wyniku,
 /// a widok mówi, kiedy jego korzeń kończy życie.
 #[tokio::test]
 async fn a_read_that_outlives_its_header_is_refused() {
@@ -1540,7 +1540,7 @@ async fn a_read_that_outlives_its_header_is_refused() {
     refused(view.identity_by_number(7).await, "passed the age limit");
 }
 
-/// Korzeń tego samego klienta nie cofa się (przegląd K12, N4); nowy klient zaczyna od swojej
+/// Korzeń tego samego klienta nie cofa się; nowy klient zaczyna od swojej
 /// wysokości. Nagłówek aury też się nie cofa.
 #[tokio::test]
 async fn neither_the_root_of_the_same_client_nor_the_aura_header_goes_back() {
@@ -1604,7 +1604,7 @@ async fn the_root_is_kept_fresh_in_the_background() {
 
 /// Aura dowodzi, że klient Mirrorboards nie jest aktywny (zamrożony, wygasły, odpięty) albo że
 /// przypięcie nie jest tym, któremu strażnik służy: ostatni korzeń przestaje służyć od razu, a nie
-/// dopiero z limitem wieku (przegląd KP3, M1).
+/// dopiero z limitem wieku.
 #[tokio::test]
 async fn a_proven_state_without_a_root_ends_the_last_root_at_once() {
     for (name, part) in [
@@ -1637,7 +1637,7 @@ async fn a_proven_state_without_a_root_ends_the_last_root_at_once() {
 }
 
 /// Zegar strażnika cofnięty po pobraniu nie wydłuża życia korzenia: liczy się też czas od
-/// pobrania na zegarze monotonicznym (przegląd KP3, L1).
+/// pobrania na zegarze monotonicznym.
 #[tokio::test]
 async fn a_clock_set_back_does_not_extend_the_life_of_a_root() {
     // Zapas na pobranie pod obciążeniem testów równoległych: 100 ms bywało za mało.
@@ -2363,8 +2363,7 @@ async fn an_entry_of_the_gate_its_proof_does_not_prove_keeps_the_last_snapshot()
     assert_eq!(ready(&gate_of(&s).await.0).version(), 2);
 }
 
-/// Treść polityki idzie z aury raz na głowę, także gdy jej wynik to bramka niegotowa (przegląd
-/// KP3 kroku 3, M2).
+/// Treść polityki idzie z aury raz na głowę, także gdy jej wynik to bramka niegotowa.
 #[tokio::test]
 async fn the_content_of_a_head_is_read_once_also_when_it_does_not_serve() {
     let s = setup_for(Duration::from_secs(5), ECHO);
@@ -2380,7 +2379,7 @@ async fn the_content_of_a_head_is_read_once_also_when_it_does_not_serve() {
 }
 
 /// Migawka, która minęła limit wieku, to okres bez migawki: następna, choćby z tym samym stanem
-/// bramki, ma nową epokę (przegląd KP3 kroku 3, L3).
+/// bramki, ma nową epokę.
 #[tokio::test]
 async fn a_snapshot_after_one_that_passed_its_age_has_a_new_epoch() {
     let s = setup(Duration::from_secs(5));
@@ -2404,7 +2403,7 @@ async fn a_snapshot_after_one_that_passed_its_age_has_a_new_epoch() {
 }
 
 /// Zapadka, której nie da się zapisać, tylko zamyka: bramka niegotowa wchodzi od razu, a gotowa
-/// czeka na zapis (przegląd bezpieczeństwa KP3 kroku 3, L3).
+/// czeka na zapis.
 #[tokio::test]
 async fn a_ratchet_that_cannot_be_written_only_closes_the_gate() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -2580,7 +2579,7 @@ async fn the_binding_of_the_service_is_read_with_its_proof() {
 }
 
 /// Bez tożsamości usługi strażnik nie ocenia wiązania i nie pyta o nie aury: dawne wiązanie nie
-/// obowiązuje (przegląd zagrożeń K18.6, 2).
+/// obowiązuje.
 #[tokio::test]
 async fn without_the_identity_of_the_service_no_binding_is_checked() {
     let s = setup(Duration::from_secs(5));
@@ -2659,8 +2658,7 @@ async fn the_binding_ratchet_holds_across_a_restart() {
 }
 
 /// Zapadka, której nie da się zapisać, nie wstrzymuje wiązania, które zamyka: wiązanie gdzie
-/// indziej wchodzi od razu, a nowe wiązanie z tym strażnikiem (nowa instancja) czeka na zapis
-/// (przegląd zagrożeń K18.6, 2).
+/// indziej wchodzi od razu, a nowe wiązanie z tym strażnikiem (nowa instancja) czeka na zapis.
 #[tokio::test]
 async fn a_ratchet_that_cannot_be_written_holds_back_only_a_new_binding_of_this_guard() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -2712,7 +2710,7 @@ async fn a_ratchet_that_cannot_be_written_holds_back_only_a_new_binding_of_this_
 
 /// Bramka niegotowa zamyka także wtedy, gdy ta sama migawka niesie nowe wiązanie z tym
 /// strażnikiem, a zapadki nie da się zapisać: wchodzi od razu z wiązaniem pokazanej migawki,
-/// a nowe wiązanie (nowa instancja) czeka na zapis (przegląd kodu K18.6, 2).
+/// a nowe wiązanie (nowa instancja) czeka na zapis.
 #[tokio::test]
 async fn a_closing_gate_with_a_new_binding_enters_without_the_ratchet() {
     use std::os::unix::fs::PermissionsExt as _;

@@ -119,7 +119,7 @@ impl Config {
     /// wartość koperty `aura_guard` nie ma swojego jedynego zapisu ([`read_guard`]); z koperty `korea_server` strażnik przyjmuje tylko adres nasłuchu (od aura-cell),
     /// a reszta jego ustawień serwera to wartości domyślne korea w mierzonym obrazie: najemca
     /// nie steruje serwerem strażnika, a jego własne `KOREA_SERVER_*` nie są dwuznaczne
-    /// (K17 S6, Q-S6-1).
+    /// (K17 S6).
     pub fn read(variables: &Variables) -> Result<Self, String> {
         let cell = CellEnvelope::read(variables).map_err(|error| error.to_string())?;
         let common = Common::read(

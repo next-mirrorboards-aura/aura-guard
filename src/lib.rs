@@ -111,12 +111,13 @@ pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Domyślny najdłuższy czas na otwarcie strumienia (Connect, gRPC, gRPC-Web): nagłówki odpowiedzi
 /// usługi, po których strumień trwa dowolnie. Usługa wysyła je od razu, więc dłuższa cisza to
 /// usługa, która nie odpowiada. W gRPC strażnik nie odróżnia metody unarnej od strumienia, więc
-/// i unarna metoda gRPC musi dać nagłówki w tym czasie (przegląd zagrożeń K18.6, 4).
+/// i unarna metoda gRPC musi dać nagłówki w tym czasie.
 pub const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Domyślny najdłuższy czas na odpowiedź usługi na wywołanie Connect bez strumienia (przegląd K8,
-/// B2). Nagłówki takiej odpowiedzi przychodzą razem z całą odpowiedzią, więc to limit całej akcji: musi zmieścić najdłuższą poprawną akcję, a tylko chroni miejsce
-/// wywołania przed usługą, która zawisła. Dzwoniący ma zwykle własny, krótszy limit.
+/// Domyślny najdłuższy czas na odpowiedź usługi na wywołanie Connect bez strumienia.
+/// Nagłówki takiej odpowiedzi przychodzą razem z całą odpowiedzią, więc to limit całej akcji: musi
+/// zmieścić najdłuższą poprawną akcję, a tylko chroni miejsce wywołania przed usługą, która zawisła.
+/// Dzwoniący ma zwykle własny, krótszy limit.
 pub const UNARY_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Okno HTTP/2 jednego strumienia do usługi: tyle bajtów odpowiedzi, której dzwoniący nie

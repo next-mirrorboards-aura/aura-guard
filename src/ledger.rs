@@ -1169,11 +1169,10 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
 
     /// Co z `fetched` wchodzi także bez zapisu zapadki. Otwiera bramka gotowa i wiązanie z tym
     /// strażnikiem o liczniku innym niż w bieżącej migawce (nowa instancja strażnika, FW-321),
-    /// więc oba czekają na zapis (przegląd zagrożeń K18.6, 2). Udowodniony stan bez korzenia
+    /// więc oba czekają na zapis. Udowodniony stan bez korzenia
     /// i migawka, w której nic nie otwiera się na nowo, wchodzą całe. Bramka niegotowa z nowym
     /// wiązaniem z tym strażnikiem zamyka zawsze: wchodzi z wiązaniem bieżącej migawki (albo
-    /// [`Bound::Unchecked`], gdy go nie ma), więc nowa instancja dalej czeka na zapis
-    /// (przegląd kodu K18.6, 2).
+    /// [`Bound::Unchecked`], gdy go nie ma), więc nowa instancja dalej czeka na zapis.
     fn closing(&self, fetched: &Fetched) -> Closing {
         let (state, bound) = match fetched {
             Fetched::Gone { .. } => return Closing::Whole,
@@ -1219,7 +1218,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 ..
             } => {
                 // Pierwsza migawka po okresie bez żywej migawki to zawsze zmiana, a zmiana
-                // wiązania też (przegląd zagrożeń K18.6, 1).
+                // wiązania też.
                 let now = self.now();
                 if changed(&current.snapshot, &state, bound, now) {
                     current.epoch += 1;

@@ -74,7 +74,7 @@ pub(crate) struct Run {
 }
 
 /// Wiązanie `bound` z migawki pozwala obsłużyć wywołanie podpisane dla instancji wiązania
-/// o liczniku `sequence` (przegląd zagrożeń K18.6, 1). Wiązanie z tym strażnikiem o innym
+/// o liczniku `sequence`. Wiązanie z tym strażnikiem o innym
 /// liczniku to inna instancja ([`Reason::OtherGuard`] z wersją katalogu `catalog_version`: stan
 /// strażnika zaraz ją weźmie); każde inne to [`Reason::Unbound`] z licznikiem, który strażnik
 /// widzi.
@@ -155,7 +155,7 @@ pub(crate) async fn before_body<L: Ledger>(
     let stranger = Line::Stranger(&held.waiting);
     let view = ask(settings, stranger, ledger.view()).await?;
     // Wiązanie z migawki widoku, nie tylko ze stanu strażnika: migawka bez wiązania z instancją
-    // wywołania odmawia, zanim stan za nią nadąży (przegląd zagrożeń K18.6, 1). Przed łańcuchem:
+    // wywołania odmawia, zanim stan za nią nadąży. Przed łańcuchem:
     // strażnik bez wiązania nie płaci za dzwoniących.
     let gate = view.gate();
     bound_here(gate.bound(), run.sequence, settings.catalog_version)?;

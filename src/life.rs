@@ -30,7 +30,7 @@
 //!    poniżej progu, który podniosła późniejsza dostawa) nie zmienia stanu: odmawia wtedy ledger.
 //! 5. [`Stage::Refusing`]: błąd, którego strażnik sam nie naprawi (stan zaufania, którego nie
 //!    przyjmie, wygasłe zaufanie, plik tokenu, którego nie zapisze), to odmowa wszystkiego do
-//!    końca procesu, bez wyjścia (M5). Proces kończy tylko awaria lekkiego klienta albo
+//!    końca procesu, bez wyjścia. Proces kończy tylko awaria lekkiego klienta albo
 //!    odświeżania korzenia ([`Ended`]).
 
 use std::convert::Infallible;
@@ -140,7 +140,7 @@ pub enum Accepted {
         held: [u8; 32],
     },
     /// Strażnik już ma klucz stanu z wcześniejszego pakietu, obsługuje i tego nie bierze; nadawca
-    /// nie musi wysyłać dalej (L1), gdy dowód zgadza się z jego kluczem stanu.
+    /// nie musi wysyłać dalej, gdy dowód zgadza się z jego kluczem stanu.
     AlreadyHeld {
         /// Dowód trzymania klucza stanu.
         held: [u8; 32],
@@ -169,7 +169,7 @@ pub enum DeliveryRefused {
     },
     /// Strażnik ma już klucz stanu z wcześniejszego pakietu, ale nie obsługuje: pakiet
     /// z wysokością, której aura nie osiąga, nie wisi jako sukces. Nowy klucz to nowy
-    /// proces. Bez wiązania ([`Stage::Unbound`]) też, bez dowodu trzymania klucza (K18.6, C).
+    /// proces. Bez wiązania ([`Stage::Unbound`]) też, bez dowodu trzymania klucza (K18.6).
     #[error("the guard already holds a state key and does not serve: {stage}")]
     KeyHeld {
         /// Stan strażnika z powodem.
@@ -787,7 +787,7 @@ fn unbound(stage: &watch::Sender<Stage>, bound: Bound) {
     }
 }
 
-/// Nowy token zapisany do `token_file`; błąd to powód odmowy na zawsze (L6).
+/// Nowy token zapisany do `token_file`; błąd to powód odmowy na zawsze.
 async fn write_token(token_file: &Path) -> Result<GuardToken, String> {
     let token = token();
     let path = token_file.to_owned();
@@ -807,7 +807,7 @@ async fn write_token(token_file: &Path) -> Result<GuardToken, String> {
 
 /// Sprawdza katalog pliku tokenu `token_file`: należy do strażnika, nikt
 /// inny w nim nie pisze i nie leży w katalogu stanu `state`. Kto pisze w tym katalogu, ten może
-/// zająć plik tymczasowy tokenu, a strażnik zapisuje token raz na życie (L6) i bez niego odmawia
+/// zająć plik tymczasowy tokenu, a strażnik zapisuje token raz na życie i bez niego odmawia
 /// wszystkiego; katalog stanu trzyma za to dostawca (FW-305), a nie usługa, która czyta token.
 fn token_dir(token_file: &Path, state: &Path) -> Result<(), String> {
     let dir = token_file
@@ -844,7 +844,7 @@ fn forget_token(token_file: &Path) -> Result<(), String> {
 
 /// Stan odmowy na zawsze z powodem `reason`.
 fn refuse(stage: &watch::Sender<Stage>, reason: String) {
-    // Powód zostaje w dzienniku i w stanie; dzwoniący dostaje tylko nazwę stanu (N2).
+    // Powód zostaje w dzienniku i w stanie; dzwoniący dostaje tylko nazwę stanu.
     tracing::error!(%reason, "the guard refuses all calls");
     stage.send_replace(Stage::Refusing { reason });
 }
@@ -887,7 +887,7 @@ async fn answer_held(
     held: StateKey,
     admission: Admission,
 ) -> Infallible {
-    // Kopia klucza do dowodów żyje tylko do odmowy na zawsze: potem nikt nie dostaje dowodu (N4).
+    // Kopia klucza do dowodów żyje tylko do odmowy na zawsze: potem nikt nie dostaje dowodu.
     let mut held = Some(held);
     while let Some(Delivery { key, hpke, answer }) = deliveries.recv().await {
         if matches!(*stage.borrow(), Stage::Refusing { .. }) {

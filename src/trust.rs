@@ -8,7 +8,7 @@
 //! Strażnik zaczyna od własnego pliku zaufania, a bez niego od punktu kontrolnego z koperty (składa ją `x deploy` z konfiguracji instalacji
 //! sprawdzonej podpisem operatora, FW-298; na localnecie axmx; strażnik nie pobiera punktu sam):
 //! nagłówek o skrócie punktu z podpisami, a okres zaufania z dowodu parametrów staking na h−1
-//! względem AppHash punktu, zanim cokolwiek pójdzie w przód (W1: nigdy aktualizacja z okresem
+//! względem AppHash punktu, zanim cokolwiek pójdzie w przód (nigdy aktualizacja z okresem
 //! domyślnym).
 //!
 //! Plik [`TRUST_FILE`] (FW-302) niesie ostatni zapisany zaufany blok z dowodem jego okresu,
@@ -29,7 +29,7 @@
 //! Odświeżenie co [`Following::refresh`]: najnowsza wysokość węzła, aktualizacja z bisekcją
 //! w terminie [`Following::timeout`] i budżecie [`TRUST_BUDGET`] (postęp zostaje po każdym
 //! przyjętym bloku), potem dowód parametrów staking na L−1 względem AppHash nowego L: dopiero
-//! z nim L idzie do ledgera i okres zaufania z tego dowodu obowiązuje następne odświeżenie (S5).
+//! z nim L idzie do ledgera i okres zaufania z tego dowodu obowiązuje następne odświeżenie.
 //! Po odmowie podpisów albo limitów odstęp rośnie do [`MAX_BACKOFF`]; odmowa podpisów to
 //! ostrzeżenie (możliwy atak). Zaufanie, które wygasło, daje ledgerowi odmowę z poleceniem
 //! nowego punktu. Stan idzie na dysk co [`SAVE_STEP`] bloków i przy zmianie zbioru walidatorów;
@@ -70,7 +70,7 @@ pub const TRUST_LABEL: &[u8] = b"aura-guard trust state v4\0";
 
 /// Strażnik, do którego należy stan zaufania: instalacja (chain-id aury), usługa i miejsce strażnika.
 /// Wszystkie trzy leżą pod tagiem pliku, więc stan strażnika jednej usługi albo jednego miejsca nie
-/// przejdzie za stan innego z tym samym kluczem stanu (L3 przeglądu planu K17 S3).
+/// przejdzie za stan innego z tym samym kluczem stanu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
     /// Chain-id aury instalacji.
@@ -230,7 +230,7 @@ pub enum TrustError {
         height: u64,
     },
     /// Zaufanie do ostatniego zaufanego nagłówka wygasło, zanim przyszedł następny: lekki klient
-    /// nie ma od czego iść dalej (M5 przeglądu planu K17 S3).
+    /// nie ma od czego iść dalej.
     #[error(
         "the trust in the aura header {height} expired; the guard needs a fresh checkpoint above it"
     )]
@@ -424,7 +424,7 @@ pub struct Follower<F, P> {
     clock: Clock,
     latest: watch::Sender<Result<Header, String>>,
     /// Front bisekcji z aktualizacji, której skończył się termin albo budżet: następna celuje
-    /// w niego, a nie od nowa w czubek (M3 przeglądu).
+    /// w niego, a nie od nowa w czubek.
     frontier: Cell<Option<u64>>,
     /// Klucz stanu: tag pliku [`TRUST_FILE`].
     key: StateKey,
@@ -609,7 +609,7 @@ impl<F: Fetch, P: Params> Follower<F, P> {
     /// punktem albo taki, któremu skończył się okres, wskazuje wtedy tylko wysokość: na niej łańcuch
     /// od punktu musi mieć zapisany skrót, inaczej start się nie udaje; stan niżej od punktu nic nie
     /// wnosi. Zapisany stan z tym samym punktem, który nie przechodzi sprawdzeń bloku albo dowodu,
-    /// strażnik pomija w całości (M1 przeglądu 4b). Gdy punkt z koperty też wygasł, zostaje punkt
+    /// strażnik pomija w całości. Gdy punkt z koperty też wygasł, zostaje punkt
     /// z dostawy ([`Self::enter_delivered`]).
     async fn known(&self) -> Result<Accepted, Start> {
         let mut saved = self.load()?;

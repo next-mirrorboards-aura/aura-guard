@@ -1,4 +1,4 @@
-//! Zegar strażnika (M1 przeglądu planu K17 S3): jeden dla sprawdzeń wywołań, lekkiego klienta
+//! Zegar strażnika: jeden dla sprawdzeń wywołań, lekkiego klienta
 //! i odczytów łańcucha.
 //!
 //! Do przyjęcia sekretów to zegar ścienny. Od przyjęcia pakietu z czasem podpisu `issued_at`

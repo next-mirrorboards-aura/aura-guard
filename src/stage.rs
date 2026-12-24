@@ -7,8 +7,8 @@
 //! z instancją i licznikiem wiązania tylko w [`Stage::Serving`] (K18.7 §3).
 //! Szczegół mówi tylko, który to stan ([`Stage::refusal`]): powód ([`Stage::reason`], np. ścieżki,
 //! błędy lekkiego klienta) idzie do dziennika i do komórki, nie do nieuwierzytelnionych dzwoniących.
-//! W [`Stage::Unbound`] i ten powód jest ogólny, bo komórka podaje go nadawcy sekretów
-//! (przegląd zagrożeń K18.6, 6); opis wiązania idzie tylko do dziennika.
+//! W [`Stage::Unbound`] i ten powód jest ogólny, bo komórka podaje go nadawcy sekretów; opis
+//! wiązania idzie tylko do dziennika.
 
 use korea::caller::GuardToken;
 use mirrorboards_chain_sdk::call::INSTANCE_LENGTH;
@@ -51,7 +51,7 @@ pub enum Stage {
         /// Opis wiązania dla dziennika.
         reason: String,
     },
-    /// Odmawia na zawsze z powodu `reason` (błąd, którego strażnik nie naprawi sam, M5); nowy
+    /// Odmawia na zawsze z powodu `reason` (błąd, którego strażnik nie naprawi sam); nowy
     /// start procesu z nową konfiguracją albo nowym punktem.
     Refusing {
         /// Powód.

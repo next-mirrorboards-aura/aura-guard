@@ -524,7 +524,7 @@ async fn the_trust_period_of_a_saved_state_is_that_of_its_saved_proof() {
         json!(hex::encode(&t.proven.value))
     );
 }
-/// Plik stanu nigdy nie jest punktem zaufania (W2): nagłówek z pliku, którego nie ma na łańcuchu od
+/// Plik stanu nigdy nie jest punktem zaufania: nagłówek z pliku, którego nie ma na łańcuchu od
 /// punktu, zatrzymuje start, choć jego blok jest podpisany przez swój zbiór.
 #[tokio::test(start_paused = true)]
 async fn a_saved_header_that_is_not_on_the_chain_of_the_checkpoint_stops_the_guard() {
@@ -656,7 +656,7 @@ async fn the_trust_expires_after_the_proven_period_and_the_ledger_is_told_so() {
         t.now.set(after(3, 4 * DAY + 10));
     })
     .await;
-    // Wygasłe zaufanie to koniec lekkiego klienta (M5): strażnik odmawia na zawsze.
+    // Wygasłe zaufanie to koniec lekkiego klienta: strażnik odmawia na zawsze.
     let lapsed = tokio::time::timeout(Duration::from_secs(3600), run)
         .await
         .expect("the light client ends");
@@ -917,7 +917,7 @@ async fn a_new_validator_set_is_saved_at_once() {
 }
 
 /// Odmowa bez postępu podwaja odstęp odświeżeń aż do [`MAX_BACKOFF`]; aktualizacja, która poszła
-/// naprzód, i pierwsza udana wracają do odstępu odświeżeń (N3 drugiego przeglądu).
+/// naprzód, i pierwsza udana wracają do odstępu odświeżeń.
 #[tokio::test(start_paused = true)]
 async fn a_refused_block_backs_off_the_refresh_up_to_its_cap_and_back() {
     let root = staking(DAYS_21).root;
@@ -1161,7 +1161,7 @@ fn rotating(top: u64) -> BTreeMap<u64, LightBlock> {
 }
 
 /// Droga od punktu do zapisanej wysokości, która nie mieści się w jednym terminie, idzie dalej od
-/// postępu (przegląd H1), a nie od punktu.
+/// postępu, a nie od punktu.
 #[tokio::test(start_paused = true)]
 async fn the_way_to_the_saved_header_keeps_its_progress_between_updates() {
     let t = Test::new(rotating(20), 20, DAYS_21);
@@ -1232,7 +1232,7 @@ async fn params_that_do_not_come_are_given_up_after_the_timeout() {
 }
 
 /// Termin, w którym bisekcja od czubka nie dochodzi do bloku, który by przyjęła: następna
-/// aktualizacja celuje we front poprzedniej, więc zaufanie idzie naprzód (M3 przeglądu).
+/// aktualizacja celuje we front poprzedniej, więc zaufanie idzie naprzód.
 #[tokio::test(start_paused = true)]
 async fn an_update_too_short_for_the_whole_bisection_goes_on_from_its_frontier() {
     let t = Test::new(rotating(20), 3, DAYS_21);
@@ -1249,7 +1249,7 @@ async fn an_update_too_short_for_the_whole_bisection_goes_on_from_its_frontier()
 }
 
 /// Blok dłuższy niż termin aktualizacji: pierwszy blok każdej aktualizacji idzie bez terminu,
-/// więc zaufanie i tak idzie naprzód (N1 drugiego przeglądu).
+/// więc zaufanie i tak idzie naprzód.
 #[tokio::test(start_paused = true)]
 async fn a_block_longer_than_the_timeout_still_moves_the_trust() {
     let t = Test::new(chain(1..=10, &staking(DAYS_21).root), 3, DAYS_21);
@@ -1264,8 +1264,7 @@ async fn a_block_longer_than_the_timeout_still_moves_the_trust() {
     .await;
 }
 
-/// Węzeł, który przestaje podawać swoją wysokość: odświeżenie idzie dalej do frontu bisekcji
-/// (N2 drugiego przeglądu).
+/// Węzeł, który przestaje podawać swoją wysokość: odświeżenie idzie dalej do frontu bisekcji.
 #[tokio::test(start_paused = true)]
 async fn the_frontier_is_kept_when_the_node_does_not_tell_its_height() {
     let t = Test::new(rotating(20), 3, DAYS_21);
@@ -1644,7 +1643,7 @@ async fn a_guard_with_its_own_trust_checks_the_delivered_checkpoint_itself() {
 }
 
 /// Zapisany stan z tym samym punktem, który nie przechodzi sprawdzeń bloku (podpisy, które nie są
-/// podpisami nagłówka, blok innego łańcucha), strażnik pomija w całości (M1 przeglądu 4b): błąd
+/// podpisami nagłówka, blok innego łańcucha), strażnik pomija w całości: błąd
 /// w dzienniku, wejście od punktu i nowy zapis, bez porównania skrótu.
 #[tokio::test(start_paused = true)]
 async fn a_saved_state_that_does_not_restore_enters_at_the_checkpoint() {
@@ -1781,7 +1780,7 @@ fn forked(fork: u64, top: u64, root: &[u8]) -> BTreeMap<u64, LightBlock> {
     blocks
 }
 
-/// H1 (przegląd zagrożeń 4b), rozwidlenie: nowy punkt poniżej rozwidlenia, a zapisany stan
+/// Rozwidlenie: nowy punkt poniżej rozwidlenia, a zapisany stan
 /// z innego odgałęzienia wyżej. Łańcuch od punktu ma na zapisanej wysokości inny skrót: start się
 /// zatrzymuje, a nie idzie po nowym odgałęzieniu.
 #[tokio::test(start_paused = true)]
@@ -1809,7 +1808,7 @@ async fn a_new_checkpoint_below_a_fork_does_not_cross_the_saved_branch() {
     assert!(refusal.contains("conflicts"), "{refusal}");
 }
 
-/// H1, reset aury z tym samym chain-id: nowy łańcuch od początku, inni walidatorzy, nowy punkt.
+/// Reset aury z tym samym chain-id: nowy łańcuch od początku, inni walidatorzy, nowy punkt.
 /// Zapisany stan starego łańcucha wyżej: dopóki nowy łańcuch jest niżej, bez zaufania z powodem;
 /// gdy dojdzie do zapisanej wysokości, inny skrót zatrzymuje start.
 #[tokio::test(start_paused = true)]

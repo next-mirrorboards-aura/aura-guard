@@ -1,4 +1,4 @@
-//! Przydziały w locie (przegląd K7, N1; przegląd K8, B1): przydział na tożsamość i limit całego
+//! Przydziały w locie: przydział na tożsamość i limit całego
 //! strażnika, liczone w jednostkach. Strażnik ma dwa: wywołania (jednostka to jedno wywołanie)
 //! i bajty ciał (jednostka to bajt).
 //!

@@ -1497,8 +1497,8 @@ async fn a_service_that_does_not_answer_times_out() {
     .expect("the stream is refused within its opening limit");
     let text = String::from_utf8_lossy(&answer.body);
     assert!(text.contains("service_unavailable"), "{text}");
-    // gRPC to strumień także do metody unarnej: strażnik nie zna rodzaju metody (przegląd
-    // zagrożeń K18.6, 4), więc ma limit otwarcia, nie limit unary.
+    // gRPC to strumień także do metody unarnej: strażnik nie zna rodzaju metody, więc ma limit
+    // otwarcia, nie limit unary.
     let answer = tokio::time::timeout(
         PATIENCE,
         send_raw(
@@ -1523,8 +1523,8 @@ async fn a_service_that_does_not_answer_times_out() {
     drop(service);
 }
 
-/// Akcja bez strumienia trwa dłużej niż limit otwarcia strumienia i przechodzi (przegląd K8, B2),
-/// a bajty jej ciała wracają, gdy usługa je weźmie, nie dopiero z odpowiedzią (B1): pierwsze
+/// Akcja bez strumienia trwa dłużej niż limit otwarcia strumienia i przechodzi,
+/// a bajty jej ciała wracają, gdy usługa je weźmie, nie dopiero z odpowiedzią: pierwsze
 /// ciało zajmuje cały przydział, a drugie wywołanie tej samej tożsamości przechodzi w trakcie
 /// pierwszego.
 #[tokio::test(flavor = "multi_thread")]
@@ -1690,7 +1690,7 @@ async fn a_new_caller_starts_with_many_calls_at_once() {
     echo.stop().await;
 }
 
-/// M3 przeglądu planu dodatku 2: pamięć nonce i okno wywołania liczą w tej samej jednostce
+/// Pamięć nonce i okno wywołania liczą w tej samej jednostce
 /// (ms). Powtórka w ostatniej milisekundzie okna (t + `PAST_MS`) to `nonce_used`, nie wywołanie,
 /// które przechodzi; milisekundę później już `time_outside_window`.
 #[tokio::test(flavor = "multi_thread")]
@@ -2085,8 +2085,8 @@ fn enveloped(body: &[u8]) -> Vec<u8> {
     [&[0][..], &length, body].concat()
 }
 
-/// Bajty ciał w locie (przegląd K8, B1): ciało zajmuje swój `Content-Length`; każda tożsamość ma przydział mniejszy niż limit strażnika, więc jedna nie
-/// zablokuje innych.
+/// Bajty ciał w locie: ciało zajmuje swój `Content-Length`; każda tożsamość ma przydział mniejszy niż
+/// limit strażnika, więc jedna nie zablokuje innych.
 #[tokio::test(flavor = "multi_thread")]
 async fn body_bytes_are_limited_per_identity_and_in_total() {
     let chain = FakeChain::new();
@@ -2164,7 +2164,7 @@ async fn body_bytes_are_limited_per_identity_and_in_total() {
     echo.stop().await;
 }
 
-/// Druga warstwa (przegląd K8): odpowiedź węzła o innej tożsamości, niż o którą pytano, to
+/// Druga warstwa: odpowiedź węzła o innej tożsamości, niż o którą pytano, to
 /// łańcuch, któremu nie można wierzyć.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_about_another_identity_is_a_chain_that_cannot_be_trusted() {
@@ -2234,8 +2234,8 @@ async fn a_delegation_that_ends_while_the_body_arrives_is_refused() {
     echo.stop().await;
 }
 
-/// Tożsamość i brak odwołania są prawdą tylko na korzeniu, który jeszcze żyje (przegląd K12,
-/// N2): korzeń, który kończy życie, zanim przyjdzie ciało, nie przepuszcza wywołania.
+/// Tożsamość i brak odwołania są prawdą tylko na korzeniu, który jeszcze żyje:
+/// korzeń, który kończy życie, zanim przyjdzie ciało, nie przepuszcza wywołania.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_root_that_passes_its_age_while_the_body_arrives_refuses_the_call() {
     let (chain, echo, guard) = pair().await;
@@ -2894,7 +2894,7 @@ async fn the_pinned_policy_of_the_service_lets_the_caller_in_or_not() {
 }
 
 /// Zmiana bramki w trakcie ciała: wywołanie ocenione na starej bramce nie idzie do usługi
-/// (FW-262, przegląd zagrożeń KP3, H1).
+/// (FW-262).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gate_that_changes_while_the_body_comes_stops_the_call_before_the_service() {
     let bodies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3017,8 +3017,8 @@ async fn an_open_stream_ends_when_the_gate_stops_letting_the_caller_in() {
     }
 }
 
-/// Migawka bez wiązania z instancją wywołania odmawia, zanim stan strażnika za nią nadąży
-/// (przegląd zagrożeń K18.6, 1): wiązanie gdzie indziej to `unbound` z licznikiem wiązania
+/// Migawka bez wiązania z instancją wywołania odmawia, zanim stan strażnika za nią nadąży:
+/// wiązanie gdzie indziej to `unbound` z licznikiem wiązania
 /// w nagłówku i bez danych najmu, a nowsze wiązanie z tym strażnikiem to `other_guard` z wersją
 /// katalogu. Strażnik nie pyta wtedy łańcucha.
 #[tokio::test(flavor = "multi_thread")]

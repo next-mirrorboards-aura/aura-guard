@@ -4,8 +4,8 @@
 //! dostaje werdykt, a jej ciało ([`crate::response`]) budzi się i ją kończy.
 //!
 //! Odpowiedzi żyją tylko w obsłudze ([`Stage::Serving`]): gdy strażnik przechodzi w odmowę,
-//! rejestr zamyka każdą z odmową [`Reason::NotServing`] od razu, nie przy następnej migawce
-//! (N1 przeglądu kodu K17 S3), a poza obsługą nie wpisuje nowych.
+//! rejestr zamyka każdą z odmową [`Reason::NotServing`] od razu, nie przy następnej migawce, a poza
+//! obsługą nie wpisuje nowych.
 //!
 //! Utrata wiązania usługi z tym strażnikiem (FW-316, K18.6) zamyka inaczej: przy przejściu
 //! w [`Stage::Unbound`], przy zmianie instancji strażnika albo przy migawce, której wiązanie nie
@@ -293,10 +293,9 @@ impl Registry {
 
     /// Wpis odpowiedzi wywołania ocenionego jako `judged`, z kluczem sprawdzonym na migawce, która
     /// żyje do `proven`; `None`, gdy bieżąca migawka jest inna: klucz trzeba na niej sprawdzić, zanim
-    /// wywołanie wejdzie. Odmowa poza obsługą, dla innej
-    /// instancji niż bieżąca ([`Reason::OtherGuard`], przegląd zagrożeń K18.6, 1), gdy nie ma
-    /// żywej migawki albo gdy bieżąca migawka ma inną epokę bramki, a wywołanie na niej nie
-    /// przechodzi albo jej wiązanie nie wskazuje instancji wywołania.
+    /// wywołanie wejdzie. Odmowa poza obsługą, dla innej instancji niż bieżąca
+    /// ([`Reason::OtherGuard`]), gdy nie ma żywej migawki albo gdy bieżąca migawka ma inną epokę
+    /// bramki, a wywołanie na niej nie przechodzi albo jej wiązanie nie wskazuje instancji wywołania.
     pub(crate) fn enter(
         self: &Arc<Self>,
         judged: Judged,
@@ -526,8 +525,7 @@ impl Registry {
 
 /// Czy wywołanie `judged` straciło swoje wiązanie: strażnik nie obsługuje (`serving` to
 /// instancja bieżącej obsługi) albo obsługuje inną instancją, albo żywa migawka `live` ma
-/// wiązanie, które nie wskazuje instancji wywołania (migawka przed stanem, przegląd zagrożeń
-/// K18.6, 1).
+/// wiązanie, które nie wskazuje instancji wywołania (migawka przed stanem).
 fn moved(
     serving: Option<[u8; INSTANCE_LENGTH]>,
     live: Option<&Published>,
@@ -1020,9 +1018,9 @@ pub(crate) mod tests {
     }
 
     /// Przejście w odmowę zamyka od razu każdą odpowiedź w locie z [`Reason::NotServing`]
-    /// i szczegółem bez powodu, a poza obsługą rejestr nie wpisuje nowych (N1 przeglądu S3).
+    /// i szczegółem bez powodu, a poza obsługą rejestr nie wpisuje nowych.
     /// Czas stoi: werdykt przed [`REVIEW_TICK`] mogło dać tylko przebudzenie zmianą stanu, gdy
-    /// ocena czekała już w `select!` (M2 przeglądu kodu S4).
+    /// ocena czekała już w `select!`.
     #[tokio::test(start_paused = true)]
     async fn refusing_closes_every_answer_at_once() {
         let (_sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
@@ -1065,8 +1063,8 @@ pub(crate) mod tests {
 
     /// Nowe wywołanie wchodzi tylko z instancją i licznikiem wiązania bieżącej obsługi
     /// ([`Reason::OtherGuard`] z wersją katalogu), a ocenione na innej epoce tylko, gdy wiązanie
-    /// bieżącej migawki wskazuje jego instancję (przegląd zagrożeń K18.6, 1); poza obsługą bez
-    /// wiązania [`Reason::Unbound`] z licznikiem wiązania.
+    /// bieżącej migawki wskazuje jego instancję; poza obsługą bez wiązania
+    /// [`Reason::Unbound`] z licznikiem wiązania.
     #[test]
     fn an_entry_needs_the_instance_and_the_binding_of_the_current_run() {
         let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
@@ -1135,7 +1133,7 @@ pub(crate) mod tests {
 
     /// Utrata wiązania (stan bez wiązania, nowa instancja albo migawka, której wiązanie nie
     /// wskazuje instancji wywołania) kończy strumienie w toku odmową [`Reason::Moved`],
-    /// a wywołania bez strumienia biegną dalej (K18.6, plan 6).
+    /// a wywołania bez strumienia biegną dalej (K18.6).
     #[test]
     fn a_lost_binding_moves_the_streams_and_lets_the_unary_calls_end() {
         let (sender, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));

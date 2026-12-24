@@ -1,4 +1,4 @@
-//! Życie strażnika przez [`aura_guard::life::live`] (plan K17 S3, L5; S4; K18.6): dostawa klucza
+//! Życie strażnika przez [`aura_guard::life::live`] (plan K17 S3, S4; K18.6): dostawa klucza
 //! stanu z FW-309 i dowodem trzymania klucza, start do wysokości z pakietu, obsługa za wiązaniem
 //! usługi z migawek (instancja na wiązanie, token w pliku przy pierwszej obsłudze), wywołania
 //! podpisane przed nią, odmowa na zawsze bez końca procesu i koniec tylko po awarii. Lekkiego
@@ -415,7 +415,7 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
     assert_eq!(world.deliver(delivered(KEY, ago(10), 5)).await, Ok(now()));
     let handed = world.handed().await;
     assert!(format!("{:?}", handed.key).contains(".."));
-    // Każda następna dostawa przed obsługą: strażnik ma klucz, ale mówi, na co czeka (L1).
+    // Każda następna dostawa przed obsługą: strażnik ma klucz, ale mówi, na co czeka.
     let held = world
         .deliver(delivered([1; 32], ago(5), 5))
         .await
@@ -446,7 +446,7 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
         "not_serving",
     );
     assert!(message.contains("is starting"), "{message}");
-    // Powód stanu (N2) idzie do dziennika, nie do dzwoniącego.
+    // Powód stanu idzie do dziennika, nie do dzwoniącego.
     assert!(!message.contains("height"), "{message}");
 
     world.chain.state(5);
@@ -546,7 +546,7 @@ async fn a_call_signed_for_an_earlier_run_of_the_guard_is_refused() {
     );
 }
 
-/// Błąd trwały lekkiego klienta (M5): strażnik odmawia wszystkiego z powodem, ale nie kończy
+/// Błąd trwały lekkiego klienta: strażnik odmawia wszystkiego z powodem, ale nie kończy
 /// procesu; kończy go dopiero awaria odświeżania korzenia.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lasting_error_of_the_light_client_refuses_everything_without_ending() {
@@ -567,7 +567,7 @@ async fn a_lasting_error_of_the_light_client_refuses_everything_without_ending()
     );
     assert!(message.contains("refuses all calls"), "{message}");
     assert!(!message.contains("header 7"), "{message}");
-    // Plik tokenu zostaje (L6): usługa nie traci tokenu, który zna.
+    // Plik tokenu zostaje: usługa nie traci tokenu, który zna.
     assert!(world.token_file.exists());
     assert!(!world.life.is_finished());
     let held = world.deliver(delivered(KEY, ago(1), 1)).await.unwrap_err();
@@ -598,7 +598,7 @@ async fn a_failed_light_client_ends_the_guard() {
     assert!(matches!(ended, Ended::Light(_)), "{ended}");
 }
 
-/// Token, którego strażnik nie zapisze, to odmowa na zawsze z powodem (L6).
+/// Token, którego strażnik nie zapisze, to odmowa na zawsze z powodem.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_token_the_guard_cannot_write_refuses_everything() {
     let files = tempfile::tempdir().unwrap();
@@ -629,7 +629,7 @@ async fn a_delivery_closed_before_any_secrets_refuses_everything() {
 }
 
 /// Start otwiera katalog stanu od razu: zajęty katalog to błąd przed obsługą. Tak samo plik
-/// tokenu w katalogu stanu (L4).
+/// tokenu w katalogu stanu.
 #[tokio::test(flavor = "multi_thread")]
 async fn start_opens_the_state_directory_before_serving() {
     let state = tempfile::tempdir().unwrap();
@@ -716,7 +716,7 @@ async fn of_two_deliveries_at_once_the_guard_takes_one() {
     ));
 }
 
-/// Cała droga klucza stanu z prawdziwym pakietem (M9): nadawca pieczętuje dla raportu komórki,
+/// Cała droga klucza stanu z prawdziwym pakietem: nadawca pieczętuje dla raportu komórki,
 /// komórka otwiera pakiet swoim kluczem HPKE i wyjmuje klucz stanu, strażnik go przyjmuje,
 /// a nadawca sprawdza dowód trzymania swoim kluczem stanu.
 #[tokio::test(flavor = "multi_thread")]
@@ -864,7 +864,7 @@ async fn the_guard_follows_the_binding_of_its_service() {
         .until(|stage| matches!(stage, Stage::Unbound { sequence: 2, .. }))
         .await;
     unbound(&world, first, 2).await;
-    // Dostawa bez wiązania: strażnik ma klucz, ale nie daje dowodu trzymania klucza (K18.6, C),
+    // Dostawa bez wiązania: strażnik ma klucz, ale nie daje dowodu trzymania klucza (K18.6),
     // a stan dla komórki jest ogólny.
     let held = world.deliver(delivered(KEY, ago(1), 1)).await.unwrap_err();
     let DeliveryRefused::KeyHeld { stage } = &held else {
