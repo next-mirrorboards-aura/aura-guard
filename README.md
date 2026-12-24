@@ -673,7 +673,8 @@ wiązanie usługi na łańcuchu). Limit pamięci swojego kontenera czyta z `AURA
 ([Pamięć](#pamięć)). Skrót
 konfiguracji (`Config::config_hash`) liczy strażnik z podanych zmiennych swoich kopert, z wartościami
 bez przycinania, tak jak nadawca z koperty w SDL. Wartość spoza UTF-8 zatrzymuje strażnika tylko
-w zmiennej z jego przedrostkiem; pozostałych zmiennych procesu nie czyta.
+w zmiennej z jego przedrostkiem. Nieznana zmienna `AURA_*` albo `KOREA_*` to odmowa startu,
+a pozostałych zmiennych procesu strażnik nie czyta.
 
 Port strażnika przyjmuje tylko HTTP/2 (h2c): połączenie HTTP/1.1 kończy się od razu, z wpisem
 w dzienniku. Sondy zdrowia na nim nie ma; gotowość komórki podaje `aura-cell` na swoim porcie sondy.
@@ -716,7 +717,8 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
 - Miejsce i adres są w kopercie `aura_shared` i muszą być te same co w wiązaniu usługi. Skrót
   konfiguracji ich nie obejmuje.
 - Klucz stanu jest w pliku, który daje provider. Strażnik nie bierze pakietów, więc
-  `AURA_GUARD_SENDER` i `AURA_GUARD_EPOCH` to odmowa startu. Dlatego działa tylko na `aura-localnet`:
+  `AURA_GUARD_SENDER` i `AURA_GUARD_EPOCH` to odmowa startu. Punktu kontrolnego z dostawy
+  też nie dostaje, ma tylko ten z koperty, więc odmową jest także `AURA_GUARD_OPERATOR`. Dlatego działa tylko na `aura-localnet`:
   gdzie indziej klucz da usługa kluczy.
 - Serwer usługi pyta strażnika o aurę na gnieździe uniksowym (`aura.guard.v1.Ledger`): `Resources`
   daje do 100 wpisów zasobów z jednego stanu z ich życiem, a `Locate` miejsce innej wspólnej usługi.
@@ -731,7 +733,8 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
 - Gniazdo przyjmuje najwyżej 16 połączeń naraz, wspólnie dla `Ledger` i `Relay`. Program, który zajmie
   wszystkie, np. długimi odczytami `Relay`, dostaje dalej odpowiedzi `Ledger` na swoich połączeniach,
   a nowe połączenie czeka, aż któreś się zwolni. Do gniazda wchodzi tylko ten sam użytkownik, więc to
-  ten sam program: szkodzi sobie. Wywołań z sieci to nie dotyka: mają port strażnika i własne granice.
+  ten sam program: szkodzi sobie. Wywołania z sieci mają port strażnika i własne połączenia, a miejsca
+  odczytów łańcuchów dzielą z pytaniami `Ledger`.
 - Ten sam użytkownik oznacza, że serwer usługi może czytać klucz stanu strażnika i pisać w jego
   katalogu stanu: strażnik nie jest od niego oddzielony. Na `aura-localnet` to wystarcza; gdzie
   indziej strażnik i serwer muszą działać jako osobni użytkownicy.

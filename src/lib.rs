@@ -28,8 +28,8 @@
 //! 7. miejsce wywołania w locie ([`quota`]): przydział tożsamości i limit strażnika;
 //! 8. ciało w jednym buforze: bajty z `Content-Length`, a bez niego po 64 KiB, w przydziale
 //!    bajtów ciał tożsamości i w limicie strażnika ([`quota`]); najwyżej tyle bajtów w terminie, który
-//!    rośnie z tym, co przyszło ([`Settings::body_timeout`]). Gdy w tym czasie przyszedł nowszy
-//!    korzeń, klucz dzwoniącego jeszcze raz na nim. Potem skrót ciała z podpisu i znów okno wywołania
+//!    rośnie z tym, co przyszło ([`Settings::body_timeout`]). Potem skrót ciała z podpisu, a gdy w tym
+//!    czasie przyszedł nowszy korzeń, klucz dzwoniącego jeszcze raz na nim, i znów okno wywołania
 //!    i okres delegacji. Bajty wracają, gdy usługa weźmie ciało;
 //! 9. pamięć nonce ([`nonces`]), na tym samym odczycie zegara co ostatnie okna;
 //! 10. przekazanie, z odpowiedzią usługi (nagłówkami) w [`Settings::stream_timeout`] dla strumienia

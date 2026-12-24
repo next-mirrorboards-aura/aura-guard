@@ -25,7 +25,9 @@ use aura_chain_sdk::proto::akash::escrow::types::v1::{
     AccountState, Balance, State as EscrowState,
 };
 use aura_chain_sdk::proto::akash::market::v1::{self as market_v1, lease::State as LeaseState};
-use aura_chain_sdk::proto::aura::catalog::v1::Binding;
+use aura_chain_sdk::proto::aura::catalog::v1::{
+    Binding, QueryBindingsRequest, QueryBindingsResponse, ServiceBinding,
+};
 use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::locate_request::Service as Asked;
 use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::mirrorboards_proven_request::Entry as AskedIdentity;
 use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::proven_request::Entry as AskedEntry;
@@ -44,8 +46,9 @@ use aura_chain_testing::stores::Stores;
 use aura_guard::clock::{Clock, GuardClock};
 use aura_guard::gate::{Bound, GateState};
 use aura_guard::ledger::{
-    Aura, AuraNode, CALLERS_PER_ROOT, Expiry, Found, Ledger, LedgerError, Located, MAX_CLOCK_DRIFT,
-    Mirrorboards, NotLocated, ProvenLedger, Seen, Serving, Sought, Stale, Standing, View,
+    AURA_CONTENT_MESSAGE_LIMIT, AURA_MESSAGE_LIMIT, Aura, AuraNode, CALLERS_PER_ROOT, Expiry,
+    Found, Ledger, LedgerError, Located, MAX_CLOCK_DRIFT, Mirrorboards, NotLocated, ProvenLedger,
+    Seen, Serving, Sought, Stale, Standing, View,
 };
 use aura_guard::local::relay::{Installation, RELAY_READS};
 use aura_guard::ratchet::Ratchet;
@@ -56,6 +59,8 @@ use aura_policy::pinned::Unready;
 use buffa::Message as _;
 use connectrpc::ErrorCode;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
+use korea::envelope::{Envelope as _, Variables};
+use korea::server::{Server, ServerEnvelope};
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{
     REVOCATIONS_PREFIX, identity_key, name_key, numbers_key, revocation_key,
@@ -1238,6 +1243,33 @@ async fn the_reads_of_both_chains_share_one_bound() {
     assert_eq!(asked() - before, 2 * OF_EACH, "the rest asks after them");
 }
 
+/// `Relay` ma własne miejsca: strona wiązań przychodzi także wtedy, gdy odczyty dzwoniących zajęły
+/// wszystkie wspólne, a węzeł Mirrorboards milczy.
+#[tokio::test(start_paused = true)]
+async fn the_relay_reads_while_callers_hold_every_shared_place() {
+    let s = fetched(Duration::from_secs(5)).await;
+    trusted(&s, aura_state(&s) + 1);
+    let view = s.ledger.view().await.unwrap();
+    let before = s.node.asked().len();
+    s.node.0.silent.store(true, Ordering::SeqCst);
+    let callers = futures::future::join_all((0..READS_AT_ONCE).map(|key| {
+        let view = &view;
+        async move { view.revocation(7, &key.to_be_bytes()).await }
+    }));
+    let relay = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(s.node.asked().len() - before, READS_AT_ONCE);
+        tokio::time::timeout(Duration::from_secs(1), s.ledger.relay_bindings(&[]))
+            .await
+            .expect("the relay does not wait for a shared place")
+            .unwrap()
+    };
+    tokio::select! {
+        _ = callers => panic!("the node is silent, so no caller has an answer yet"),
+        page = relay => assert_eq!(page.services, [7]),
+    }
+}
+
 /// Odczyt, który trwał, aż nagłówek przekroczył limit wieku, nie daje wyniku (przegląd K12, N2),
 /// a widok mówi, kiedy jego korzeń kończy życie.
 #[tokio::test]
@@ -1400,6 +1432,68 @@ async fn the_aura_node_gives_the_header_of_the_light_client() {
     assert_eq!(node.header().await.unwrap(), header);
     let _previous = sender.send_replace(Err("the trust in the aura header 12 expired".to_owned()));
     refused(node.header().await, "expired");
+}
+
+/// Stronę wiązań węzeł aury czyta przez gRPC z limitem odpowiedzi z treścią: strona większa niż
+/// [`AURA_MESSAGE_LIMIT`] przychodzi cała, a ponad [`AURA_CONTENT_MESSAGE_LIMIT`] to błąd.
+#[tokio::test]
+async fn the_aura_node_reads_a_page_of_bindings_up_to_the_limit_of_contents() {
+    let page = |bytes_each: usize| QueryBindingsResponse {
+        bindings: (1..=100)
+            .map(|service| ServiceBinding {
+                service,
+                binding: Binding {
+                    address: "a".repeat(bytes_each),
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let (large, too_large) = (page(1_000), page(1_700));
+    let limits = AURA_MESSAGE_LIMIT + 1..=AURA_CONTENT_MESSAGE_LIMIT;
+    assert!(limits.contains(&large.encode_to_vec().len()));
+    assert!(too_large.encode_to_vec().len() > AURA_CONTENT_MESSAGE_LIMIT);
+
+    // Pierwsza strona mieści się w limicie, a po kluczu [1] już nie.
+    let router = connectrpc::Router::new().route(
+        "aura.catalog.v1.Query",
+        "Bindings",
+        connectrpc::handler_fn(
+            move |_: connectrpc::RequestContext, request: QueryBindingsRequest| {
+                let first = request
+                    .pagination
+                    .as_option()
+                    .is_none_or(|page| page.key.is_empty());
+                let answer = if first { &large } else { &too_large }.clone();
+                async move { Ok(connectrpc::Response::new(answer)) }
+            },
+        ),
+    );
+    let envelope = ServerEnvelope::read(&Variables::from_pairs([
+        ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
+        ("KOREA_SERVER_SHUTDOWN_NOTICE", "50ms"),
+    ]))
+    .unwrap();
+    let server = Server::bind(&envelope).await.unwrap();
+    let uri = format!("http://{}", server.local_addr()).parse().unwrap();
+    let served = tokio::spawn(server.serve(router, &[], std::future::pending()));
+
+    let (_sender, latest) =
+        tokio::sync::watch::channel(Err("no trusted aura header yet".to_owned()));
+    let node = AuraNode::new(uri, latest);
+    let asked =
+        |after: &'static [u8]| tokio::time::timeout(Duration::from_secs(10), node.bindings(after));
+    let services = asked(&[])
+        .await
+        .expect("the node answers")
+        .unwrap()
+        .services;
+    assert_eq!(services, (1..=100).collect::<Vec<u64>>());
+    refused(asked(&[1]).await.expect("the node answers"), "aura: ");
+    served.abort();
 }
 
 /// Stan bramki ostatniej migawki i jej epoka.

@@ -10,8 +10,9 @@
 //! jego część stała to `FIXED + RELAY`; rachunek strażnika komórki jej nie ma.
 //!
 //! Limit podaje ten, kto uruchamia kontener (operator, z limitu samego kontenera): jego brak albo
-//! wartość poniżej [`SMALLEST`] to odmowa startu. Zła wartość daje najwyżej niedostępność; żadne
-//! sprawdzenie od niej nie zależy, więc nie leży w skrócie konfiguracji strażnika.
+//! wartość poniżej [`SMALLEST`], a u strażnika wspólnej usługi poniżej [`SMALLEST_SHARED`], to odmowa
+//! startu. Zła wartość daje najwyżej niedostępność; żadne sprawdzenie od niej nie zależy, więc nie
+//! leży w skrócie konfiguracji strażnika.
 
 use std::num::NonZeroU32;
 use std::time::Duration;
