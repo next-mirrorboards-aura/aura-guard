@@ -26,7 +26,7 @@ use crate::refusal::Refusal;
 use crate::waiting::Line;
 
 /// Klucz dzwoniącego z faktami, które go wpuściły.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Credential {
     /// Numer tożsamości dzwoniącego.
     pub identity: u64,
@@ -38,8 +38,34 @@ pub(crate) struct Credential {
     pub kind: Kind,
 }
 
+/// To, o co [`still`] pyta łańcuchy: jedno pytanie dla wszystkich delegacji tego samego klucza. Końca
+/// okresu tu nie ma, bo pilnuje go zegar, a nie łańcuch.
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Asked {
+    identity: u64,
+    identity_key: Vec<u8>,
+    key: Vec<u8>,
+    /// Aura i miejsce z delegacji usługi.
+    service: Option<(String, Here)>,
+}
+
+impl Credential {
+    /// O co strażnik pyta w sprawie tego klucza.
+    pub(crate) fn asked(&self) -> Asked {
+        Asked {
+            identity: self.identity,
+            identity_key: self.identity_key.clone(),
+            key: self.key.clone(),
+            service: match &self.kind {
+                Kind::Client { .. } => None,
+                Kind::Service { installation, at } => Some((installation.clone(), at.clone())),
+            },
+        }
+    }
+}
+
 /// Rodzaj delegacji z tym, co do niego należy.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// Klucz urządzenia.
     Client {

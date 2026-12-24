@@ -37,7 +37,7 @@ use tokio::sync::watch;
 use mirrorboards_chain_sdk::call::INSTANCE_LENGTH;
 
 use crate::Settings;
-use crate::caller::{self, Credential};
+use crate::caller::{self, Asked, Credential};
 use crate::check::bound_here;
 use crate::gate::GateState;
 use crate::ledger::{Expiry, Ledger, Published, View};
@@ -448,7 +448,7 @@ impl Registry {
     async fn recheck<L: Ledger>(&self, settings: &Settings, ledger: &L) {
         // Odpowiedzi przed widokiem: każda weszła na migawce nie nowszej niż ta, na której strażnik ją
         // teraz sprawdza.
-        let mut open: HashMap<Arc<Credential>, Vec<Arc<Open>>> = HashMap::new();
+        let mut open: HashMap<Asked, Vec<Arc<Open>>> = HashMap::new();
         for entry in self
             .entries
             .lock()
@@ -457,7 +457,7 @@ impl Registry {
             .values()
             .filter(|entry| !entry.has_verdict())
         {
-            open.entry(Arc::clone(&entry.judged.credential))
+            open.entry(entry.judged.credential.asked())
                 .or_default()
                 .push(Arc::clone(entry));
         }
@@ -473,8 +473,9 @@ impl Registry {
             !answers.is_empty()
         });
         futures::stream::iter(open)
-            .for_each_concurrent(CREDENTIALS_AT_ONCE, async |(credential, answers)| {
-                match caller::still(settings, Line::Guard, &view, &credential).await {
+            .for_each_concurrent(CREDENTIALS_AT_ONCE, async |(_, answers)| {
+                let credential = &answers[0].judged.credential;
+                match caller::still(settings, Line::Guard, &view, credential).await {
                     Ok(()) => {
                         for answer in answers {
                             answer.prove(expires.clone());

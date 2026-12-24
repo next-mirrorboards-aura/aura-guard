@@ -3650,6 +3650,38 @@ async fn watched(
     })
 }
 
+/// Jedno pytanie o klucz nie łączy okresów jego delegacji: po nowym korzeniu każdy strumień kończy się
+/// w terminie swojej, ani wcześniej, ani później, a pozostałe biegną dalej.
+#[tokio::test(flavor = "multi_thread")]
+async fn streams_of_one_key_end_each_with_its_own_delegation() {
+    let (chain, echo, guard) = pair().await;
+    let began = now().seconds;
+    let mut streams = Vec::new();
+    for lasts in [3600, 3, 7200, 5] {
+        let delegation = delegation_of(1, &MANIA, began - 60, began + lasts);
+        streams.push((lasts, watched(&guard, delegation).await));
+    }
+    let before = chain.queries();
+    chain.state(10);
+    let (short, long): (Vec<_>, Vec<_>) = streams.into_iter().partition(|(lasts, _)| *lasts < 60);
+    for (lasts, stream) in short {
+        rejected(
+            &ended(stream).await,
+            ErrorCode::Unauthenticated,
+            "delegation_expired",
+        );
+        assert!(now().seconds >= began + lasts, "{lasts} s ended too early");
+        assert!(long.iter().all(|(_, stream)| !stream.is_finished()));
+    }
+    // O tożsamość i o odwołanie jej klucza, raz dla wszystkich czterech.
+    assert_eq!(chain.queries() - before, 2);
+    for (_, stream) in long {
+        stream.abort();
+    }
+    guard.stop().await;
+    echo.stop().await;
+}
+
 /// Strumień kończy się z okresem delegacji swojego klucza, choć na łańcuchu nic się nie zmienia; strumień
 /// klucza, którego delegacja trwa, nie.
 #[tokio::test(flavor = "multi_thread")]
@@ -3673,9 +3705,12 @@ async fn a_stream_ends_with_its_delegation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_is_asked_about_once_for_all_its_streams() {
     let (chain, echo, guard) = pair().await;
+    let now = now().seconds;
     let mut streams = Vec::new();
-    for _ in 0..4 {
-        streams.push(watched(&guard, delegation()).await);
+    // Ten sam klucz z delegacjami, które kończą się w różnych chwilach.
+    for later in 0..4 {
+        let delegation = delegation_of(1, &MANIA, now - 60, now + 3600 + later);
+        streams.push(watched(&guard, delegation).await);
     }
     // Ostatnia migawka sprzed strumieni jest już sprawdzona, gdy przyjdzie następna.
     tokio::time::sleep(Duration::from_millis(300)).await;
