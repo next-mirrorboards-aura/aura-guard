@@ -372,7 +372,7 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
         world.deliver(delivered(KEY, later, 5)).await,
         Err(DeliveryRefused::IssuedLater { issued_at, .. }) if issued_at == later
     ));
-    // Pakiet otwarty dla innego adresata: każde pole osobno (M1 przeglądu kodu S4).
+    // Pakiet otwarty dla innego adresata: każde pole osobno.
     let other = |change: Change| {
         let mut key = delivered(KEY, ago(10), 5);
         change(&mut key);
@@ -481,7 +481,7 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
         answer.connect_error()
     );
     // W obsłudze następna dostawa to „już mam klucz” z dowodem trzymania klucza z pierwszej
-    // dostawy, nie z tej, dla klucza HPKE tej dostawy (M5 przeglądu planu S4).
+    // dostawy, nie z tej, dla klucza HPKE tej dostawy.
     let other_hpke = [0x4c; 32];
     let Ok(Accepted::AlreadyHeld { held }) = world
         .deliver_for(delivered([1; 32], ago(5), 9), other_hpke)
@@ -495,7 +495,7 @@ async fn the_guard_serves_after_its_secrets_and_a_trusted_aura_of_their_height()
 }
 
 /// Pakiet podpisany do 120 s po zegarze strażnika przechodzi (FW-309: nadawca nie zaokrągla
-/// czasu), a od przyjęcia zegar strażnika nie schodzi poniżej czasu podpisu (M1 przeglądu kodu).
+/// czasu), a od przyjęcia zegar strażnika nie schodzi poniżej czasu podpisu.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_package_signed_a_little_after_the_guard_clock_lifts_it() {
     let mut world = World::new().await;
@@ -696,7 +696,7 @@ const LEASE: &str = "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr/1/1/1/akash1ll
 const SENDER: &str = "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618";
 
 /// Dwie dostawy naraz przed przyjęciem: strażnik bierze pierwszą, a druga dostaje odmowę „mam
-/// klucz” ze stanem (M9 przeglądu planu S4).
+/// klucz” ze stanem.
 #[tokio::test(flavor = "multi_thread")]
 async fn of_two_deliveries_at_once_the_guard_takes_one() {
     let world = World::new().await;
@@ -864,7 +864,7 @@ async fn the_guard_follows_the_binding_of_its_service() {
         .await;
     unbound(&world, first, 2).await;
     // Dostawa bez wiązania: strażnik ma klucz, ale nie daje dowodu trzymania klucza (K18.6, C),
-    // a stan dla komórki jest ogólny (przegląd zagrożeń K18.6, 6).
+    // a stan dla komórki jest ogólny.
     let held = world.deliver(delivered(KEY, ago(1), 1)).await.unwrap_err();
     let DeliveryRefused::KeyHeld { stage } = &held else {
         panic!("the guard holds its key: {held}")
@@ -1005,7 +1005,7 @@ async fn an_unbound_guard_never_refuses_for_good() {
 
 /// Wiązanie z tym strażnikiem o niższym liczniku niż wiązanie bieżącej instancji nie wraca do
 /// obsługi z nową instancją: zapadka ledgera go nie przepuszcza, a gdyby jednak, strażnik jest
-/// bez wiązania (przegląd kodu K18.6, 3).
+/// bez wiązania.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lower_binding_of_this_guard_does_not_serve() {
     let mut world = World::new().await;

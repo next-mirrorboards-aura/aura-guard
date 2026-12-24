@@ -501,7 +501,7 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
     Wywołanie Connect bez strumienia ma `AURA_GUARD_UNARY_TIMEOUT`: nagłówki jego odpowiedzi
     przychodzą z całą odpowiedzią, więc to limit całej akcji. W gRPC i gRPC-Web nagłówki nie
     mówią, czy metoda jest strumieniem, a strażnik nie zna metody, więc metoda unarna gRPC też
-    musi dać nagłówki w limicie otwarcia (przegląd zagrożeń K18.6, 4).
+    musi dać nagłówki w limicie otwarcia.
     Strażnik usuwa nagłówki połączenia (także nazwane w `Connection`), `Forwarded`, każdy
     `X-Forwarded-*` i każdy `Aura-*` od dzwoniącego; nazwę z `_` traktuje jak z `-`. Dopisuje
     `Aura-Caller-Identity`, `Aura-Caller-Number`, `Aura-Caller-Namespace`, `Aura-Caller-Delegation`,
@@ -558,7 +558,7 @@ rozpakowywania. Większe dane idą przez XS3 (AF-Q143).
   dopisuje długość sam, a usługa spoza Korei musi ją wysyłać. To samo dotyczy każdej odpowiedzi
   bez kopert: statusu innego niż 200 i innej rodziny niż wywołanie.
 
-Świadome decyzje (przegląd zagrożeń RSL, 20.12.2026):
+Świadome decyzje:
 - Strażnik nie odróżnia dzwoniącemu swojej odmowy od błędu usługi. Usługa może wysłać ten sam
   tekst `<powód>: <szczegół>` w końcu strumienia albo w trailerach, a pełnego uwierzytelnienia
   końca Connect strażnik nie da bez parsowania JSON. `x` mówi więc „refused by the guard or the

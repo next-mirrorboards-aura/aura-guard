@@ -14,7 +14,7 @@
 //! 3. [`Stage::Starting`]: lekki klient aury biegnie z kluczem stanu i punktem kontrolnym z dostawy
 //!    (FW-332, [`crate::trust`]), a ledger odświeża korzeń.
 //!    Do pierwszej żywej migawki ledgera ze stanem aury co najmniej na progu strażnik dalej
-//!    wstaje (FW-309, przegląd zagrożeń K18.6, 3): stary pakiet nie cofa strażnika do aury sprzed
+//!    wstaje (FW-309): stary pakiet nie cofa strażnika do aury sprzed
 //!    swojego podpisu. Migawka poniżej progu to [`Stage::Starting`] z wysokością, bez względu na
 //!    jej wiązanie.
 //! 4. Obsługa za wiązaniem (FW-316, K18.6): strażnik słucha każdej migawki ledgera do końca
@@ -66,13 +66,12 @@ use crate::{Guard, Here, Settings};
 /// Najwięcej, o ile zegar strażnika może być wcześniejszy niż podpisany czas pakietu (FW-309):
 /// nadawca podpisuje dokładny czas, bez zaokrąglenia w dół, a zegar komórki może trochę odstawać.
 /// Od przyjęcia zegar strażnika i tak nie schodzi poniżej tego czasu ([`crate::clock`]), więc
-/// strażnik po restarcie nie wchodzi w obsługę przed końcem poprzedniego procesu (M1 przeglądu
-/// kodu S3).
+/// strażnik po restarcie nie wchodzi w obsługę przed końcem poprzedniego procesu.
 pub const CLOCK_LAG: Duration = Duration::from_secs(120);
 
 /// Adresat pakietu sekretów, którym jest ten strażnik: z tego `serve` składa odbiorcę pakietu
 /// (`aura_chain_sdk::secrets::Recipient`) i raport sekretów, a strażnik odmawia klucza z pakietu
-/// otwartego dla kogoś innego (M1 przeglądu kodu S4: jedno źródło, sprawdzone po obu stronach).
+/// otwartego dla kogoś innego (jedno źródło, sprawdzone po obu stronach).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Addressee {
     /// Najem komórki (`AURA_CELL_LEASE`).
@@ -168,8 +167,8 @@ pub enum DeliveryRefused {
         /// Zegar strażnika, sekundy Unix.
         now: u64,
     },
-    /// Strażnik ma już klucz stanu z wcześniejszego pakietu, ale nie obsługuje (L1 przeglądu
-    /// S3): pakiet z wysokością, której aura nie osiąga, nie wisi jako sukces. Nowy klucz to nowy
+    /// Strażnik ma już klucz stanu z wcześniejszego pakietu, ale nie obsługuje: pakiet
+    /// z wysokością, której aura nie osiąga, nie wisi jako sukces. Nowy klucz to nowy
     /// proces. Bez wiązania ([`Stage::Unbound`]) też, bez dowodu trzymania klucza (K18.6, C).
     #[error("the guard already holds a state key and does not serve: {stage}")]
     KeyHeld {
@@ -806,7 +805,7 @@ async fn write_token(token_file: &Path) -> Result<GuardToken, String> {
     }
 }
 
-/// Sprawdza katalog pliku tokenu `token_file` (L4 przeglądu kodu S3): należy do strażnika, nikt
+/// Sprawdza katalog pliku tokenu `token_file`: należy do strażnika, nikt
 /// inny w nim nie pisze i nie leży w katalogu stanu `state`. Kto pisze w tym katalogu, ten może
 /// zająć plik tymczasowy tokenu, a strażnik zapisuje token raz na życie (L6) i bez niego odmawia
 /// wszystkiego; katalog stanu trzyma za to dostawca (FW-305), a nie usługa, która czyta token.

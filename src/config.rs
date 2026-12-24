@@ -2,7 +2,7 @@
 //! obok koperty `korea_server`, którą czyta serwer. Kopert nie wolno uzupełniać zmiennymi, których
 //! strażnik nie zna: skrót podanych zmiennych wiąże pakiet sekretów
 //! (`aura_chain_sdk::cell::guard_config`), więc nieznana zmienna z przedrostkiem strażnika to
-//! odmowa startu (M3 przeglądu planu K17 S3), tak samo jak każda inna `AURA_*` i `KOREA_*`, której
+//! odmowa startu, tak samo jak każda inna `AURA_*` i `KOREA_*`, której
 //! nie ma ani w skrócie, ani na liście SDK z powodem. Najem komórki i usługę jej manifestu strażnik czyta
 //! z tych samych zmiennych co komórka (`AURA_CELL_LEASE` i `AURA_CELL_MANIFEST_SERVICE`, koperta
 //! [`CellEnvelope`]), których nie obejmuje skrót: najem wiąże raport komórki i pakiet, a oba
@@ -401,7 +401,7 @@ fn bytes_32(name: &str, text: &str) -> Result<[u8; 32], String> {
 /// Skrót jawnej konfiguracji strażnika `of` z podanych zmiennych jego kopert, z wartościami bez
 /// przycinania, tak jak liczy go nadawca z koperty w SDL. Zmienną z rodziny `AURA_*` albo `KOREA_*`,
 /// której SDK nie zna, odrzuca z nazwą. Wartości zmiennych poza skrótem nie czyta: zapis spoza UTF-8
-/// nie zatrzymuje strażnika (L1 przeglądu kodu S4).
+/// nie zatrzymuje strażnika.
 fn config_hash(of: GuardOf, variables: &Variables) -> Result<[u8; 32], String> {
     let mut pairs = Vec::new();
     for (name, value) in variables.pairs() {
@@ -1185,7 +1185,7 @@ mod tests {
     }
 
     /// Zmienna spoza przedrostków strażnika z wartością spoza UTF-8 nie zatrzymuje strażnika,
-    /// a zmienna strażnika spoza UTF-8 tak, z samą nazwą (L1 przeglądu kodu S4).
+    /// a zmienna strażnika spoza UTF-8 tak, z samą nazwą.
     #[test]
     fn only_the_variables_of_the_guard_must_be_utf8() {
         use std::ffi::OsString;
@@ -1292,7 +1292,7 @@ mod tests {
     /// Każda zmienna kopert strażnika ma w pliku SDK jedno miejsce: koperta z SDL
     /// (`Cell.spec.guard`), stała operatora albo adres, który ustawia aura-cell; operator i nadawca
     /// biorą je z tego pliku przez SDK Go, więc zmienna strażnika spoza pliku nie trafi do komórki
-    /// ani do skrótu konfiguracji (L4 przeglądu planu K17 S5).
+    /// ani do skrótu konfiguracji.
     #[test]
     fn every_variable_of_the_guard_is_in_the_file_of_the_sdk() {
         use korea::envelope::FieldKind;
