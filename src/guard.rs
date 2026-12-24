@@ -620,22 +620,27 @@ fn uncompressed(headers: &HeaderMap) -> Result<(), Refusal> {
 /// Jedyny typ treści wywołania cyklu życia zasobu: Connect unary z samą wiadomością protobuf.
 const LIFECYCLE_CONTENT_TYPE: &[u8] = b"application/proto";
 
+/// Odmowa wywołania cyklu życia zasobu w innej postaci niż [`LIFECYCLE_CONTENT_TYPE`].
+const LIFECYCLE_REFUSAL: &str = concat!(
+    "the guard takes a call of aura.kit.v1.Lifecycle only as application/proto ",
+    "without Content-Encoding",
+);
+
 /// Wywołanie cyklu życia zasobu ma jeden typ treści, [`LIFECYCLE_CONTENT_TYPE`], dokładnie
 /// i w jednym nagłówku: bez parametrów, bez innej wielkości liter, bez JSON, strumienia Connect
 /// i gRPC. Skarbiec podpisuje te wywołania po numerze zasobu z ciała, czytanym jako sama
 /// wiadomość protobuf (`aura_chain_sdk::resource::lifecycle`), więc usługa nie może dostać tego
-/// ciała w kodowaniu, które czyta inaczej. Kompresji odmawia już [`uncompressed`].
+/// ciała w kodowaniu, które czyta inaczej. Nagłówka `Content-Encoding` nie ma wcale, także
+/// z `identity`: kompresji odmawia już [`uncompressed`], a tu wywołanie ma jedną postać.
 fn lifecycle_body(headers: &HeaderMap) -> Result<(), Refusal> {
     let mut types = headers.get_all(header::CONTENT_TYPE).iter();
     let exact = types
         .next()
         .is_some_and(|value| value.as_bytes() == LIFECYCLE_CONTENT_TYPE)
-        && types.next().is_none();
+        && types.next().is_none()
+        && !headers.contains_key(header::CONTENT_ENCODING);
     if !exact {
-        return Err(Refusal::new(
-            Reason::RequestNotSupported,
-            "the guard takes a call of aura.kit.v1.Lifecycle only as application/proto",
-        ));
+        return Err(Refusal::new(Reason::RequestNotSupported, LIFECYCLE_REFUSAL));
     }
     Ok(())
 }
@@ -782,8 +787,8 @@ mod tests {
     use http::{HeaderMap, HeaderName, HeaderValue};
 
     use super::{
-        MAX_MESSAGE_BYTES, Reason, Refusal, content_length, encoded, lifecycle_body, response,
-        strip, uncompressed, whole_messages,
+        LIFECYCLE_REFUSAL, MAX_MESSAGE_BYTES, Reason, Refusal, content_length, encoded,
+        lifecycle_body, response, strip, uncompressed, whole_messages,
     };
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -831,10 +836,7 @@ mod tests {
             lifecycle_body(&headers(&[("content-type", "application/proto")])),
             Ok(())
         );
-        let refused = Err(Refusal::new(
-            Reason::RequestNotSupported,
-            "the guard takes a call of aura.kit.v1.Lifecycle only as application/proto",
-        ));
+        let refused = Err(Refusal::new(Reason::RequestNotSupported, LIFECYCLE_REFUSAL));
         assert_eq!(lifecycle_body(&HeaderMap::new()), refused);
         for value in [
             "application/json",
@@ -852,6 +854,17 @@ mod tests {
                 lifecycle_body(&headers(&[("content-type", value)])),
                 refused,
                 "{value:?}"
+            );
+        }
+        // Bez nagłówka `Content-Encoding`, także z `identity`.
+        for encoding in ["identity", "IDENTITY", "gzip", ""] {
+            assert_eq!(
+                lifecycle_body(&headers(&[
+                    ("content-type", "application/proto"),
+                    ("content-encoding", encoding),
+                ])),
+                refused,
+                "{encoding:?}"
             );
         }
         // Dwa nagłówki to dwa odczyty: także dwa razy ten sam typ.

@@ -4031,9 +4031,9 @@ async fn a_policy_without_the_lifecycle_paths_does_not_let_them_in() {
     service.stop().await;
 }
 
-/// Wywołanie cyklu życia idzie tylko jako Connect unary `application/proto` bez kompresji:
-/// JSON, gzip, ramka strumienia Connect i gRPC odpadają przed łańcuchem i ciałem, także
-/// z podpisem nad tymi bajtami.
+/// Wywołanie cyklu życia idzie tylko jako Connect unary `application/proto` bez nagłówka
+/// `Content-Encoding`: JSON, gzip, `identity`, ramka strumienia Connect i gRPC odpadają przed
+/// łańcuchem i ciałem, także z podpisem nad tymi bajtami.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lifecycle_call_comes_only_as_uncompressed_application_proto() {
     let (chain, bodies, service, guarding) = counted().await;
@@ -4043,6 +4043,11 @@ async fn a_lifecycle_call_comes_only_as_uncompressed_application_proto() {
         (
             "application/proto",
             Some(("content-encoding", "gzip")),
+            LIFECYCLE_BODY.to_vec(),
+        ),
+        (
+            "application/proto",
+            Some(("content-encoding", "identity")),
             LIFECYCLE_BODY.to_vec(),
         ),
         ("application/connect+proto", None, framed.clone()),

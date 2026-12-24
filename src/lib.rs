@@ -5,7 +5,8 @@
 //! wszystko poza nim przeszło:
 //! 1. żądanie to POST bez zapytania (metoda i zapytanie leżą poza podpisem), a ścieżka to
 //!    metoda usługi za strażnikiem albo jedna z czterech ścieżek cyklu życia zasobu
-//!    (`aura.kit.v1.Lifecycle`, FW-45), te tylko jako `application/proto`;
+//!    (`aura.kit.v1.Lifecycle`, FW-45), te tylko jako `application/proto`
+//!    bez `Content-Encoding`;
 //! 2. nagłówki `Aura-Delegation` i `Aura-Signature` (base64 kanoniczny, po jednym);
 //! 3. treść podpisu bez łańcucha i bez kryptografii (`call::screen`): łańcuch, cel równy
 //!    [`Settings::service_identity`], metoda, skrót delegacji, okno czasu;

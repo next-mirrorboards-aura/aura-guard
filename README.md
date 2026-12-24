@@ -512,7 +512,8 @@ rozpakowywania. Większe dane idą przez XS3 (AF-Q143).
   kompresji (0x01) i dla `application/grpc-web-text` (strażnik nie dekoduje base64);
 - na czterech ścieżkach cyklu życia zasobu odmowa `request_not_supported` dla każdego typu treści
   poza dokładnie jednym nagłówkiem `Content-Type: application/proto` (bez parametrów, bez innej
-  wielkości liter): bez JSON, strumienia Connect i gRPC. Skarbiec podpisuje te wywołania po
+  wielkości liter) i dla każdego nagłówka `Content-Encoding`, także `identity`: bez JSON,
+  strumienia Connect i gRPC. Skarbiec podpisuje te wywołania po
   numerze zasobu z ciała czytanym jako sama wiadomość protobuf, więc usługa nie może dostać tego
   ciała w kodowaniu, które czyta inaczej. Odmowa idzie przed łańcuchem i ciałem.
 
