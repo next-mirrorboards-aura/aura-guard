@@ -642,6 +642,27 @@ async fn a_delegation_ends_at_its_last_moment_also_after_the_body() {
     }
 }
 
+/// Ciało niezgodne z podpisem odpada przed drugim sprawdzeniem klucza: po nowym korzeniu nie kosztuje ani
+/// jednego pytania.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_that_is_not_the_signed_one_costs_no_question() {
+    let world = World::new(settings()).await;
+    let (go, may_go) = oneshot::channel();
+    let before = world.chain.queries();
+    let answer = world.call(signed(b"another body"), gated_body(BODY, may_go));
+    world.asked(before + PERSON).await;
+    world.chain.state(11);
+    go.send(()).unwrap();
+    refused(
+        &answer.await.unwrap(),
+        "unauthenticated",
+        "signature_invalid",
+    );
+    assert_eq!(world.chain.queries(), before + PERSON);
+    assert_eq!(world.bodies(), 0);
+    world.end().await;
+}
+
 /// Bez nowego korzenia ciało, które dochodzi długo, nie kosztuje ani jednego pytania więcej.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_new_root_a_late_body_costs_no_question() {

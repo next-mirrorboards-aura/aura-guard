@@ -399,6 +399,7 @@ impl<L: Ledger> Inner<L> {
         )
         .await?;
         whole_messages(response::family(&parts.headers), &body)?;
+        check::signed_body(&pending, &body, &self.settings, &self.clock)?;
 
         // Wpis przed przekazaniem, z kluczem dzwoniącego na bieżącym korzeniu: zmiana bramki od oceny
         // wywołania (w trakcie ciała) albo w trakcie czekania na nagłówki usługi kończy wywołanie odmową
@@ -414,7 +415,7 @@ impl<L: Ledger> Inner<L> {
 
         let identity = pending.caller().to_owned();
         let streaming = pending.judged().streaming;
-        let caller = check::after_body(pending, &body, &self.settings, &self.clock, &self.held)?;
+        let caller = check::after_body(pending, &self.clock, &self.held)?;
 
         let mut headers = parts.headers;
         strip(&mut headers);

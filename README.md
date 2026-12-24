@@ -479,9 +479,9 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    1 MiB (FW-294): każda koperta, a bez kopert (Connect bez strumienia) całe ciało. Ciało, które
    kończy się w kopercie, to `body_unreadable`. Jego SHA-256 musi się zgadzać z podpisem, a okno
    podpisu i okres delegacji nie mogą się skończyć, zanim ciało dojdzie. Gdy w trakcie ciała przyszedł
-   nowszy korzeń z aury, strażnik sprawdza na nim jeszcze raz klucz dzwoniącego: odwołanie, klucz
-   tożsamości i miejsce dzwoniącej usługi (krok 5); zmianę bramki ocenia rejestr. Na te sprawdzenia jest
-   razem jeden `AURA_GUARD_CHAIN_TIMEOUT`, a gdy łańcuch nie odpowie, odmową jest
+   nowszy korzeń z aury, strażnik po skrócie ciała sprawdza na nim jeszcze raz klucz dzwoniącego:
+   odwołanie, klucz tożsamości i miejsce dzwoniącej usługi (krok 5); zmianę bramki ocenia rejestr. Na te
+   sprawdzenia jest razem jeden `AURA_GUARD_CHAIN_TIMEOUT`, a gdy łańcuch nie odpowie, odmową jest
    `chain_unavailable`. Bez nowego korzenia nie ma ani jednego pytania więcej.
 9. Pamięć nonce (`src/nonces.rs`): jeden podpis przechodzi najwyżej raz. Wpis to numer tożsamości, czas podpisu
    i nonce. Miejsc jest stała liczba ([Pamięć](#pamięć)); gdy ich brakuje, strażnik zapomina najstarszy podpis
@@ -490,8 +490,8 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    to `call_overtaken` z czasem strażnika w nagłówku `aura-guard-time`. Taka odmowa nie mówi, czy to
    wywołanie już się wykonało. Próg sprawdza też krok 5, zaraz po podpisie, a rozstrzyga zapis,
    który odczytuje zegar z pamięcią na wyłączność. Zapis przychodzi po wpisie do rejestru odpowiedzi, więc
-   wywołanie, którego nie wpuści polityka zmieniona w czasie jego ciała, nie zużywa nonce. Restart zapomina wszystko; powtórkę zatrzymuje wtedy instancja strażnika
-   w podpisie. Gdy zegar strażnika ucieknie w przód i wróci, próg z tego czasu zostaje: tożsamości bez wpisów
+   wywołanie, którego nie wpuści polityka zmieniona w czasie jego ciała, nie zużywa nonce. Restart
+   zapomina wszystko; powtórkę zatrzymuje wtedy instancja strażnika w podpisie. Gdy zegar strażnika ucieknie w przód i wróci, próg z tego czasu zostaje: tożsamości bez wpisów
    dostają `call_overtaken`, dopóki zegar go nie minie. Restart strażnika zdejmuje próg bezpiecznie.
 10. Przekazanie przez h2c, z odpowiedzią usługi (nagłówkami) w limicie czasu. Strumień (Connect
     z typem treści `application/connect+…`, każde wywołanie gRPC i gRPC-Web) ma

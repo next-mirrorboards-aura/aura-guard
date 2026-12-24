@@ -2,9 +2,9 @@
 //! podpisu i nonce bez łańcucha, wiązanie usługi z tym strażnikiem w migawce (FW-316, K18.6),
 //! potem delegacja z łańcucha Mirrorboards, zaraz po niej podpis wywołania kluczem z niej,
 //! odwołanie, usługa strażnika na łańcuchu i bramka jej polityki, wszystko z jednego widoku
-//! ([`crate::ledger::View`]), czyli z jednej migawki. [`enter`]: wpis do rejestru odpowiedzi, z kluczem
-//! dzwoniącego sprawdzonym jeszcze raz, gdy w trakcie ciała przyszła nowsza migawka. [`after_body`]: skrót
-//! ciała, okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce. Zegar to zegar
+//! ([`crate::ledger::View`]), czyli z jednej migawki. [`signed_body`]: skrót ciała. [`enter`]: wpis do
+//! rejestru odpowiedzi, z kluczem dzwoniącego sprawdzonym jeszcze raz, gdy w trakcie ciała przyszła nowsza
+//! migawka. [`after_body`]: okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce. Zegar to zegar
 //! strażnika ([`crate::clock`]); czas wywołania, jego okno i pamięć nonce liczą się w
 //! milisekundach, jak czas podpisu (FW-311).
 
@@ -372,21 +372,24 @@ pub(crate) async fn enter<L: Ledger>(
         })
 }
 
-/// Kończy sprawdzenie ciałem `body`: skrót z podpisu, a potem na jednym zegarze, odczytanym
-/// z pamięcią nonce na wyłączność, okno wywołania, okres delegacji, życie korzenia, na którym
-/// sprawdzono dzwoniącego, i zapis nonce.
-pub(crate) fn after_body(
-    pending: Pending,
+/// Ciało `body` ma skrót z podpisu. Przed [`enter`]: ciało niezgodne z podpisem nie kosztuje pytania
+/// łańcucha.
+pub(crate) fn signed_body(
+    pending: &Pending,
     body: &[u8],
     settings: &Settings,
     clock: &Clock,
-    held: &Held,
-) -> Result<Caller, Refusal> {
+) -> Result<(), Refusal> {
     pending
         .call
         .check_body(body)
-        .map_err(|error| call_refusal(error, settings, clock))?;
+        .map_err(|error| call_refusal(error, settings, clock))
+}
 
+/// Kończy sprawdzenie wywołania, którego ciało już doszło: na jednym zegarze, odczytanym z pamięcią
+/// nonce na wyłączność, okno wywołania, okres delegacji, życie korzenia, na którym sprawdzono
+/// dzwoniącego, i zapis nonce.
+pub(crate) fn after_body(pending: Pending, clock: &Clock, held: &Held) -> Result<Caller, Refusal> {
     // Najpierw blokada, potem zegar: okno i pamięć muszą patrzeć na ten sam czas.
     let mut nonces = held.nonces.lock().expect("the nonce lock is not poisoned");
     let at = clock();
