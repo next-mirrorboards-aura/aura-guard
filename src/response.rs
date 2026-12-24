@@ -495,10 +495,18 @@ impl http_body::Body for Held {
                     this.phase = Phase::Cut("the stream of the service ended inside an envelope");
                     continue;
                 }
-                Poll::Ready(end) => {
+                // Powód zerwania zna tylko dziennik: z powodem h2 usługi brama uznałaby wywołanie za
+                // odrzucone i powtórzyłaby je, choć usługa już je dostała.
+                Poll::Ready(Some(Err(error))) => {
+                    tracing::warn!(%error, "the service broke off its answer");
+                    this.phase = Phase::Cut("the service broke off its answer");
+                    this.resources().take();
+                    continue;
+                }
+                Poll::Ready(None) => {
                     this.phase = Phase::Done;
                     this.resources().take();
-                    return Poll::Ready(end);
+                    return Poll::Ready(None);
                 }
             };
             // Werdykt, który przyszedł, gdy ramka była w drodze: ramka idzie już po nowej fazie,
@@ -1485,6 +1493,22 @@ mod tests {
         assert_eq!(data, Bytes::from_static(b"abc"));
         let end = held.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(end, connect_end());
+        assert!(held.frame().await.is_none());
+    }
+
+    /// Zerwana odpowiedź usługi kończy się błędem strażnika: jej powód h2 nie wychodzi dalej.
+    #[tokio::test]
+    async fn an_answer_the_service_breaks_off_does_not_carry_its_reason() {
+        let mut answer = open(Ok(Family::Grpc));
+        answer.send(envelope(0, b"abc")).await;
+        assert_eq!(answer.data().await, envelope(0, b"abc"));
+        let Answer {
+            mut held, service, ..
+        } = answer;
+        service.abort(std::io::Error::other("a stream that was refused").into());
+        let error = held.frame().await.unwrap().unwrap_err();
+        assert!(!error.is::<std::io::Error>() && error.source().is_none());
+        assert_eq!(error.to_string(), "the service broke off its answer");
         assert!(held.frame().await.is_none());
     }
 
