@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, UNIX_EPOCH};
 
 use aura_chain_sdk::checkpoint::{self as delivery, Delivered, OperatorKey};
@@ -176,6 +176,7 @@ impl Test {
     /// Łańcuch `blocks` (AppHash z wektora `unbonding`) do wysokości `top`; zegar sekundę po
     /// bloku `top`.
     fn new(blocks: BTreeMap<u64, LightBlock>, top: u64, unbonding: &str) -> Self {
+        Logs::install();
         let staking = staking(unbonding);
         let proven = staking.proven.clone();
         let now = Now(Arc::new(AtomicI64::new(0)));
@@ -1071,13 +1072,38 @@ async fn an_expired_saved_header_must_still_be_on_the_chain_of_the_checkpoint() 
     }
 }
 
+thread_local! {
+    /// Dziennik testu, który biegnie na tym wątku; `None`, gdy test go nie czyta.
+    static LOGS: RefCell<Option<Logs>> = const { RefCell::new(None) };
+}
+
 /// Dziennik `tracing` testu w pamięci, bez kolorów.
+///
+/// Odbiorca jest jeden na cały program i stoi, zanim ruszy pierwszy strażnik ([`Test::new`]). `tracing`
+/// pamięta dla całego procesu, czy ktoś słucha danego miejsca w kodzie, a pyta o to raz, na wątku, który
+/// doszedł tam pierwszy: przy odbiorcy jednego wątku drugi test mógłby odebrać mu wiersze.
 #[derive(Clone, Default)]
 struct Logs(Arc<Mutex<Vec<u8>>>);
 
-impl std::io::Write for Logs {
+/// Koniec zbierania dziennika testu.
+struct Capture;
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        LOGS.take();
+    }
+}
+
+/// Pisze do dziennika testu, który biegnie na tym wątku.
+struct Written;
+
+impl std::io::Write for Written {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        LOGS.with_borrow(|logs| {
+            if let Some(logs) = logs {
+                logs.0.lock().unwrap().extend_from_slice(bytes);
+            }
+        });
         Ok(bytes.len())
     }
 
@@ -1087,15 +1113,23 @@ impl std::io::Write for Logs {
 }
 
 impl Logs {
-    /// Zbiera dziennik wątku testu do końca `guard` (test tokio biegnie na jednym wątku).
-    fn capture(&self) -> tracing::subscriber::DefaultGuard {
-        let logs = self.clone();
-        tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
+    /// Stawia odbiorcę programu; następne wywołania czekają, aż stanie, i nic nie robią.
+    fn install() {
+        static INSTALLED: Once = Once::new();
+        INSTALLED.call_once(|| {
+            let collector = tracing_subscriber::fmt()
                 .with_ansi(false)
-                .with_writer(move || logs.clone())
-                .finish(),
-        )
+                .with_writer(|| Written)
+                .finish();
+            tracing::subscriber::set_global_default(collector).unwrap();
+        });
+    }
+
+    /// Zbiera dziennik wątku testu do końca [`Capture`] (test tokio biegnie na jednym wątku).
+    fn capture(&self) -> Capture {
+        Self::install();
+        LOGS.set(Some(self.clone()));
+        Capture
     }
 
     /// Ile razy dziennik ma `text`.
@@ -1104,6 +1138,19 @@ impl Logs {
             .matches(text)
             .count()
     }
+}
+
+/// Wiersz dochodzi do dziennika testu także wtedy, gdy do jego miejsca w kodzie doszedł pierwszy inny
+/// wątek, a dziennik ma tylko wiersze swojego wątku.
+#[test]
+fn a_line_that_another_thread_reached_first_still_comes() {
+    let say = || tracing::warn!("a line of the test");
+    let logs = Logs::default();
+    let _capture = logs.capture();
+    std::thread::spawn(say).join().unwrap();
+    assert_eq!(logs.count("a line of the test"), 0);
+    say();
+    assert_eq!(logs.count("a line of the test"), 1);
 }
 
 /// Strażnik ostrzega raz, gdy zaufany nagłówek i zapisany stan są starsze niż połowa okresu
