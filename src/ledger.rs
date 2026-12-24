@@ -766,8 +766,6 @@ struct GateSource<'a, A, M> {
     ledger: &'a ProvenLedger<A, M>,
     header: &'a Header,
     marks: &'a mut Marks,
-    /// Miejsca odczytu wpisu katalogu, póki strażnik trzyma jego bajty.
-    places: Option<OwnedSemaphorePermit>,
 }
 
 impl<A: Aura, M: Mirrorboards> pinned::Source for GateSource<'_, A, M> {
@@ -782,14 +780,15 @@ impl<A: Aura, M: Mirrorboards> pinned::Source for GateSource<'_, A, M> {
     async fn entry(&mut self, r#type: &str, version: u64) -> Result<Option<Vec<u8>>, LedgerError> {
         let key = catalog::entry_key(r#type, version);
         let height = below(self.header)?;
-        self.places = Some(self.ledger.desk.slots(CATALOG_PLACES).await);
+        // Do końca sprawdzenia dowodu. Odczyt porzucony po terminie oddaje je od razu, choć zaczęte
+        // sprawdzenie trwa jeszcze chwilę.
+        let _places = self.ledger.desk.slots(CATALOG_PLACES).await;
         let proven = self.ledger.aura.catalog(&key, height).await?;
         checked_aura(self.header, catalog::STORE_KEY, &key, proven).await
     }
 
     fn cataloged(&mut self, cataloged: pinned::Cataloged) {
         let _first = self.ledger.cataloged.set(cataloged);
-        drop(self.places.take());
     }
 
     async fn pin(&mut self, service: u64) -> Result<Option<Vec<u8>>, LedgerError> {
@@ -1464,7 +1463,6 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             ledger: self,
             header,
             marks,
-            places: None,
         };
         pinned::ready(&asked, service, &mut source).await
     }

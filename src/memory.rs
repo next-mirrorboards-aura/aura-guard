@@ -43,8 +43,9 @@ const USED_PERCENT: usize = 85;
 
 /// To, co nie rośnie z ruchem: procesy z bibliotekami (10 MiB), wolumeny w pamięci (2), stan zaufania
 /// w czasie odświeżenia (3: przy `MAX_VALIDATORS` walidatorach jeden krok lekkiego klienta), odczyty
-/// łańcuchów w toku ([`READ`]) z wywołaniami, które na nie czekają (4), okna połączeń z węzłami i pamięć odczytów
-/// (3). Połączenia, które czekają na miejsce, bierze zapas: najwyżej 64 bufory odbioru, do 4 MiB.
+/// łańcuchów w toku ([`READ`]) z wywołaniami, które na nie czekają (4), okna połączeń z węzłami
+/// i pamięć odczytów (3). Połączenia, które czekają na miejsce, bierze zapas: najwyżej 64 bufory
+/// odbioru, do 4 MiB.
 const FIXED: usize = 22 << 20;
 
 /// Jeden odczyt łańcucha w toku, na który [`FIXED`] daje jedno z [`READS_AT_ONCE`] miejsc:
