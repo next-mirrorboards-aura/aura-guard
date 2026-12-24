@@ -24,8 +24,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::gate::{Bound, Unready};
+use crate::gate::Bound;
 use crate::state::{StateDir, StateError};
+use aura_policy::pinned::Unready;
 
 /// Nazwa pliku zapadki w katalogu stanu strażnika.
 pub const RATCHET_FILE: &str = "ratchet.json";

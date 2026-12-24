@@ -24,11 +24,11 @@ use crate::Settings;
 use crate::at::Here;
 use crate::caller::{self, Credential, Kind, ask, chain_refusal, wrong_answer};
 use crate::clock::Clock;
-use crate::gate::Unready;
-use crate::gate::{self, Bound, GateState};
+use crate::gate::{Bound, GateState};
 use crate::ledger::{Expiry, Ledger, LedgerError, View};
 use crate::nonces::{NonceError, Nonces};
 use aura_chain_sdk::guard::{CATALOG_VERSION_HEADER, GUARD_TIME_HEADER, Reason};
+use aura_policy::pinned::{self, Unready};
 
 use crate::refusal::Refusal;
 use crate::registry::Judged;
@@ -292,7 +292,7 @@ pub(crate) async fn before_body<L: Ledger>(
     if ready.service != service.number {
         return Err(wrong_answer());
     }
-    gate::admits(
+    pinned::admits(
         ready,
         issuer.number,
         issuer.owner,

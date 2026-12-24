@@ -22,7 +22,7 @@ use aura_chain_sdk::secrets::{
 };
 use aura_guard::Here;
 use aura_guard::clock::{Clock, GuardClock};
-use aura_guard::gate::{Bound, GateState, Unready};
+use aura_guard::gate::{Bound, GateState};
 use aura_guard::ledger::{Floor, Ledger as _};
 use aura_guard::life::{
     self, Accepted, Addressee, Delivery, DeliveryRefused, Ended, Running as Life, Start,
@@ -30,6 +30,7 @@ use aura_guard::life::{
 use aura_guard::stage::Stage;
 use aura_guard::state::StateKey;
 use aura_guard::trust::{Header, TrustError};
+use aura_policy::pinned::Unready;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use buffa::Message as _;

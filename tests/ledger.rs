@@ -35,7 +35,7 @@ use aura_chain_sdk::serving::{Idle, Stopped};
 use aura_chain_sdk::{catalog, market, policy};
 use aura_chain_testing::stores::Stores;
 use aura_guard::clock::{Clock, GuardClock};
-use aura_guard::gate::{Bound, GateState, Unready};
+use aura_guard::gate::{Bound, GateState};
 use aura_guard::ledger::{
     Aura, AuraNode, CALLERS_PER_ROOT, Expiry, Found, Ledger, LedgerError, MAX_CLOCK_DRIFT,
     Mirrorboards, NotLocated, ProvenLedger, Seen, Serving, Sought, Stale, Standing, View,
@@ -43,6 +43,7 @@ use aura_guard::ledger::{
 use aura_guard::ratchet::Ratchet;
 use aura_guard::state::StateDir;
 use aura_guard::trust::{Header, Latest};
+use aura_policy::pinned::Unready;
 use buffa::Message as _;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use mirrorboards_chain_sdk::delegation::Revocation;
@@ -1325,7 +1326,7 @@ async fn gate_of(s: &Setup) -> (GateState, u64) {
 }
 
 #[track_caller]
-fn ready(state: &GateState) -> &aura_guard::gate::Ready {
+fn ready(state: &GateState) -> &aura_policy::pinned::Ready {
     match state {
         GateState::Ready(ready) => ready,
         GateState::Unready(unready) => panic!("the gate is not ready: {unready}"),

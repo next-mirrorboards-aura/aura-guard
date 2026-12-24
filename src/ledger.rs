@@ -55,6 +55,7 @@ use aura_chain_sdk::resource::{self, Life, Resource, ResourceError};
 use aura_chain_sdk::serving::{self, Idle};
 use aura_chain_sdk::{catalog, policy};
 use aura_policy::Policies;
+use aura_policy::pinned::{self, Ready, Service, Unready};
 use buffa::Message;
 use bytes::Bytes;
 use connectrpc::client::{Http2Connection, SharedHttp2Connection};
@@ -70,7 +71,7 @@ use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
-use crate::gate::{self, Bound, Gate, GateState, Ready, Service, Unready};
+use crate::gate::{Bound, Gate, GateState};
 use crate::ratchet::{BindingMark, PinMark, Raised, Ratchet, VersionMark};
 use crate::reads::{READS_AT_ONCE, Reads, Recent, Value};
 
@@ -1243,7 +1244,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                     &catalog::entry_key(&self.service_type, self.catalog_version),
                 )
                 .await?;
-            match gate::read_entry(entry.as_deref(), &self.service_type, self.catalog_version) {
+            match pinned::read_entry(entry.as_deref(), &self.service_type, self.catalog_version) {
                 Ok(()) => self.cataloged.store(true, Ordering::Release),
                 Err(unready) => return Ok(Err(unready)),
             }
@@ -1268,7 +1269,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 &catalog::pin_key(service.number),
             )
             .await?;
-        let pin = match gate::read_pin(pin.as_deref()) {
+        let pin = match pinned::read_pin(pin.as_deref()) {
             Ok(pin) => pin,
             Err(unready) => return Ok(Err(unready)),
         };
@@ -1285,7 +1286,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             return Ok(Err(unready));
         }
         marks.pin = Some((service.number, mark));
-        let id = match gate::pinned_policy(&pin, &service, &self.chain_id, &anchor.client_id) {
+        let id = match pinned::pinned_policy(&pin, &service, &self.chain_id, &anchor.client_id) {
             Ok(id) => id,
             Err(unready) => return Ok(Err(unready)),
         };
@@ -1293,7 +1294,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         let head = self
             .aura_entry(header, policy::STORE_KEY, &policy::head_key(id))
             .await?;
-        let head = match gate::read_head(head.as_deref(), namespace) {
+        let head = match pinned::read_head(head.as_deref(), namespace) {
             Ok(head) => head,
             Err(unready) => return Ok(Err(unready)),
         };
@@ -1322,7 +1323,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             None => {
                 let content = self.content(header, id).await?;
                 let read =
-                    gate::read_content(content.as_deref(), id, namespace, &head).map(Arc::new);
+                    pinned::read_content(content.as_deref(), id, namespace, &head).map(Arc::new);
                 *self
                     .content
                     .lock()

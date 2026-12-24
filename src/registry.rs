@@ -39,7 +39,7 @@ use mirrorboards_chain_sdk::call::INSTANCE_LENGTH;
 use crate::Settings;
 use crate::caller::{self, Credential};
 use crate::check::bound_here;
-use crate::gate::{self, GateState};
+use crate::gate::GateState;
 use crate::ledger::{Expiry, Ledger, Published, View};
 use aura_chain_sdk::guard::{CATALOG_VERSION_HEADER, Reason};
 
@@ -543,7 +543,7 @@ fn judge(published: Option<&Published>, judged: &Judged) -> Result<(), Refusal> 
     if ready.service != judged.service {
         return Err(on_stale());
     }
-    gate::admits(
+    aura_policy::pinned::admits(
         ready,
         judged.credential.identity,
         judged.owner,
@@ -580,8 +580,9 @@ pub(crate) mod tests {
     use aura_policy::Policies;
 
     use super::*;
-    use crate::gate::{Bound, Gate, Ready, Unready};
+    use crate::gate::{Bound, Gate};
     use crate::ledger::Expiry;
+    use aura_policy::pinned::{Ready, Unready};
 
     /// Kanoniczna polityka 1 przestrzeni 1 w wersji 1 z jedną regułą `rule`.
     fn policies(rule: &[u8]) -> Arc<Policies> {

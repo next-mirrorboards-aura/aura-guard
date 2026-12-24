@@ -217,8 +217,11 @@ licznik, dowód braku po wiązaniu i inna treść tego samego licznika to stan c
 wiązanie gdzie indziej. Stan, który zamyka (wiązanie nie z tym strażnikiem), wchodzi także bez
 zapisu zapadki; nowe wiązanie z tym strażnikiem czeka na zapis.
 
-Wywołanie ocenia jedna kratka `aura-policy` jako `call` metody ze ścieżki żądania, bez żadnej
-normalizacji: ścieżka spoza składni FW-277 to odmowa, a strażnik przekazuje usłudze tę samą
+Kroki od udowodnionych bajtów do bramki gotowej albo niegotowej (wpis katalogu, przypięcie,
+głowa, treść) i ocenę wywołania strażnik bierze z `aura_policy::pinned`, tej samej drogi, której ma
+użyć `x` przed zapisem wpisu zasobu, by wiedzieć, czy strażnik wpuści właściciela; zapadka
+zostaje w strażniku. Wywołanie ocenia jedna kratka `aura-policy` jako `call` metody ze ścieżki żądania,
+bez żadnej normalizacji: ścieżka spoza składni FW-277 to odmowa, a strażnik przekazuje usłudze tę samą
 ścieżkę, którą ocenił. Ocena idzie po usłudze na łańcuchu, przed miejscem wywołania i ciałem.
 Strażnik nie zna ról dzwoniącego w obiektach usługi (do KP6), więc ocenia z rolami nieznanymi:
 zgoda dla roli nie wpuszcza nikogo, a zakaz dla roli zatrzymuje każdego. Bez przypiętej polityki
@@ -406,7 +409,15 @@ strażnikiem nie może mieć typu `aura.guard.v1.Guard`: koperta z takim typem n
 Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza nim przeszło.
 
 1. Żądanie to POST bez zapytania: metoda i zapytanie leżą poza podpisem (Connect GET niesie
-   wiadomość w zapytaniu). Ścieżka to metoda usługi za strażnikiem (`/<typ>/<metoda>`).
+   wiadomość w zapytaniu). Ścieżka to metoda usługi za strażnikiem (`/<typ>/<metoda>`) albo
+   jedna z czterech ścieżek cyklu życia zasobu (`/aura.kit.v1.Lifecycle/Create`, `Propose`,
+   `Describe`, `Erased`; FW-45), które ma usługa każdego typu z zasobami. Listę i porównanie
+   (dokładne, bez wzorca) strażnik bierze z `aura_chain_sdk::resource::lifecycle`; każda inna
+   ścieżka to `service_not_here`. Podpis wiąże typ usługi strażnika, więc wywołanie cyklu życia
+   podpisane dla innego typu odpada w kroku 3, a polityka usługi ocenia je pełną ścieżką jak
+   każdą metodę (`call: all` je obejmuje). Ciało idzie do usługi bez zmian: numer zasobu z ciała
+   i jego wpis sprawdza usługa (kit), nie strażnik. Usługa bez zasobów tych metod nie ma, więc
+   odpowiada `unimplemented`.
 2. Nagłówki `Aura-Delegation` i `Aura-Signature`: po jednym, base64 standardowy z dopełnieniem,
    w postaci kanonicznej (`mirrorboards_chain_sdk::call`).
 3. Treść podpisu bez łańcucha i bez kryptografii (`call::screen`, treść
@@ -498,7 +509,12 @@ rozpakowywania. Większe dane idą przez XS3 (AF-Q143).
 Żądanie:
 - odmowa `request_not_supported`, gdy któryś z nagłówków `Content-Encoding`,
   `Connect-Content-Encoding` albo `Grpc-Encoding` nie jest `identity`, gdy koperta ma bit
-  kompresji (0x01) i dla `application/grpc-web-text` (strażnik nie dekoduje base64).
+  kompresji (0x01) i dla `application/grpc-web-text` (strażnik nie dekoduje base64);
+- na czterech ścieżkach cyklu życia zasobu odmowa `request_not_supported` dla każdego typu treści
+  poza dokładnie jednym nagłówkiem `Content-Type: application/proto` (bez parametrów, bez innej
+  wielkości liter): bez JSON, strumienia Connect i gRPC. Skarbiec podpisuje te wywołania po
+  numerze zasobu z ciała czytanym jako sama wiadomość protobuf, więc usługa nie może dostać tego
+  ciała w kodowaniu, które czyta inaczej. Odmowa idzie przed łańcuchem i ciałem.
 
 ## Kontrakt odpowiedzi usługi
 

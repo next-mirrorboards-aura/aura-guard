@@ -4,7 +4,8 @@
 //! Przebieg jednego wywołania, od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy
 //! wszystko poza nim przeszło:
 //! 1. żądanie to POST bez zapytania (metoda i zapytanie leżą poza podpisem), a ścieżka to
-//!    metoda usługi za strażnikiem;
+//!    metoda usługi za strażnikiem albo jedna z czterech ścieżek cyklu życia zasobu
+//!    (`aura.kit.v1.Lifecycle`, FW-45), te tylko jako `application/proto`;
 //! 2. nagłówki `Aura-Delegation` i `Aura-Signature` (base64 kanoniczny, po jednym);
 //! 3. treść podpisu bez łańcucha i bez kryptografii (`call::screen`): łańcuch, cel równy
 //!    [`Settings::service_identity`], metoda, skrót delegacji, okno czasu;
@@ -18,9 +19,9 @@
 //!    potem podpis wywołania kluczem z delegacji; dopiero wtedy pytanie o odwołanie, a po nim,
 //!    na świeżym zegarze, okres delegacji i okno wywołania;
 //! 6. usługa strażnika na łańcuchu: wpis usługi tej instalacji i tego typu, a potem bramka polityki
-//!    ([`gate`]): polityka, którą usługa przypięła w aurze, z tej samej migawki co reszta
-//!    widoku, ocenia wywołanie metody ścieżką żądania bez normalizacji; bez ważnej polityki
-//!    odmowa (FW-249);
+//!    ([`gate`], kroki i ocena z `aura_policy::pinned`): polityka, którą usługa przypięła
+//!    w aurze, z tej samej migawki co reszta widoku, ocenia wywołanie metody ścieżką żądania bez
+//!    normalizacji; bez ważnej polityki odmowa (FW-249);
 //!    Pytanie, na które strażnik nie zna odpowiedzi, czeka tylko z miejscem: przed podpisem
 //!    w małej puli dla obcych, po podpisie w przydziale tożsamości; bez miejsca odmowa od razu;
 //! 7. miejsce wywołania w locie ([`quota`]): przydział tożsamości i limit strażnika;

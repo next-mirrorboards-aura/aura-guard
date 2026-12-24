@@ -28,6 +28,7 @@ use crate::nonces::Nonces;
 use crate::paced::Paced;
 use crate::quota::{Quota, QuotaError, Share};
 use aura_chain_sdk::guard::Reason;
+use aura_chain_sdk::resource::lifecycle;
 
 use crate::refusal::Refusal;
 use crate::registry::Registry;
@@ -351,13 +352,21 @@ impl<L: Ledger> Inner<L> {
             .and_then(|rest| rest.rsplit_once('/'))
             .filter(|(service, method)| !service.is_empty() && !method.is_empty())
             .map(|(service, _)| service);
-        if service != Some(self.settings.service_type.as_str()) {
+        // Usługa za strażnikiem ma metody swojego typu i cztery ścieżki cyklu życia zasobu
+        // (FW-45), te same dla każdego typu: dokładne porównanie z listą z SDK, bez wzorca.
+        // Podpis wiąże typ tej usługi, więc wywołanie cyklu życia dla innego typu odpada
+        // w `call::screen`, a politykę usługi ocenia się na pełnej ścieżce jak przy każdej metodzie.
+        let lifecycle = lifecycle::is_lifecycle(&path);
+        if service != Some(self.settings.service_type.as_str()) && !lifecycle {
             return Err(Refusal::new(
                 Reason::ServiceNotHere,
                 "the path is not a method of the service behind this guard",
             ));
         }
         uncompressed(&parts.headers)?;
+        if lifecycle {
+            lifecycle_body(&parts.headers)?;
+        }
 
         let pending = check::before_body(
             &self.settings,
@@ -608,6 +617,29 @@ fn uncompressed(headers: &HeaderMap) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Jedyny typ treści wywołania cyklu życia zasobu: Connect unary z samą wiadomością protobuf.
+const LIFECYCLE_CONTENT_TYPE: &[u8] = b"application/proto";
+
+/// Wywołanie cyklu życia zasobu ma jeden typ treści, [`LIFECYCLE_CONTENT_TYPE`], dokładnie
+/// i w jednym nagłówku: bez parametrów, bez innej wielkości liter, bez JSON, strumienia Connect
+/// i gRPC. Skarbiec podpisuje te wywołania po numerze zasobu z ciała, czytanym jako sama
+/// wiadomość protobuf (`aura_chain_sdk::resource::lifecycle`), więc usługa nie może dostać tego
+/// ciała w kodowaniu, które czyta inaczej. Kompresji odmawia już [`uncompressed`].
+fn lifecycle_body(headers: &HeaderMap) -> Result<(), Refusal> {
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let exact = types
+        .next()
+        .is_some_and(|value| value.as_bytes() == LIFECYCLE_CONTENT_TYPE)
+        && types.next().is_none();
+    if !exact {
+        return Err(Refusal::new(
+            Reason::RequestNotSupported,
+            "the guard takes a call of aura.kit.v1.Lifecycle only as application/proto",
+        ));
+    }
+    Ok(())
+}
+
 /// Czy któryś nagłówek kodowania treści w `headers` nie jest `identity`.
 fn encoded(headers: &HeaderMap) -> bool {
     CONTENT_ENCODINGS.iter().any(|name| {
@@ -750,8 +782,8 @@ mod tests {
     use http::{HeaderMap, HeaderName, HeaderValue};
 
     use super::{
-        MAX_MESSAGE_BYTES, Reason, Refusal, content_length, encoded, response, strip, uncompressed,
-        whole_messages,
+        MAX_MESSAGE_BYTES, Reason, Refusal, content_length, encoded, lifecycle_body, response,
+        strip, uncompressed, whole_messages,
     };
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -791,6 +823,52 @@ mod tests {
         let mut left: Vec<&str> = map.keys().map(HeaderName::as_str).collect();
         left.sort_unstable();
         assert_eq!(left, ["auraless", "content-type", "te", "x-request-id"]);
+    }
+
+    #[test]
+    fn a_lifecycle_call_comes_only_as_application_proto() {
+        assert_eq!(
+            lifecycle_body(&headers(&[("content-type", "application/proto")])),
+            Ok(())
+        );
+        let refused = Err(Refusal::new(
+            Reason::RequestNotSupported,
+            "the guard takes a call of aura.kit.v1.Lifecycle only as application/proto",
+        ));
+        assert_eq!(lifecycle_body(&HeaderMap::new()), refused);
+        for value in [
+            "application/json",
+            "application/connect+proto",
+            "application/grpc",
+            "application/grpc+proto",
+            "application/grpc-web+proto",
+            "application/proto; charset=utf-8",
+            "application/proto ",
+            "Application/Proto",
+            "application/protobuf",
+            "",
+        ] {
+            assert_eq!(
+                lifecycle_body(&headers(&[("content-type", value)])),
+                refused,
+                "{value:?}"
+            );
+        }
+        // Dwa nagłówki to dwa odczyty: także dwa razy ten sam typ.
+        assert_eq!(
+            lifecycle_body(&headers(&[
+                ("content-type", "application/proto"),
+                ("content-type", "application/proto"),
+            ])),
+            refused
+        );
+        assert_eq!(
+            lifecycle_body(&headers(&[
+                ("content-type", "application/proto"),
+                ("content-type", "application/json"),
+            ])),
+            refused
+        );
     }
 
     #[test]

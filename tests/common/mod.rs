@@ -12,11 +12,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aura_chain_sdk::binding::Serving;
 use aura_chain_sdk::serving::Idle;
 use aura_guard::clock::GuardClock;
-use aura_guard::gate::{Bound, Gate, GateState, Ready};
+use aura_guard::gate::{Bound, Gate, GateState};
 use aura_guard::ledger::{Expiry, Floor, Ledger, LedgerError, Published, Stale, Standing, View};
 use aura_guard::stage::Stage;
 use aura_guard::{Guard, Here, Settings};
 use aura_policy::Policies;
+use aura_policy::pinned::Ready;
 use buffa_types::google::protobuf::Timestamp;
 use bytes::Bytes;
 use connectrpc::client::{BoxFuture, ClientBody, ClientTransport, HttpClient, full_body};
@@ -760,7 +761,8 @@ pub async fn echo_reading(path: std::path::PathBuf) -> Running {
     }
 }
 
-/// Usługa, która odpowiada nagłówkami żądania, po jednym `nazwa: wartość` w wierszu, i ciałem.
+/// Usługa, która odpowiada ścieżką (`:path: ścieżka`) i nagłówkami żądania, po jednym
+/// `nazwa: wartość` w wierszu, i ciałem.
 #[derive(Clone)]
 pub struct Headers;
 
@@ -790,6 +792,7 @@ where
                 .iter()
                 .map(|(name, value)| format!("{name}: {}", value.to_str().unwrap()))
                 .collect();
+            lines.push(format!(":path: {}", parts.uri.path()));
             lines.sort();
             let body = body.collect().await.unwrap().to_bytes();
             lines.push(String::from_utf8(body.to_vec()).unwrap());

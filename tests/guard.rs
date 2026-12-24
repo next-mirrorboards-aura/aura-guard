@@ -4,6 +4,7 @@
 mod common;
 
 use aura_chain_sdk::proto::aura::guard::v1::{GuardClient, ViewRequest};
+use aura_chain_sdk::resource::lifecycle;
 use aura_chain_sdk::serving::{Idle, Stopped};
 use aura_guard::ledger::Standing;
 use aura_guard::memory::Plan;
@@ -2841,7 +2842,8 @@ async fn a_stream_the_guard_can_end_does_not_carry_the_length_of_the_service() {
 /// ani treści polityki, a echo nie dostaje wywołania.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_pinned_policy_of_the_service_lets_the_caller_in_or_not() {
-    use aura_guard::gate::{GateState, Unready};
+    use aura_guard::gate::GateState;
+    use aura_policy::pinned::Unready;
 
     // Usługa, która liczy ciała, zamiast echo: odmowy nie mogą do niej dojść.
     let bodies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2951,7 +2953,8 @@ async fn a_gate_that_changes_while_the_body_comes_stops_the_call_before_the_serv
 /// Zmiana bramki, gdy strażnik czeka na nagłówki usługi: odmowa od razu, nie po limicie.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_gate_that_changes_while_the_service_thinks_ends_the_call_at_once() {
-    use aura_guard::gate::{GateState, Unready};
+    use aura_guard::gate::GateState;
+    use aura_policy::pinned::Unready;
 
     let service = silent_service().await;
     let chain = FakeChain::new();
@@ -2981,7 +2984,8 @@ async fn a_gate_that_changes_while_the_service_thinks_ends_the_call_at_once() {
 /// wiadomości echo, w każdym protokole: własny koniec strażnika z odmową.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_stream_ends_when_the_gate_stops_letting_the_caller_in() {
-    use aura_guard::gate::{GateState, Unready};
+    use aura_guard::gate::GateState;
+    use aura_policy::pinned::Unready;
 
     for (protocol, gate, code, reason) in [
         (
@@ -3801,4 +3805,273 @@ async fn a_key_nobody_can_check_keeps_its_stream_only_as_long_as_the_last_good_s
         guard.stop().await;
         echo.stop().await;
     }
+}
+
+/// Ciało `Describe` zasobu 5: sama wiadomość protobuf, bez ramki.
+const LIFECYCLE_BODY: &[u8] = &[0x08, 0x05];
+
+/// Nagłówki wywołania `path` z ciałem `body`, podpisanego podpisem `signature`.
+fn signed_as(path: &str, body: &[u8], signature: &Signature) -> Vec<(&'static str, String)> {
+    let delegation = delegation();
+    vec![
+        ("aura-delegation", call::encode_header(&delegation)),
+        ("aura-signature", signature.header(path, &delegation, body)),
+    ]
+}
+
+/// Usługa, która liczy ciała, i strażnik przed nią: odmowy nie mogą do niej dojść.
+async fn counted() -> (
+    std::sync::Arc<FakeChain>,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    Running,
+    Running,
+) {
+    let bodies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let service = slow_service(Slow {
+        delay: Duration::ZERO,
+        bodies: bodies.clone(),
+    })
+    .await;
+    let chain = FakeChain::new();
+    let guarding = guard(settings(), chain.clone(), service.uri()).await;
+    (chain, bodies, service, guarding)
+}
+
+/// Wywołanie cyklu życia zasobu z ciałem [`LIFECYCLE_BODY`], podpisane dla tej usługi.
+async fn lifecycle_call(guarding: &Running, path: &str) -> Answer {
+    let headers = signed_as(path, LIFECYCLE_BODY, &Signature::new());
+    send_raw(
+        guarding,
+        path,
+        "application/proto",
+        LIFECYCLE_BODY,
+        &headers,
+    )
+    .await
+}
+
+/// Cztery ścieżki cyklu życia zasobu (FW-45) dochodzą do usługi każdego typu jak każda jej
+/// metoda: z tą samą ścieżką i ciałem, z nagłówkami dzwoniącego, wersją katalogu i tokenem
+/// strażnika, bez nagłówków `Aura-*` od dzwoniącego. Polityka `call: all` je obejmuje.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_four_lifecycle_paths_reach_the_service_as_its_methods() {
+    let service = headers_service().await;
+    let guarding = guard(settings(), FakeChain::new(), service.uri()).await;
+    let token = format!("aura-guard-token: {TOKEN}");
+    for path in lifecycle::METHODS {
+        let mut headers = signed_as(path, LIFECYCLE_BODY, &Signature::new());
+        headers.push(("aura-caller-identity", "zosia".to_owned()));
+        headers.push(("aura-catalog-version", "9".to_owned()));
+        let answer = send_raw(
+            &guarding,
+            path,
+            "application/proto",
+            LIFECYCLE_BODY,
+            &headers,
+        )
+        .await;
+        assert_eq!(answer.status, http::StatusCode::OK, "{path}");
+        let seen = String::from_utf8(answer.body.to_vec()).unwrap();
+        let lines: Vec<&str> = seen.lines().collect();
+        let at = format!(":path: {path}");
+        for line in [
+            at.as_str(),
+            "aura-caller-delegation: CLIENT",
+            "aura-caller-identity: mania",
+            "aura-caller-number: 1",
+            "aura-caller-namespace: mania",
+            "aura-catalog-version: 3",
+            token.as_str(),
+            "content-type: application/proto",
+        ] {
+            assert!(lines.contains(&line), "{line} in {seen}");
+        }
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("aura-"))
+                .count(),
+            6,
+            "{seen}"
+        );
+        assert_eq!(lines.last().unwrap().as_bytes(), LIFECYCLE_BODY);
+    }
+
+    guarding.stop().await;
+    service.stop().await;
+}
+
+/// Tylko cztery dokładne ścieżki cyklu życia: inna metoda `Lifecycle`, metoda innej usługi
+/// `aura.kit.v1` i ścieżka podobna do cyklu życia to `service_not_here` przed łańcuchem
+/// i ciałem, nawet z dobrym podpisem.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_four_lifecycle_paths_pass_besides_the_service() {
+    let (chain, bodies, service, guarding) = counted().await;
+    for path in [
+        "/aura.kit.v1.Lifecycle/Other",
+        "/aura.kit.v1.Other/Create",
+        "/aura.kit.v1.Lifecycle/create",
+        "/aura.kit.v1.lifecycle/Create",
+        "/aura.kit.v1.Lifecycle/Create/",
+        "/aura.kit.v1.Lifecycle/Create/Create",
+        "//aura.kit.v1.Lifecycle/Create",
+    ] {
+        refused(
+            &lifecycle_call(&guarding, path).await,
+            "unimplemented",
+            "service_not_here",
+        );
+    }
+    assert_eq!(chain.queries(), 0);
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let answer = lifecycle_call(&guarding, lifecycle::CREATE).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    guarding.stop().await;
+    service.stop().await;
+}
+
+/// Wywołanie cyklu życia podpisane dla usługi innego typu odpada na treści podpisu, zanim
+/// strażnik zapyta łańcuch: strażnik porównuje podpisany typ ze swoim.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lifecycle_call_signed_for_another_type_is_refused_before_the_chain() {
+    let (chain, bodies, service, guarding) = counted().await;
+    let other = Signature {
+        service_type: "xboards.other.v1.Other".to_owned(),
+        ..Signature::new()
+    };
+    let headers = signed_as(lifecycle::CREATE, LIFECYCLE_BODY, &other);
+    let answer = send_raw(
+        &guarding,
+        lifecycle::CREATE,
+        "application/proto",
+        LIFECYCLE_BODY,
+        &headers,
+    )
+    .await;
+    refused(&answer, "permission_denied", "target_not_here");
+    assert_eq!(chain.queries(), 0);
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let answer = lifecycle_call(&guarding, lifecycle::CREATE).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    guarding.stop().await;
+    service.stop().await;
+}
+
+/// Ciało wywołania cyklu życia inne niż to, którego skrót niesie podpis, odpada po ciele
+/// i nie dochodzi do usługi.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lifecycle_body_other_than_the_signed_one_is_refused() {
+    let (_chain, bodies, service, guarding) = counted().await;
+    let signed_for_another = Signature {
+        body: Some(vec![0x08, 0x06]),
+        ..Signature::new()
+    };
+    let headers = signed_as(lifecycle::DESCRIBE, LIFECYCLE_BODY, &signed_for_another);
+    let answer = send_raw(
+        &guarding,
+        lifecycle::DESCRIBE,
+        "application/proto",
+        LIFECYCLE_BODY,
+        &headers,
+    )
+    .await;
+    refused(&answer, "unauthenticated", "signature_invalid");
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let answer = lifecycle_call(&guarding, lifecycle::DESCRIBE).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    guarding.stop().await;
+    service.stop().await;
+}
+
+/// Polityka, która nazywa metody usługi bez ścieżek cyklu życia, nie wpuszcza do nich:
+/// cykl życia podlega polityce usługi jak każda jej metoda.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_policy_without_the_lifecycle_paths_does_not_let_them_in() {
+    let (chain, bodies, service, guarding) = counted().await;
+    // Zgoda dla każdego na `call: [Say]` (What.call_methods = Methods { names: [SAY] }).
+    let name = SAY.as_bytes();
+    let length = u8::try_from(name.len()).unwrap();
+    let mut call = vec![0x1a, length + 2, 0x0a, length];
+    call.extend_from_slice(name);
+    let mut rule = vec![
+        0x08,
+        0x01,
+        0x2a,
+        0x00,
+        0x32,
+        u8::try_from(call.len()).unwrap(),
+    ];
+    rule.extend_from_slice(&call);
+    chain.gate(ready(2, &rule));
+
+    for path in lifecycle::METHODS {
+        let answer = lifecycle_call(&guarding, path).await;
+        refused(&answer, "permission_denied", "policy_denied");
+        assert_eq!(
+            answer.connect_error().1,
+            "policy_denied: the policy of the service does not let the caller call this method"
+        );
+    }
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let answer = say_raw(&guarding, BODY, &signed(BODY)).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    guarding.stop().await;
+    service.stop().await;
+}
+
+/// Wywołanie cyklu życia idzie tylko jako Connect unary `application/proto` bez kompresji:
+/// JSON, gzip, ramka strumienia Connect i gRPC odpadają przed łańcuchem i ciałem, także
+/// z podpisem nad tymi bajtami.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lifecycle_call_comes_only_as_uncompressed_application_proto() {
+    let (chain, bodies, service, guarding) = counted().await;
+    let framed = [&[0, 0, 0, 0, 2][..], LIFECYCLE_BODY].concat();
+    for (content_type, header, body) in [
+        ("application/json", None, br#"{"resource":"5"}"#.to_vec()),
+        (
+            "application/proto",
+            Some(("content-encoding", "gzip")),
+            LIFECYCLE_BODY.to_vec(),
+        ),
+        ("application/connect+proto", None, framed.clone()),
+        ("application/grpc", None, framed.clone()),
+        (
+            "application/proto; charset=utf-8",
+            None,
+            LIFECYCLE_BODY.to_vec(),
+        ),
+    ] {
+        let mut headers = signed_as(lifecycle::CREATE, &body, &Signature::new());
+        if let Some((name, value)) = header {
+            headers.push((name, value.to_owned()));
+        }
+        let answer = send_raw(&guarding, lifecycle::CREATE, content_type, &body, &headers).await;
+        let text =
+            String::from_utf8_lossy(&answer.body).into_owned() + &format!("{:?}", answer.headers);
+        assert!(
+            text.contains("request_not_supported"),
+            "{content_type} {header:?}: {text}"
+        );
+    }
+    assert_eq!(chain.queries(), 0);
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    let answer = lifecycle_call(&guarding, lifecycle::CREATE).await;
+    assert_eq!(answer.status, http::StatusCode::OK);
+    assert_eq!(bodies.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    guarding.stop().await;
+    service.stop().await;
 }

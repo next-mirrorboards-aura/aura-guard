@@ -627,11 +627,12 @@ mod tests {
     use tokio::sync::watch;
 
     use super::*;
-    use crate::gate::{GateState, Unready};
+    use crate::gate::GateState;
     use crate::ledger::Published;
     use crate::quota::Quota;
     use crate::registry::Registry;
     use crate::registry::tests::{ALLOW_ANYONE, judged, len, published, ready};
+    use aura_policy::pinned::Unready;
 
     const LONG: Duration = Duration::from_secs(3600);
 
