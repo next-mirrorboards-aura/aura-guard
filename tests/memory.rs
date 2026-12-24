@@ -1,15 +1,19 @@
 //! Strażnik mieści się w limicie, z którego policzył swoje granice (`src/memory.rs`): osobny proces
-//! ze strażnikiem, na jednym wątku jak w komórce i na wielu jak przy usłudze wspólnej, dostaje
-//! najpierw zryw nagłówków na wszystkich strumieniach, z ciałem w jednej ramce i w wielu małych,
-//! potem największe ciała na wszystkich połączeniach i w tym czasie śledzi aurę ze zbiorami po [`MAX_VALIDATORS`] walidatorów. Test sprawdza, że nagłówki
-//! doszły, a strażnik w czasie obciążenia przeszedł przez kolejne bloki. Ile pamięci zajął, mówi jądro, więc samą
-//! granicę sprawdza tylko Linux; gdzie indziej test pilnuje, że strażnik przeżył i odpowiadał.
+//! ze strażnikiem, na jednym wątku jak w komórce i na wielu jak przy usłudze wspólnej, z lekkim
+//! klientem na własnym wątku jak w programie (`src/life.rs`), dostaje najpierw zryw nagłówków na
+//! wszystkich strumieniach, z ciałem w jednej ramce i w wielu małych, potem największe ciała na
+//! wszystkich połączeniach i w tym czasie śledzi aurę ze zbiorami po [`MAX_VALIDATORS`] walidatorów.
+//! Test sprawdza, że nagłówki doszły, a strażnik w czasie obciążenia przeszedł przez kolejne bloki.
+//! Ile pamięci zajął, mówi jądro, więc samą granicę sprawdza tylko Linux; gdzie indziej test pilnuje,
+//! że strażnik przeżył i odpowiadał.
+//!
+//! Obciążenie biegnie tylko w budowie `--release` ([`UNOPTIMIZED`]):
+//! `cargo test --release -p aura-guard --test memory`.
 
 mod common;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,6 +41,8 @@ use tendermint::block::CommitSig;
 use tendermint::validator::{Info, Set};
 use tendermint::vote::{self, Vote};
 use tendermint_light_client_verifier::types::LightBlock;
+use tokio::io::AsyncWriteExt as _;
+use tokio::net::TcpStream;
 
 use common::*;
 
@@ -54,9 +60,9 @@ const BLOCK_TIME: Duration = Duration::from_millis(500);
 /// strażnika, więc jej nie obejmuje.
 const STARTED: usize = 12 << 20;
 
-/// Usługa, która trzyma całe ciało przez chwilę i odsyła je z powrotem.
-#[derive(Clone)]
-struct Slow;
+/// Usługa, która trzyma całe ciało przez chwilę i odsyła je z powrotem. Liczy żądania, które dostała.
+#[derive(Clone, Default)]
+struct Slow(Arc<AtomicUsize>);
 
 impl<B> tower_service::Service<http::Request<B>> for Slow
 where
@@ -76,6 +82,7 @@ where
     }
 
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        self.0.fetch_add(1, Ordering::Relaxed);
         Box::pin(async move {
             let body = request
                 .into_body()
@@ -255,8 +262,8 @@ async fn answering() {
 }
 
 /// Odpowiada na zapytania HTTP z `stream` jak CometBFT RPC węzła `node`.
-async fn answer(node: Rc<Node>, stream: tokio::net::TcpStream) {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+async fn answer(node: Rc<Node>, stream: TcpStream) {
+    use tokio::io::AsyncBufReadExt as _;
 
     let mut stream = tokio::io::BufReader::new(stream);
     loop {
@@ -286,33 +293,48 @@ async fn guarding(given: &[&str]) {
         panic!("a guard with {given:?}");
     };
     let upstream = upstream.parse().unwrap();
+    let aura = aura.parse().unwrap();
+    let hash = hex::decode(hash).unwrap().try_into().unwrap();
     let now = Duration::from_secs(now.parse().unwrap());
     let state = tempfile::tempdir().unwrap();
     let (sender, mut latest) = tokio::sync::watch::channel(Err("not yet".to_owned()));
-    let follower = Follower::new(
-        HttpFetch::new(aura.parse().unwrap(), PATIENCE),
-        Staked(staking("unbonding of 21 days: the cap of 14 days").proven),
-        Owner {
-            installation: INSTALLATION.to_owned(),
-            service_identity: TARGET.to_owned(),
-            here: Here::Lease(LEASE.to_owned()),
-        },
-        Following {
-            checkpoint: Checkpoint {
-                chain_id: INSTALLATION.to_owned(),
-                height: ENTRY,
-                hash: hex::decode(hash).unwrap().try_into().unwrap(),
-            },
-            operator: None,
-            delivered: None,
-            refresh: Duration::from_millis(50),
-            timeout: Duration::from_secs(30),
-        },
-        StateDir::open(state.path()).unwrap(),
-        StateKey::new([0x5a; 32]),
-        Arc::new(move || UNIX_EPOCH + now),
-        sender,
-    );
+    // Jak w programie: lekki klient ma własny wątek i runtime, więc pobieranie i podpisy bloków nie
+    // stoją w kolejce z wywołaniami.
+    let (ended, light) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("aura-light".to_owned())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let follower = Follower::new(
+                HttpFetch::new(aura, PATIENCE),
+                Staked(staking("unbonding of 21 days: the cap of 14 days").proven),
+                Owner {
+                    installation: INSTALLATION.to_owned(),
+                    service_identity: TARGET.to_owned(),
+                    here: Here::Lease(LEASE.to_owned()),
+                },
+                Following {
+                    checkpoint: Checkpoint {
+                        chain_id: INSTALLATION.to_owned(),
+                        height: ENTRY,
+                        hash,
+                    },
+                    operator: None,
+                    delivered: None,
+                    refresh: Duration::from_millis(50),
+                    timeout: Duration::from_secs(30),
+                },
+                StateDir::open(state.path()).unwrap(),
+                StateKey::new([0x5a; 32]),
+                Arc::new(move || UNIX_EPOCH + now),
+                sender,
+            );
+            let _ = ended.send(runtime.block_on(follower.run()).to_string());
+        })
+        .unwrap();
 
     let (_serving, stage) = tokio::sync::watch::channel(aura_guard::stage::Stage::Serving {
         instance: INSTANCE,
@@ -344,7 +366,7 @@ async fn guarding(given: &[&str]) {
     };
     tokio::select! {
         ended = serving => panic!("the guard ended: {ended:?}"),
-        fatal = follower.run() => panic!("the light client ended: {fatal}"),
+        ended = light => panic!("the light client ended: {ended:?}"),
         () = telling => {}
     }
 }
@@ -423,53 +445,113 @@ impl Drop for Process {
 /// Na każdym z `connections` połączeń z `guard` wszystkie strumienie naraz: krótkie nagłówki przy
 /// granicy i początek ciała w ramkach `body` po tyle bajtów, bez podpisu. Strażnik w tym czasie stoi, jak przy wyczerpanym czasie
 /// procesora, więc budzi się z całym zrywem. Oddaje, ile żądań sam odrzucił: tyle nagłówków
-/// przyjął, bo za duże odrzuca biblioteka HTTP, bez treści odmowy.
+/// przyjął, bo za duże odrzuca biblioteka HTTP, bez treści odmowy. Żądania, o których strażnik powiedział,
+/// że ich nie przyjął, idą jeszcze raz nowym połączeniem.
 async fn burst(guard: &Process, connections: usize, body: (usize, usize)) -> usize {
-    let mut open: Vec<_> = (0..connections)
-        .map(|_| {
-            let mut stream = TcpStream::connect(&guard.ready).unwrap();
-            stream.write_all(&frames::preface()).unwrap();
-            stream
-        })
-        .collect();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let open: Vec<_> = futures::future::join_all((0..connections).map(|_| connection(guard))).await;
     let head = frames::head(SAY, &frames::short_fields(SAY, HEADERS));
-    let requests: Vec<u8> = (0..MOST_STREAMS)
-        .flat_map(|index| {
-            let stream = 1 + 2 * index;
-            let body = frames::frame(0, 0, stream, &vec![b' '; body.1]).repeat(body.0);
-            [frames::headers(stream, &head), body].concat()
-        })
-        .collect();
+    let requests = |count: u32| -> Vec<u8> {
+        (0..count)
+            .flat_map(|index| {
+                let stream = 1 + 2 * index;
+                let body = frames::frame(0, 0, stream, &vec![b' '; body.1]).repeat(body.0);
+                [frames::headers(stream, &head), body].concat()
+            })
+            .collect()
+    };
+    let all = requests(MOST_STREAMS);
     guard.signal("STOP");
     let sent: Vec<_> = open
-        .drain(..)
-        .map(|mut stream| {
-            let requests = requests.clone();
+        .into_iter()
+        .map(|stream| {
+            let mut stream = stream.into_std().unwrap();
+            stream.set_nonblocking(false).unwrap();
+            let all = all.clone();
             std::thread::spawn(move || {
-                stream.write_all(&requests).unwrap();
+                stream.write_all(&all).unwrap();
                 stream
             })
         })
         .collect();
     tokio::time::sleep(Duration::from_millis(300)).await;
     guard.signal("CONT");
-    let answered = sent.into_iter().map(|sent| async {
+    let requests = &requests;
+    let answered = sent.into_iter().map(|sent| async move {
         let stream = tokio::task::spawn_blocking(|| sent.join().unwrap())
             .await
             .unwrap();
         stream.set_nonblocking(true).unwrap();
-        let mut stream = tokio::net::TcpStream::from_std(stream).unwrap();
-        let mut refused = 0;
-        while refused < MOST_STREAMS as usize {
-            let next = tokio::time::timeout(PATIENCE, frames::next(&mut stream)).await;
-            let (kind, _, payload) = next.expect("the guard answers").expect("and stays");
-            assert_ne!(kind, 7, "the connection ends");
-            refused += usize::from(kind == 0 && payload.starts_with(b"{\"code\""));
+        let stream = TcpStream::from_std(stream).unwrap();
+        let refused = refusals(stream, MOST_STREAMS).await;
+        let left = MOST_STREAMS - refused;
+        if left == 0 {
+            return refused;
         }
-        refused
+        let mut stream = connection(guard).await;
+        stream.write_all(&requests(left)).await.unwrap();
+        refused + refusals(stream, left).await
     });
-    futures::future::join_all(answered).await.into_iter().sum()
+    let refused: u32 = futures::future::join_all(answered).await.into_iter().sum();
+    refused as usize
+}
+
+/// Połączenie z `guard`, na którym strażnik powiększył już okno: ciała wysłane wcześniej mogłyby się
+/// nie zmieścić w tym, od którego HTTP/2 zaczyna (RFC 9113, 6.9.2).
+async fn connection(guard: &Process) -> TcpStream {
+    let ready = async {
+        let mut stream = TcpStream::connect(&guard.ready).await.unwrap();
+        stream.write_all(&frames::preface()).await.unwrap();
+        while frames::next(&mut stream).await.expect("a connection").0 != 8 {}
+        stream
+    };
+    tokio::time::timeout(PATIENCE, ready)
+        .await
+        .expect("the guard opens a connection")
+}
+
+/// Ile z `count` żądań wysłanych połączeniem `stream` strażnik odrzucił.
+///
+/// Strażnik może w tym czasie poprosić o zamknięcie, bo między odmowami połączenie jest bezczynne,
+/// a na miejsce czeka inne. Prosi ramką `GOAWAY` bez granicy i ramką `PING`, a po odpowiedzi na nią
+/// drugą ramką `GOAWAY` podaje ostatnie żądanie, które przyjął (RFC 9113, 6.8). Każde do tego numeru
+/// musi dostać odpowiedź, a połączenie wolno zamknąć tylko bez błędu.
+async fn refusals(mut stream: TcpStream, count: u32) -> u32 {
+    let mut waiting: BTreeSet<u32> = (0..count).map(|index| 1 + 2 * index).collect();
+    let mut goodbyes = Vec::new();
+    while !waiting.is_empty() || !goodbyes.is_empty() {
+        let next = tokio::time::timeout(PATIENCE, frames::next(&mut stream)).await;
+        let Some((kind, id, payload)) = next.expect("the guard answers") else {
+            break;
+        };
+        match kind {
+            0 if payload.starts_with(b"{\"code\"") => {
+                waiting.remove(&id);
+            }
+            6 => {
+                // Połączenie, które się już skończyło, pokaże następny odczyt.
+                let _ = stream.write_all(&frames::frame(6, 1, 0, &payload)).await;
+            }
+            7 => {
+                let number =
+                    |at: usize| u32::from_be_bytes(payload[at..at + 4].try_into().unwrap());
+                let (last, code) = (number(0), number(4));
+                println!("GOAWAY: last stream {last}, code {code}, no answer yet: {waiting:?}");
+                assert_eq!(code, 0, "the guard ends a connection with an error");
+                goodbyes.push(last);
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        goodbyes.first().is_none_or(|last| *last == u32::MAX >> 1),
+        "the first GOAWAY already has a bound: {goodbyes:?}"
+    );
+    let accepted = goodbyes.last().copied().unwrap_or(u32::MAX);
+    assert!(
+        waiting.iter().all(|stream| *stream > accepted),
+        "no answer to {waiting:?}, GOAWAY {goodbyes:?}"
+    );
+    count - u32::try_from(waiting.len()).unwrap()
 }
 
 /// Jeden dzwoniący: do końca obciążenia (`over`) w kółko wywołuje `Say` z największym ciałem i czyta
@@ -519,7 +601,9 @@ async fn call(
 async fn loaded(threads: &'static str, limit: usize) {
     let server = bound().await;
     let upstream = server.local_addr();
-    let service = tokio::spawn(server.serve_http(Slow, SERVICE_LIMITS, std::future::pending()));
+    let slow = Slow::default();
+    let done = slow.0.clone();
+    let service = tokio::spawn(server.serve_http(slow, SERVICE_LIMITS, std::future::pending()));
     let (aura, guard) = tokio::task::spawn_blocking(move || {
         let aura = Process::start("aura");
         let guard = Process::start(&format!("{threads} {limit} {upstream} {}", aura.ready));
@@ -557,6 +641,11 @@ async fn loaded(threads: &'static str, limit: usize) {
     ] {
         let refused = burst(&guard, connections, body).await;
         assert_eq!(refused, connections * MOST_STREAMS as usize);
+        assert_eq!(
+            done.load(Ordering::Relaxed),
+            0,
+            "the service does no request without a signature"
+        );
         if let Some(before) = before {
             let most = peak.load(Ordering::Relaxed) - before;
             println!(
@@ -634,8 +723,20 @@ async fn loaded(threads: &'static str, limit: usize) {
 /// Bufor gniazda z `src/memory.rs`.
 const SOCKET: usize = 32 << 10;
 
+/// Dlaczego obciążenie nie biegnie bez `--release`: skróty i podpisy bez optymalizacji są tak wolne,
+/// że o wyniku decyduje procesor, a nie pamięć strażnika.
+const UNOPTIMIZED: &str = "without --release the hashes and signatures of the guard are so slow that \
+    the load measures the processor, not the memory: \
+    cargo test --release -p aura-guard --test memory";
+
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "needs --release: cargo test --release -p aura-guard --test memory"
+)]
 async fn the_guard_stays_within_the_memory_it_was_given() {
+    let optimized = !cfg!(debug_assertions);
+    assert!(optimized, "{UNOPTIMIZED}");
     for threads in ["one", "many"] {
         loaded(threads, SMALLEST).await;
         loaded(threads, 4 * SMALLEST).await;
