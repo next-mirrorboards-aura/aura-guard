@@ -5,8 +5,8 @@
 //!
 //! Strażnik nie przyjmuje surowego magazynu ani klucza: każde pytanie to wariant z zamkniętej
 //! listy, a klucz buduje funkcja SDK. Wpisy i strony idą od węzłów bez sprawdzenia; zaufane jest
-//! tylko to, co mówi [`Relay::header`]. Odczyty z sieci mają osobne miejsca ([`RELAY_READS`]), więc
-//! nie zabierają ich wywołaniom, które strażnik sprawdza.
+//! tylko to, co mówi odpowiedź `Header`. Odczyty z sieci mają osobne miejsca ([`RELAY_READS`]),
+//! więc nie zabierają ich wywołaniom, które strażnik sprawdza.
 
 use std::num::{NonZeroI64, NonZeroU64};
 use std::sync::Arc;
