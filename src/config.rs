@@ -94,7 +94,11 @@ impl Common {
         let memory = usize::try_from(memory)
             .map_err(|error| error.to_string())
             .and_then(|memory| {
-                Plan::of(memory, guard.max_calls()).map_err(|error| error.to_string())
+                let plan = match of {
+                    GuardOf::Cell => Plan::of,
+                    GuardOf::Shared => Plan::shared,
+                };
+                plan(memory, guard.max_calls()).map_err(|error| error.to_string())
             })
             .map_err(|error| format!("{name}: {error}"))?;
         Ok(Self {
@@ -856,7 +860,7 @@ mod tests {
                 ("AURA_SHARED_ADDRESS", "localhost:8443"),
                 ("AURA_SHARED_STATE_KEY_FILE", "/run/echo/key"),
                 ("AURA_SHARED_LEDGER_SOCKET", "/run/echo/guard/guard.sock"),
-                ("AURA_SHARED_MEMORY", "67108864"),
+                ("AURA_SHARED_MEMORY", "75497472"),
             ])
             .collect();
         for (name, value) in changes {
@@ -866,6 +870,22 @@ mod tests {
             };
         }
         Variables::from_pairs(all)
+    }
+
+    /// Strażnik wspólnej usługi liczy pamięć z odczytami dla programu obok
+    /// ([`crate::memory::RELAY`]), więc 64 MiB, które starczają strażnikowi komórki, jemu nie
+    /// starczają.
+    #[test]
+    fn a_shared_guard_plans_its_memory_with_its_relay_reads() {
+        let error =
+            SharedConfig::read(&shared(&[("AURA_SHARED_MEMORY", Some("67108864"))])).unwrap_err();
+        assert!(error.starts_with("AURA_SHARED_MEMORY: "), "{error}");
+        let config = SharedConfig::read(&shared(&[])).unwrap();
+        let calls = config.common.guard.max_calls();
+        assert_eq!(
+            config.common.memory,
+            crate::memory::Plan::shared(72 << 20, calls).unwrap()
+        );
     }
 
     #[test]

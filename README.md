@@ -687,7 +687,9 @@ połączenia, bajty ciał i nonce. Gdy miejsca na połączenie albo ciało nie m
 w bajtach ten, kto uruchamia kontener: `AURA_CELL_GUARD_MEMORY` w komórce, `AURA_SHARED_MEMORY`
 we wspólnej usłudze. Brak wartości, mniej niż 64 MiB albo więcej wywołań w locie, niż ta pamięć
 uniesie, to odmowa startu. Skrót konfiguracji limitu nie obejmuje: żadne sprawdzenie od niego nie
-zależy.
+zależy. Tabela niżej to strażnik komórki. Strażnik wspólnej usługi liczy ponad to 2,5 MiB na osiem
+odczytów `Relay` (każdy do dwóch stron wiązań), więc potrzebuje co najmniej 72 MiB i ma o dwa
+połączenia mniej niż w tabeli.
 
 | Pamięć | Ciała 1 MiB naraz | Ciała 1 MiB naraz jednej tożsamości | Połączenia | Zapamiętane wywołania |
 |---|---|---|---|---|
@@ -716,8 +718,18 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
   gdzie indziej klucz da usługa kluczy.
 - Serwer usługi pyta strażnika o aurę na gnieździe uniksowym (`aura.guard.v1.Ledger`): `Resources`
   daje do 100 wpisów zasobów z jednego stanu z ich życiem, a `Locate` miejsce innej wspólnej usługi.
-  Gniazdo leży w katalogu, do którego wchodzi tylko użytkownik strażnika, więc serwer działa jako ten
-  sam użytkownik. Bez żywego stanu odpowiedź to `unavailable`, nigdy stary stan.
+  Gniazdo ma prawa `0600` i leży w katalogu `0700`, do którego wchodzi tylko użytkownik strażnika, więc
+  serwer działa jako ten sam użytkownik. Bez żywego stanu odpowiedź to `unavailable`, nigdy stary stan.
+- Program usługi, który sam sprawdza dowody, ma na tym samym gnieździe `aura.guard.v1.Relay`:
+  nagłówek aury, któremu ufa lekki klient strażnika, z chain-id obu łańcuchów (chain-id Mirrorboards
+  i punkt instalacji z koperty), wpisy aury i Mirrorboards z zamkniętej listy z dowodem od węzła,
+  którego strażnik nie sprawdza, i strony numerów usług z wiązaniem. Odczyty `Relay` mają osiem
+  własnych miejsc, więc nie zabierają ich pytaniom `Ledger` ani wywołaniom z sieci. `Relay` ma tylko
+  strażnik wspólnej usługi: gniazdo łącznika komórki (`local::serve`) go nie zna.
+- Gniazdo przyjmuje najwyżej 16 połączeń naraz, wspólnie dla `Ledger` i `Relay`. Program, który zajmie
+  wszystkie, np. długimi odczytami `Relay`, dostaje dalej odpowiedzi `Ledger` na swoich połączeniach,
+  a nowe połączenie czeka, aż któreś się zwolni. Do gniazda wchodzi tylko ten sam użytkownik, więc to
+  ten sam program: szkodzi sobie. Wywołań z sieci to nie dotyka: mają port strażnika i własne granice.
 - Ten sam użytkownik oznacza, że serwer usługi może czytać klucz stanu strażnika i pisać w jego
   katalogu stanu: strażnik nie jest od niego oddzielony. Na `aura-localnet` to wystarcza; gdzie
   indziej strażnik i serwer muszą działać jako osobni użytkownicy.
@@ -737,6 +749,8 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
 - `src/at.rs`: gdzie działa strażnik: najem albo miejsce.
 - `src/shared.rs`, `src/bin/aura-guard-shared.rs`: proces strażnika wspólnej usługi.
 - `src/local.rs`: gniazdo odczytu aury (`Resources`, `Locate`) na migawkach z `src/ledger.rs`.
+- `src/local/relay.rs`: odczyty z dowodem do sprawdzenia przez program wspólnej usługi (`Relay`)
+  i gniazdo strażnika wspólnej usługi z `Ledger` i `Relay`.
 - `src/clock.rs`: zegar strażnika z dolną granicą od przyjęcia sekretów.
 - `src/config.rs`: koperty strażnika, punkt kontrolny, limity i odmowa nieznanych zmiennych.
 - `src/memory.rs`: granice strażnika z limitu pamięci jego kontenera.

@@ -1,5 +1,7 @@
 //! Odczyt łańcuchów dla programu wspólnej usługi, który sam sprawdza dowody
-//! (`aura.guard.v1.Relay`), na tym samym gnieździe co `Ledger`, tylko u strażnika wspólnej usługi.
+//! (`aura.guard.v1.Relay`), na tym samym gnieździe co `Ledger`, tylko u strażnika wspólnej usługi:
+//! gniazdo z `Relay` daje tylko [`serve`], a jego instalację tylko koperta strażnika wspólnej usługi
+//! ([`Installation::of`]).
 //!
 //! Strażnik nie przyjmuje surowego magazynu ani klucza: każde pytanie to wariant z zamkniętej
 //! listy, a klucz buduje funkcja SDK. Wpisy i strony idą od węzłów bez sprawdzenia; zaufane jest
@@ -15,13 +17,16 @@ use aura_chain_sdk::light::Checkpoint;
 use aura_chain_sdk::proto::aura::catalog::v1::ProofOp;
 use aura_chain_sdk::proto::aura::guard::v1 as proto;
 use aura_chain_sdk::{binding, catalog, market, mirrorlink, resource};
+use connectrpc::Router;
 use connectrpc::{ConnectError, RequestContext, ServiceRequest, ServiceResult};
 use mirrorboards_chain_sdk::identity::{identity_key, revocation_key};
 use mirrorboards_chain_sdk::proof::Proven;
 use proto::__buffa::oneof::mirrorboards_proven_request::Entry as Identity;
 use proto::__buffa::oneof::proven_request::Entry;
+use tokio::net::UnixListener;
 use tokio::sync::Semaphore;
 
+use crate::config::Common;
 use crate::ledger::{Aura, LedgerError, Mirrorboards, ProvenLedger};
 
 /// Najwięcej odczytów z sieci naraz.
@@ -42,8 +47,32 @@ pub struct Installation {
     pub checkpoint: Checkpoint,
 }
 
+impl Installation {
+    /// Instalacja z koperty strażnika: chain-id Mirrorboards (`AURA_GUARD_CHAIN_ID`) i punkt
+    /// kontrolny, którego chain-id to chain-id aury (`AURA_GUARD_INSTALLATION`).
+    pub fn of(common: &Common) -> Self {
+        Self {
+            mirrorboards_chain_id: common.guard.chain_id.clone(),
+            checkpoint: common.checkpoint.clone(),
+        }
+    }
+}
+
+/// Odpowiada na `listener` z `ledger` usługami `Ledger` i `Relay` instalacji `installation`, każde
+/// pytanie najwyżej `timeout`; kończy się dopiero, gdy ktoś ją porzuci.
+pub async fn serve<A: Aura, M: Mirrorboards>(
+    listener: UnixListener,
+    ledger: Arc<ProvenLedger<A, M>>,
+    installation: Installation,
+    timeout: Duration,
+) -> std::convert::Infallible {
+    let relay = Relay::new(Arc::clone(&ledger), installation, timeout);
+    let router: Router = super::ledger_router(ledger, timeout).add_service(Arc::new(relay));
+    super::accept(listener, router).await
+}
+
 /// Usługa `Relay` z `ledger`, każde pytanie najwyżej `timeout`.
-pub(super) struct Relay<A, M> {
+struct Relay<A, M> {
     ledger: Arc<ProvenLedger<A, M>>,
     installation: Installation,
     timeout: Duration,
@@ -51,11 +80,7 @@ pub(super) struct Relay<A, M> {
 }
 
 impl<A: Aura, M: Mirrorboards> Relay<A, M> {
-    pub(super) fn new(
-        ledger: Arc<ProvenLedger<A, M>>,
-        installation: Installation,
-        timeout: Duration,
-    ) -> Self {
+    fn new(ledger: Arc<ProvenLedger<A, M>>, installation: Installation, timeout: Duration) -> Self {
         Self {
             ledger,
             installation,

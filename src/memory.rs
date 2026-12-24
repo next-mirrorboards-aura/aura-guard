@@ -6,6 +6,9 @@
 //! limit × 85% = FIXED + max_calls × CALL + jednostki × UNIT
 //! ```
 //!
+//! Strażnik wspólnej usługi trzyma ponad to odczyty `Relay` dla programu obok ([`RELAY`]), więc
+//! jego część stała to `FIXED + RELAY`; rachunek strażnika komórki jej nie ma.
+//!
 //! Limit podaje ten, kto uruchamia kontener (operator, z limitu samego kontenera): jego brak albo
 //! wartość poniżej [`SMALLEST`] to odmowa startu. Zła wartość daje najwyżej niedostępność; żadne
 //! sprawdzenie od niej nie zależy, więc nie leży w skrócie konfiguracji strażnika.
@@ -16,6 +19,8 @@ use std::time::Duration;
 use aura_chain_sdk::cell::guard_envelope::CALLS_PER_CONNECTION;
 use korea::server::{HANDOVER, Limits};
 
+use crate::ledger::{AURA_CONTENT_MESSAGE_LIMIT, AURA_MESSAGE_LIMIT, MIRRORBOARDS_MESSAGE_LIMIT};
+use crate::local::relay::RELAY_READS;
 use crate::{MAX_BODY_BYTES, SERVICE_STREAM_WINDOW};
 
 /// Najmniejsza pamięć kontenera strażnika: 64 MiB.
@@ -32,6 +37,18 @@ const USED_PERCENT: usize = 85;
 /// łańcuchów w toku z wywołaniami, które na nie czekają (4), okna połączeń z węzłami i pamięć odczytów
 /// (3). Połączenia, które czekają na miejsce, bierze zapas: najwyżej 64 bufory odbioru, do 4 MiB.
 const FIXED: usize = 22 << 20;
+
+/// Odczyty `Relay` w locie u strażnika wspólnej usługi ([`crate::local::relay`]): każdy z
+/// [`RELAY_READS`] trzyma odpowiedź węzła i jej kopię w odpowiedzi dla programu obok. Największa
+/// jest strona wiązań: bufor do [`AURA_CONTENT_MESSAGE_LIMIT`] i sto numerów. Wpis z dowodem to
+/// bufor do [`AURA_MESSAGE_LIMIT`] (u Mirrorboards [`MIRRORBOARDS_MESSAGE_LIMIT`]), wpis z niego
+/// i odpowiedź, razem mniej niż dwie strony wiązań.
+pub const RELAY: usize = RELAY_READS * 2 * AURA_CONTENT_MESSAGE_LIMIT;
+
+const _: () = assert!(
+    3 * AURA_MESSAGE_LIMIT <= 2 * AURA_CONTENT_MESSAGE_LIMIT
+        && 3 * MIRRORBOARDS_MESSAGE_LIMIT <= 2 * AURA_CONTENT_MESSAGE_LIMIT
+);
 
 /// Jedno wywołanie w locie: okno odpowiedzi usługi i jedna ramka, której dzwoniący jeszcze nie
 /// odebrał ([`crate::paced`]).
@@ -160,17 +177,32 @@ pub enum TooSmall {
 }
 
 impl Plan {
-    /// Podział limitu `limit` (bajty) strażnika z `max_calls` wywołaniami w locie.
+    /// Podział limitu `limit` (bajty) strażnika komórki z `max_calls` wywołaniami w locie.
     ///
     /// # Errors
     ///
     /// [`TooSmall`], gdy limit nie starcza na najmniejszego strażnika z tyloma wywołaniami.
     pub const fn of(limit: usize, max_calls: usize) -> Result<Self, TooSmall> {
+        Self::planned(limit, max_calls, FIXED)
+    }
+
+    /// Podział limitu `limit` (bajty) strażnika wspólnej usługi z `max_calls` wywołaniami w locie
+    /// i odczytami `Relay` ([`RELAY`]).
+    ///
+    /// # Errors
+    ///
+    /// [`TooSmall`], gdy limit nie starcza na najmniejszego strażnika z tyloma wywołaniami.
+    pub const fn shared(limit: usize, max_calls: usize) -> Result<Self, TooSmall> {
+        Self::planned(limit, max_calls, FIXED + RELAY)
+    }
+
+    /// Podział limitu `limit` z częścią stałą `fixed`.
+    const fn planned(limit: usize, max_calls: usize, fixed: usize) -> Result<Self, TooSmall> {
         if limit < SMALLEST {
             return Err(TooSmall::Limit(limit));
         }
         let used = limit / 100 * USED_PERCENT;
-        let fixed = FIXED.saturating_add(max_calls.saturating_mul(CALL));
+        let fixed = fixed.saturating_add(max_calls.saturating_mul(CALL));
         let units = used.saturating_sub(fixed) / UNIT;
         if units < FEWEST_UNITS {
             return Err(TooSmall::Calls { max_calls, limit });
@@ -217,11 +249,20 @@ const _: () = assert!(
     .is_ok()
 );
 
+/// Domyślny strażnik wspólnej usługi mieści się w 72 MiB, z odczytami `Relay`.
+const _: () = assert!(
+    Plan::shared(
+        72 << 20,
+        aura_chain_sdk::cell::guard_envelope::DEFAULT_MAX_CALLS as usize
+    )
+    .is_ok()
+);
+
 #[cfg(test)]
 mod tests {
     use aura_chain_sdk::cell::guard_envelope::DEFAULT_MAX_CALLS;
 
-    use super::{CALL, FIXED, MAX_BODY_BYTES, Plan, SMALLEST, TooSmall, UNIT};
+    use super::{CALL, FIXED, MAX_BODY_BYTES, Plan, RELAY, SMALLEST, TooSmall, UNIT};
 
     const CALLS: usize = DEFAULT_MAX_CALLS as usize;
 
@@ -249,6 +290,30 @@ mod tests {
             assert!(plan.connections > fewer);
             fewer = plan.connections;
         }
+    }
+
+    /// Strażnik wspólnej usługi liczy osiem odczytów `Relay` po dwie strony wiązań ponad to, co
+    /// liczy strażnik komórki, i nadal mieści sumę w 85% limitu.
+    #[test]
+    fn the_shared_guard_holds_its_relay_reads_within_its_limit() {
+        assert_eq!(RELAY, 2_560 * 1024);
+        for (mebibytes, connections, of_a_cell) in [(72, 18, 20), (128, 47, 49), (256, 113, 115)] {
+            let limit = mebibytes << 20;
+            let plan = Plan::shared(limit, CALLS).unwrap();
+            let sum = FIXED + RELAY + CALLS * CALL + plan.connections * UNIT;
+            assert!(sum <= limit * 85 / 100, "{mebibytes}: {sum}");
+            assert!(limit * 85 / 100 - sum < UNIT + 100, "{mebibytes}: {sum}");
+            assert_eq!(plan.connections, connections, "{mebibytes}");
+            assert_eq!(Plan::of(limit, CALLS).unwrap().connections, of_a_cell);
+        }
+        // Najmniejszy kontener strażnika komórki nie mieści odczytów `Relay`.
+        assert_eq!(
+            Plan::shared(SMALLEST, CALLS),
+            Err(TooSmall::Calls {
+                max_calls: CALLS,
+                limit: SMALLEST
+            })
+        );
     }
 
     #[test]

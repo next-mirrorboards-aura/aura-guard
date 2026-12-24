@@ -50,7 +50,7 @@ use crate::trust::{Header, Latest};
 use aura_chain_sdk::address::{self, Endpoint, Reach};
 use aura_chain_sdk::binding::{self, At, BindingError, Target};
 use aura_chain_sdk::cell::lease::Lease;
-use aura_chain_sdk::chain::Bindings;
+use aura_chain_sdk::chain::{Bindings, ChainError};
 use aura_chain_sdk::market;
 use aura_chain_sdk::proto::aura::catalog::v1::Pin;
 use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
@@ -2261,10 +2261,12 @@ impl Aura for AuraNode {
     }
 
     async fn bindings(&self, after: &[u8]) -> Result<Bindings, LedgerError> {
-        self.contents
-            .bindings(after)
-            .await
-            .map_err(|failure| error(format!("aura: {failure}")))
+        self.contents.bindings(after).await.map_err(|failure| {
+            if matches!(failure, ChainError::Unreadable(_)) {
+                tracing::warn!(%failure, "the aura node gave a page of bindings no one can read");
+            }
+            error(format!("aura: {failure}"))
+        })
     }
 }
 

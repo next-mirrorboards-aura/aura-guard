@@ -331,6 +331,8 @@ struct AuraState {
     /// Czy pytania o stronę wiązań czekają, aż test je puści, i ile ich teraz czeka.
     paging: watch::Sender<bool>,
     pages: AtomicUsize,
+    /// Długość ścieżki każdego dowodu, gdy test ją podmienia.
+    depth: Mutex<Option<usize>>,
 }
 
 impl FakeAura {
@@ -355,6 +357,7 @@ impl FakeAura {
             hold: watch::Sender::new(false),
             paging: watch::Sender::new(false),
             pages: AtomicUsize::new(0),
+            depth: Mutex::new(None),
         }))
     }
 
@@ -584,6 +587,10 @@ impl Aura for FakeAura {
         };
         if corrupt {
             proven.value.push(0);
+        }
+        if let Some(depth) = *self.0.depth.lock().unwrap() {
+            let op = proven.ops.first().cloned().expect("a proof has a path");
+            proven.ops = vec![op; depth];
         }
         Ok(proven)
     }
@@ -2711,49 +2718,61 @@ fn installation() -> Installation {
     }
 }
 
-/// Połączenie z gniazdem, na którym strażnik odpowiada z `ledger`, każde pytanie najwyżej
-/// `timeout`.
+/// Gniazdo w katalogu `directory`, na którym strażnik odpowiada z `ledger`, każde pytanie najwyżej
+/// `timeout`: samym `Ledger` jak łącznikowi komórki albo, gdy `relay`, także `Relay` jak programowi
+/// wspólnej usługi.
 fn socket(
     directory: &tempfile::TempDir,
     s: &Setup,
     timeout: Duration,
-) -> (SharedHttp2Connection, ClientConfig) {
+    relay: bool,
+) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
 
     let owner = std::fs::Permissions::from_mode(0o700);
     std::fs::set_permissions(directory.path(), owner).unwrap();
     let path = directory.path().join("guard.sock");
     let listener = aura_guard::local::listen(&path).unwrap();
-    tokio::spawn(aura_guard::local::serve(
-        listener,
-        Arc::clone(&s.ledger),
-        installation(),
-        timeout,
-    ));
+    let ledger = Arc::clone(&s.ledger);
+    if relay {
+        tokio::spawn(aura_guard::local::relay::serve(
+            listener,
+            ledger,
+            installation(),
+            timeout,
+        ));
+    } else {
+        tokio::spawn(aura_guard::local::serve(listener, ledger, timeout));
+    }
+    path
+}
+
+/// Nowe połączenie z gniazdem `path`.
+fn connect(path: &std::path::Path) -> (SharedHttp2Connection, ClientConfig) {
     let uri: http::Uri = "http://guard".parse().unwrap();
     (
-        Http2Connection::lazy_unix(&path, uri.clone()).shared(16),
+        Http2Connection::lazy_unix(path, uri.clone()).shared(16),
         ClientConfig::new(uri),
     )
 }
 
-/// Klient `Ledger` gniazda z [`socket`].
+/// Klient `Ledger` gniazda bez `Relay`.
 fn over_the_socket(
     directory: &tempfile::TempDir,
     s: &Setup,
     timeout: Duration,
 ) -> LedgerClient<SharedHttp2Connection> {
-    let (connection, config) = socket(directory, s, timeout);
+    let (connection, config) = connect(&socket(directory, s, timeout, false));
     LedgerClient::new(connection, config)
 }
 
-/// Klient `Relay` gniazda z [`socket`].
+/// Klient `Relay` gniazda strażnika wspólnej usługi.
 fn relay_over_the_socket(
     directory: &tempfile::TempDir,
     s: &Setup,
     timeout: Duration,
 ) -> RelayClient<SharedHttp2Connection> {
-    let (connection, config) = socket(directory, s, timeout);
+    let (connection, config) = connect(&socket(directory, s, timeout, true));
     RelayClient::new(connection, config)
 }
 
@@ -3428,6 +3447,24 @@ async fn the_relay_refuses_an_entry_off_the_list_out_of_its_shape_or_above_the_t
             }))),
         ),
         (
+            "serial of no bytes",
+            state,
+            Some(AskedEntry::Certificate(Box::new(ProviderCertificate {
+                owner: owner.to_owned(),
+                serial: Vec::new(),
+                ..Default::default()
+            }))),
+        ),
+        (
+            "serial of 41 bytes",
+            state,
+            Some(AskedEntry::Certificate(Box::new(ProviderCertificate {
+                owner: owner.to_owned(),
+                serial: vec![1; 41],
+                ..Default::default()
+            }))),
+        ),
+        (
             "serial with a zero first",
             state,
             Some(AskedEntry::Certificate(Box::new(ProviderCertificate {
@@ -3599,8 +3636,8 @@ async fn the_relay_pages_the_bindings_in_its_own_places() {
     trusted(&s, aura_state(&s) + 1);
     let directory = tempfile::tempdir().unwrap();
     let client = relay_over_the_socket(&directory, &s, Duration::from_secs(10));
-    let other = tempfile::tempdir().unwrap();
-    let ledger = over_the_socket(&other, &s, Duration::from_secs(10));
+    let (connection, config) = connect(&directory.path().join("guard.sock"));
+    let ledger = LedgerClient::new(connection, config);
     let page = |after: Vec<u8>| {
         client.bindings(BindingsRequest {
             after,
@@ -3653,4 +3690,161 @@ async fn the_relay_pages_the_bindings_in_its_own_places() {
     for waited in waiting {
         assert_eq!(waited.await.unwrap().unwrap(), vec![7]);
     }
+}
+
+/// Ścieżkę dowodu aury dłuższą niż każdy magazyn strażnik odrzuca w `Proven`, zanim ją przekaże.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_refuses_an_aura_proof_deeper_than_any_store() {
+    let s = shared();
+    s.refresh().await.unwrap();
+    let state = aura_state(&s);
+    trusted(&s, state + 1);
+    let directory = tempfile::tempdir().unwrap();
+    let client = relay_over_the_socket(&directory, &s, Duration::from_secs(5));
+    let most = mirrorboards_chain_sdk::proof::MAX_DEPTH;
+    for (depth, passes) in [(most, true), (most + 1, false)] {
+        *s.aura.0.depth.lock().unwrap() = Some(depth);
+        let answer = client
+            .proven(ProvenRequest {
+                height: state,
+                entry: Some(AskedEntry::Binding(7)),
+                ..Default::default()
+            })
+            .await;
+        match answer {
+            Ok(answer) => assert!(passes && answer.into_owned().proof.len() == depth),
+            Err(error) => assert!(
+                !passes && error.code == connectrpc::ErrorCode::Unavailable,
+                "{error:?}"
+            ),
+        }
+    }
+}
+
+/// Gniazdo łącznika komórki (`local::serve`) nie zna `Relay`: każda z jego czterech ścieżek to
+/// `unimplemented`, a `Ledger` na tym samym gnieździe odpowiada.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_socket_without_the_relay_answers_none_of_its_paths() {
+    let s = shared();
+    s.refresh().await.unwrap();
+    let state = aura_state(&s);
+    trusted(&s, state + 1);
+    let directory = tempfile::tempdir().unwrap();
+    let path = socket(&directory, &s, Duration::from_secs(5), false);
+    let (connection, config) = connect(&path);
+    let client = RelayClient::new(connection.clone(), config.clone());
+    let answers = [
+        client.header(HeaderRequest::default()).await.map(|_| ()),
+        client
+            .proven(ProvenRequest {
+                height: state,
+                entry: Some(AskedEntry::Binding(7)),
+                ..Default::default()
+            })
+            .await
+            .map(|_| ()),
+        client
+            .mirrorboards_proven(MirrorboardsProvenRequest {
+                height: 1,
+                entry: Some(AskedIdentity::Identity(7)),
+                ..Default::default()
+            })
+            .await
+            .map(|_| ()),
+        client
+            .bindings(BindingsRequest::default())
+            .await
+            .map(|_| ()),
+    ];
+    for answer in answers {
+        assert_eq!(
+            answer.unwrap_err().code,
+            connectrpc::ErrorCode::Unimplemented
+        );
+    }
+    let ledger = LedgerClient::new(connection, config);
+    let found = ledger
+        .resources(ResourcesRequest {
+            ids: vec![1],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.into_owned().found.len(), 1);
+}
+
+/// Połączenia gniazda są wspólne dla `Ledger` i `Relay`. Program, który zajmie wszystkie długimi
+/// odczytami `Relay`, dostaje dalej odpowiedzi `Ledger` na swoich połączeniach, a jego nowe
+/// połączenie czeka na miejsce: szkodzi sobie. Odczyty strażnika dla wywołań z sieci idą w tym
+/// czasie jak zwykle.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_holds_every_connection_harms_only_itself() {
+    const CONNECTIONS: usize = 16;
+    let s = shared();
+    s.refresh().await.unwrap();
+    trusted(&s, aura_state(&s) + 1);
+    let directory = tempfile::tempdir().unwrap();
+    let path = socket(&directory, &s, Duration::from_secs(30), true);
+    let resources = || ResourcesRequest {
+        ids: vec![1],
+        ..Default::default()
+    };
+
+    s.aura.0.paging.send_replace(true);
+    let connections: Vec<_> = (0..CONNECTIONS).map(|_| connect(&path)).collect();
+    let held: Vec<_> = connections
+        .iter()
+        .map(|(connection, config)| {
+            let client = RelayClient::new(connection.clone(), config.clone());
+            tokio::spawn(async move {
+                client
+                    .bindings(BindingsRequest::default())
+                    .await
+                    .map(|answer| answer.into_owned().services)
+            })
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while s.aura.0.pages.load(Ordering::SeqCst) < RELAY_READS
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(s.aura.0.pages.load(Ordering::SeqCst), RELAY_READS);
+
+    let (connection, config) = &connections[CONNECTIONS - 1];
+    let ledger = LedgerClient::new(connection.clone(), config.clone());
+    let found = tokio::time::timeout(Duration::from_secs(5), ledger.resources(resources()))
+        .await
+        .expect("Ledger answers on a connection the program holds")
+        .unwrap();
+    assert_eq!(found.into_owned().found.len(), 1);
+    let (connection, config) = connect(&path);
+    let late = LedgerClient::new(connection, config);
+    let waited =
+        tokio::time::timeout(Duration::from_millis(500), late.resources(resources())).await;
+    assert!(
+        waited.is_err(),
+        "a connection past the limit waits for a place"
+    );
+    let view = tokio::time::timeout(Duration::from_secs(5), s.ledger.view())
+        .await
+        .expect("the guard reads for a call from the network")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), view.identity_by_number(7))
+        .await
+        .expect("the guard reads for a call from the network")
+        .unwrap();
+
+    s.aura.0.paging.send_replace(false);
+    for waited in held {
+        assert_eq!(waited.await.unwrap().unwrap(), vec![7]);
+    }
+    drop((ledger, connections));
+    let found = tokio::time::timeout(Duration::from_secs(5), late.resources(resources()))
+        .await
+        .expect("a freed place takes the waiting connection")
+        .unwrap();
+    assert_eq!(found.into_owned().found.len(), 1);
 }

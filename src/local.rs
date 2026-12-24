@@ -1,7 +1,7 @@
 //! Odczyt aury dla tego, kto stoi obok strażnika (`aura.guard.v1.Ledger`): serwera wspólnej usługi
-//! i łącznika komórki. Pytają strażnika, więc nie mają własnego lekkiego klienta. Na tym samym
-//! gnieździe strażnik wspólnej usługi daje też odczyty z dowodem do sprawdzenia przez wołającego
-//! ([`relay`]).
+//! i łącznika komórki. Pytają strażnika, więc nie mają własnego lekkiego klienta. Strażnik wspólnej
+//! usługi daje na swoim gnieździe także odczyty z dowodem do sprawdzenia przez wołającego
+//! ([`relay::serve`]); [`serve`] ich nie ma.
 //!
 //! Usługa jest tylko na gnieździe uniksowym, nigdy na porcie: do portu na `127.0.0.1` wejdzie każdy
 //! proces tej samej maszyny albo poda, a dostęp do gniazda daje jego katalog. Odpowiedź jest zawsze
@@ -26,14 +26,17 @@ use crate::ledger::{
     RESOURCES_PER_QUESTION, Seen, Sought,
 };
 use crate::state::own_dir;
-use relay::{Installation, Relay};
 
 pub mod relay;
 
 /// Najwięcej pytań naraz; następne czekają w swoim terminie.
 pub const QUESTIONS: usize = 64;
 
-/// Najwięcej połączeń naraz.
+/// Najwięcej połączeń naraz, wspólnie dla `Ledger` i `Relay`. Program, który zajmie wszystkie, np.
+/// długimi odczytami `Relay`, dostaje dalej odpowiedzi `Ledger` na swoich połączeniach (pytania mają
+/// osobne miejsca), a nowe połączenie czeka, aż któreś się zwolni. Do gniazda wchodzi tylko
+/// użytkownik strażnika, więc to ten sam program: szkodzi sobie. Wywołań z sieci to nie dotyka:
+/// mają port strażnika i własne granice.
 const CONNECTIONS: usize = 16;
 
 /// Najwięcej bajtów pytania: sto numerów albo jedna nazwa, z zapasem.
@@ -68,23 +71,30 @@ pub fn listen(path: &Path) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-/// Odpowiada na `listener` z `ledger` usługami `Ledger` i `Relay` instalacji `installation`, każde
-/// pytanie najwyżej `timeout`; kończy się dopiero, gdy ktoś ją porzuci.
+/// Odpowiada na `listener` z `ledger` usługą `Ledger`, każde pytanie najwyżej `timeout`; kończy się
+/// dopiero, gdy ktoś ją porzuci.
 pub async fn serve<A: Aura, M: Mirrorboards>(
     listener: UnixListener,
     ledger: Arc<ProvenLedger<A, M>>,
-    installation: Installation,
     timeout: Duration,
 ) -> std::convert::Infallible {
-    let relay = Relay::new(Arc::clone(&ledger), installation, timeout);
-    let answers = Answers {
+    accept(listener, ledger_router(ledger, timeout)).await
+}
+
+/// Trasy usługi `Ledger` z `ledger`, każde pytanie najwyżej `timeout`.
+fn ledger_router<A: Aura, M: Mirrorboards>(
+    ledger: Arc<ProvenLedger<A, M>>,
+    timeout: Duration,
+) -> Router {
+    Router::new().add_service(Arc::new(Answers {
         ledger,
         timeout,
         questions: Semaphore::new(QUESTIONS),
-    };
-    let router = Router::new()
-        .add_service(Arc::new(answers))
-        .add_service(Arc::new(relay));
+    }))
+}
+
+/// Przyjmuje połączenia z `listener` do usług `router`; kończy się dopiero, gdy ktoś ją porzuci.
+async fn accept(listener: UnixListener, router: Router) -> std::convert::Infallible {
     let service = ConnectRpcService::new(router)
         .with_compression(connectrpc::CompressionRegistry::new())
         .with_limits(

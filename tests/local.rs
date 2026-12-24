@@ -7,15 +7,19 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+use aura_chain_sdk::light::Checkpoint;
 use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::locate_request::Service;
 use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::proven_request::Entry;
 use aura_chain_sdk::proto::aura::guard::v1::{
     BindingsRequest, HeaderRequest, LedgerClient, LocateRequest, MirrorboardsProvenRequest,
     ProvenRequest, RelayClient, ResourcesRequest,
 };
+use aura_guard::config::SharedConfig;
 use aura_guard::local;
+use aura_guard::local::relay::Installation;
 use connectrpc::ErrorCode;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
+use korea::envelope::Variables;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
 
 fn client(socket: &Path) -> LedgerClient<SharedHttp2Connection> {
@@ -69,38 +73,43 @@ struct Files {
     socket: tempfile::TempDir,
 }
 
+/// Zmienne kopert strażnika wspólnej usługi instalacji `installation`, bez ścieżek plików.
+fn envelope(installation: &str) -> Vec<(&'static str, &str)> {
+    vec![
+        ("AURA_GUARD_AURA", "127.0.0.1:9"),
+        ("AURA_GUARD_AURA_RPC", "127.0.0.1:9"),
+        ("AURA_GUARD_CHECKPOINT_HEIGHT", "3"),
+        (
+            "AURA_GUARD_CHECKPOINT_HASH",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        ("AURA_GUARD_CHAIN", "127.0.0.1:9"),
+        ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
+        ("AURA_GUARD_INSTALLATION", installation),
+        ("AURA_GUARD_UPSTREAM", "127.0.0.1:9"),
+        (
+            "AURA_GUARD_WORKLOAD_DIGEST",
+            "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+        ),
+        ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
+        ("AURA_GUARD_CATALOG_VERSION", "1"),
+        ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
+        (
+            "AURA_SHARED_PLACE",
+            "akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f/echo",
+        ),
+        ("AURA_SHARED_ADDRESS", "localhost:8443"),
+        ("AURA_SHARED_MEMORY", "75497472"),
+        ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
+    ]
+}
+
 /// Proces strażnika instalacji `installation` z plikami `files`.
 fn process(installation: &str, files: &Files) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_aura-guard-shared"));
     command
         .env_clear()
-        .envs([
-            ("AURA_GUARD_AURA", "127.0.0.1:9"),
-            ("AURA_GUARD_AURA_RPC", "127.0.0.1:9"),
-            ("AURA_GUARD_CHECKPOINT_HEIGHT", "3"),
-            (
-                "AURA_GUARD_CHECKPOINT_HASH",
-                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-            ),
-            ("AURA_GUARD_CHAIN", "127.0.0.1:9"),
-            ("AURA_GUARD_CHAIN_ID", "mirrorboards-test"),
-            ("AURA_GUARD_INSTALLATION", installation),
-            ("AURA_GUARD_UPSTREAM", "127.0.0.1:9"),
-            (
-                "AURA_GUARD_WORKLOAD_DIGEST",
-                "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
-            ),
-            ("AURA_GUARD_SERVICE_TYPE", "xboards.echo.v1.Echo"),
-            ("AURA_GUARD_CATALOG_VERSION", "1"),
-            ("AURA_GUARD_SERVICE_IDENTITY", "mania/echo"),
-            (
-                "AURA_SHARED_PLACE",
-                "akash1lll0ml8mltul3alk7h608uh37rh7am0vzuaj0f/echo",
-            ),
-            ("AURA_SHARED_ADDRESS", "localhost:8443"),
-            ("AURA_SHARED_MEMORY", "67108864"),
-            ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
-        ])
+        .envs(envelope(installation))
         .env("AURA_GUARD_STATE", files.state.path())
         .env(
             "KOREA_CALLER_GUARD_TOKEN_FILE",
@@ -129,6 +138,32 @@ fn files() -> Files {
     std::fs::write(&key, [7; 32]).unwrap();
     mode(&key, 0o600);
     files
+}
+
+/// `Relay` bierze chain-id Mirrorboards i punkt kontrolny z koperty strażnika wspólnej usługi, każde
+/// do swojego pola: chain-id aury jest w punkcie, nigdy w miejscu chain-id Mirrorboards.
+#[test]
+fn the_relay_takes_its_installation_from_the_envelope_of_the_guard() {
+    let pairs = envelope("aura-localnet").into_iter().chain([
+        ("AURA_GUARD_STATE", "/run/echo/state"),
+        ("KOREA_CALLER_GUARD_TOKEN_FILE", "/run/echo/token"),
+        ("AURA_SHARED_STATE_KEY_FILE", "/run/echo/key"),
+        ("AURA_SHARED_LEDGER_SOCKET", "/run/echo/guard/guard.sock"),
+    ]);
+    let config = SharedConfig::read(&Variables::from_pairs(pairs)).unwrap();
+    let installation = Installation::of(&config.common);
+    assert_eq!(installation.mirrorboards_chain_id, "mirrorboards-test");
+    assert_eq!(
+        installation.checkpoint,
+        Checkpoint {
+            chain_id: "aura-localnet".to_owned(),
+            height: 3,
+            hash: hex::decode("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        }
+    );
 }
 
 /// Proces wstaje bez węzłów, obsługuje gniazdo, odmawia bez żywego stanu i kończy się po sygnale.
@@ -286,12 +321,19 @@ async fn the_process_does_not_start_where_its_key_is_not_its_own() {
     refused("aura-localnet", &files, "others than the guard may use it").await;
 }
 
-/// Strażnik komórki nie zna `Relay`: tylko gniazdo strażnika wspólnej usługi je podaje, a czyta
-/// dla niego ledger. Liczą się typ i ścieżka modułu, nie nazwa pliku na liście źródeł.
+/// Strażnik komórki nie zna `Relay`: tylko gniazdo strażnika wspólnej usługi je podaje, czyta dla
+/// niego ledger, a rachunek pamięci liczy jego odczyty. Liczą się typ i ścieżka modułu, nie nazwa
+/// pliku na liście źródeł.
 #[test]
 fn only_the_shared_guard_knows_the_relay() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let knows = ["ledger.rs", "local.rs", "local/relay.rs", "shared.rs"];
+    let knows = [
+        "ledger.rs",
+        "local.rs",
+        "local/relay.rs",
+        "memory.rs",
+        "shared.rs",
+    ];
     let mut files = vec![src.clone()];
     let mut read = 0;
     while let Some(path) = files.pop() {
