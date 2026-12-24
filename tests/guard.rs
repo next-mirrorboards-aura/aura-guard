@@ -3915,6 +3915,7 @@ async fn only_the_four_lifecycle_paths_pass_besides_the_service() {
         "/aura.kit.v1.Lifecycle/Create/",
         "/aura.kit.v1.Lifecycle/Create/Create",
         "//aura.kit.v1.Lifecycle/Create",
+        "/aura.kit.v1.Lifecycle/Cr%65ate",
     ] {
         refused(
             &lifecycle_call(&guarding, path).await,
@@ -4038,24 +4039,52 @@ async fn a_policy_without_the_lifecycle_paths_does_not_let_them_in() {
 async fn a_lifecycle_call_comes_only_as_uncompressed_application_proto() {
     let (chain, bodies, service, guarding) = counted().await;
     let framed = [&[0, 0, 0, 0, 2][..], LIFECYCLE_BODY].concat();
-    for (content_type, header, body) in [
-        ("application/json", None, br#"{"resource":"5"}"#.to_vec()),
+    let proto_only = "the guard takes a call of aura.kit.v1.Lifecycle only as application/proto \
+                     without Content-Encoding";
+    let compressed = "the guard takes calls without compression (FW-294)";
+    let unimplemented = http::StatusCode::NOT_IMPLEMENTED;
+    for (content_type, header, body, status, message) in [
+        (
+            "application/json",
+            None,
+            br#"{"resource":"5"}"#.to_vec(),
+            unimplemented,
+            proto_only,
+        ),
         (
             "application/proto",
             Some(("content-encoding", "gzip")),
             LIFECYCLE_BODY.to_vec(),
+            unimplemented,
+            compressed,
         ),
         (
             "application/proto",
             Some(("content-encoding", "identity")),
             LIFECYCLE_BODY.to_vec(),
+            unimplemented,
+            proto_only,
         ),
-        ("application/connect+proto", None, framed.clone()),
-        ("application/grpc", None, framed.clone()),
+        (
+            "application/connect+proto",
+            None,
+            framed.clone(),
+            http::StatusCode::OK,
+            proto_only,
+        ),
+        (
+            "application/grpc",
+            None,
+            framed.clone(),
+            http::StatusCode::OK,
+            proto_only,
+        ),
         (
             "application/proto; charset=utf-8",
             None,
             LIFECYCLE_BODY.to_vec(),
+            unimplemented,
+            proto_only,
         ),
     ] {
         let mut headers = signed_as(lifecycle::CREATE, &body, &Signature::new());
@@ -4065,8 +4094,9 @@ async fn a_lifecycle_call_comes_only_as_uncompressed_application_proto() {
         let answer = send_raw(&guarding, lifecycle::CREATE, content_type, &body, &headers).await;
         let text =
             String::from_utf8_lossy(&answer.body).into_owned() + &format!("{:?}", answer.headers);
+        assert_eq!(answer.status, status, "{content_type} {header:?}: {text}");
         assert!(
-            text.contains("request_not_supported"),
+            text.contains(&format!("request_not_supported: {message}")),
             "{content_type} {header:?}: {text}"
         );
     }
