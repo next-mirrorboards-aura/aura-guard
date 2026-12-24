@@ -743,7 +743,9 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
   ten sam program: szkodzi sobie. Wywołania z sieci mają port strażnika i własne połączenia,
   a z 32 miejsc odczytów łańcuchów pytania `Ledger` biorą najwyżej 8: `Resources` 4 i `Locate` 4,
   więc milczący węzeł Mirrorboards nie wstrzymuje odczytu zasobów. Pytania o ten sam zasób na
-  jednym nagłówku aury czekają na jeden odczyt.
+  jednym nagłówku aury czekają na jeden odczyt, a strażnik pamięta wynik do następnego nagłówka;
+  tak jest z pierwszymi 1024 zasobami, o które program zapyta na tym nagłówku, a każde pytanie
+  o następny to osobny odczyt.
 - Ten sam użytkownik oznacza, że serwer usługi może czytać klucz stanu strażnika i pisać w jego
   katalogu stanu: strażnik nie jest od niego oddzielony. Na `aura-localnet` to wystarcza; gdzie
   indziej strażnik i serwer muszą działać jako osobni użytkownicy.

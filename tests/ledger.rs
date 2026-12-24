@@ -51,8 +51,8 @@ use aura_guard::gate::{Bound, GateState};
 use aura_guard::ledger::{
     AURA_CATALOG_MESSAGE_LIMIT, AURA_CONTENT_MESSAGE_LIMIT, AURA_MESSAGE_LIMIT, Aura, AuraNode,
     CALLERS_PER_ROOT, Expiry, Found, Ledger, LedgerError, Located, MAX_CLOCK_DRIFT,
-    MIRRORBOARDS_MESSAGE_LIMIT, Mirrorboards, MirrorboardsNode, NotLocated, ProvenLedger, Seen,
-    Serving, Sought, Stale, Standing, View,
+    MIRRORBOARDS_MESSAGE_LIMIT, Mirrorboards, MirrorboardsNode, NotLocated, ProvenLedger,
+    RESOURCES_PER_QUESTION, RESOURCES_PER_ROOT, Seen, Serving, Sought, Stale, Standing, View,
 };
 use aura_guard::local::relay::{CATALOG_READS, Installation, RELAY_READS};
 use aura_guard::local::{CONNECTIONS, STREAMS};
@@ -1439,6 +1439,61 @@ async fn a_resource_is_read_once_for_everyone_who_waits_for_it() {
     let (answers, ()) = tokio::join!(questions(), honest);
     let failed = answers.iter().filter(|answer| answer.is_err()).count();
     assert_eq!((failed, s.aura.asked().len() - before), (1, 2));
+}
+
+/// Pytanie porzucone w trakcie odczytów, bo skończył się jego termin, oddaje je i wszystkie miejsca
+/// programu: kto czekał na ten sam zasób, czyta go sam i dostaje odpowiedź.
+#[tokio::test(start_paused = true)]
+async fn a_question_given_up_leaves_its_reads_to_those_who_wait() {
+    let s = shared();
+    s.aura.resource(1, resource_of(7, 0, CHAIN_ID, CLIENT));
+    s.refresh().await.unwrap();
+    let before = s.aura.asked().len();
+    let asked = || s.aura.asked().len() - before;
+    s.aura.delay(Duration::from_secs(3600));
+
+    let ids: Vec<u64> = (1..=PROGRAM_READS_OF_EACH as u64).collect();
+    let given_up = tokio::time::timeout(
+        Duration::from_secs(1),
+        Arc::clone(&s.ledger).resources(&ids),
+    );
+    let waiting = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(asked(), PROGRAM_READS_OF_EACH);
+        s.aura.delay(Duration::ZERO);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            Arc::clone(&s.ledger).resources(&[1]),
+        )
+        .await
+        .expect("a question that waits reads what another gave up")
+        .unwrap()
+    };
+    let (given_up, (_, found)) = tokio::join!(given_up, waiting);
+    assert!(given_up.is_err(), "aura is silent for the first question");
+    assert_eq!(found[0].life, Some(Life::Open));
+    assert_eq!(asked(), PROGRAM_READS_OF_EACH + 1);
+}
+
+/// Strażnik pamięta na jednym nagłówku najwyżej [`RESOURCES_PER_ROOT`] zasobów: zapamiętany drugi raz
+/// nie kosztuje nic, a następny ponad tę liczbę kosztuje odczyt za każdym razem.
+#[tokio::test(start_paused = true)]
+async fn the_memory_of_resources_has_a_bound() {
+    let s = shared();
+    s.refresh().await.unwrap();
+    let before = s.aura.asked().len();
+    let ask = async |ids: &[u64]| {
+        Arc::clone(&s.ledger).resources(ids).await.unwrap();
+        s.aura.asked().len() - before
+    };
+    let held: Vec<u64> = (1..=RESOURCES_PER_ROOT as u64).collect();
+    for ids in held.chunks(RESOURCES_PER_QUESTION) {
+        ask(ids).await;
+    }
+    let over = RESOURCES_PER_ROOT as u64 + 1;
+    assert_eq!(ask(&[1, over - 1]).await, RESOURCES_PER_ROOT);
+    assert_eq!(ask(&[over]).await, RESOURCES_PER_ROOT + 1);
+    assert_eq!(ask(&[over]).await, RESOURCES_PER_ROOT + 2);
 }
 
 /// `Relay` ma własne miejsca: strona wiązań przychodzi także wtedy, gdy odczyty dzwoniących zajęły

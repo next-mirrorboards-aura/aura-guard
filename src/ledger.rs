@@ -85,7 +85,8 @@ pub const ROOT_REFRESH: Duration = Duration::from_secs(3);
 /// `max_clock_drift` klienta Mirrorboards w aurze (E5), ta sama stała co w SDK.
 pub use aura_chain_sdk::mirrorlink::MAX_CLOCK_DRIFT;
 
-/// Najwięcej zasobów w pamięci jednego korzenia; kolejne idą do węzła bez zapisu.
+/// Najwięcej zasobów w pamięci jednego nagłówka aury. Miejsce zajmuje pierwsze pytanie o zasób, także
+/// gdy jego odczyt się nie uda; każde pytanie o zasób ponad tę liczbę to osobny odczyt bez zapisu.
 pub const RESOURCES_PER_ROOT: usize = 1024;
 
 /// Najdłużej tyle strażnik czyta dzwoniących na nowym korzeniu, zanim go opublikuje
