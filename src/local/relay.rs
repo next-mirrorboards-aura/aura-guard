@@ -146,7 +146,7 @@ impl<A: Aura, M: Mirrorboards> proto::Relay for Relay<A, M> {
         &self,
         _: RequestContext,
         request: ServiceRequest<'_, proto::ProvenRequest>,
-    ) -> ServiceResult<proto::UncheckedEntry> {
+    ) -> ServiceResult<proto::ProvenResponse> {
         let request = request.to_owned_message();
         let height = NonZeroU64::new(request.height)
             .ok_or_else(|| ConnectError::invalid_argument("aura state 0 has no entries"))?;
@@ -154,7 +154,11 @@ impl<A: Aura, M: Mirrorboards> proto::Relay for Relay<A, M> {
         let proven = self
             .within(self.ledger.relay_aura(store, &key, height))
             .await?;
-        Ok(unchecked(proven).into())
+        Ok(proto::ProvenResponse {
+            entry: unchecked(proven).into(),
+            ..Default::default()
+        }
+        .into())
     }
 
     #[allow(refining_impl_trait)]
@@ -162,7 +166,7 @@ impl<A: Aura, M: Mirrorboards> proto::Relay for Relay<A, M> {
         &self,
         _: RequestContext,
         request: ServiceRequest<'_, proto::MirrorboardsProvenRequest>,
-    ) -> ServiceResult<proto::UncheckedEntry> {
+    ) -> ServiceResult<proto::MirrorboardsProvenResponse> {
         let request = request.to_owned_message();
         let height = i64::try_from(request.height)
             .ok()
@@ -174,7 +178,11 @@ impl<A: Aura, M: Mirrorboards> proto::Relay for Relay<A, M> {
         let proven = self
             .within(self.ledger.relay_mirrorboards(&key, height))
             .await?;
-        Ok(unchecked(proven).into())
+        Ok(proto::MirrorboardsProvenResponse {
+            entry: unchecked(proven).into(),
+            ..Default::default()
+        }
+        .into())
     }
 
     #[allow(refining_impl_trait)]

@@ -3281,7 +3281,7 @@ async fn the_relay_reads_an_entry_of_the_closed_list_under_the_key_of_the_sdk() 
             entry: Some(entry),
             ..Default::default()
         };
-        let answer = client.proven(request).await.unwrap().into_owned();
+        let answer = client.proven(request).await.unwrap().into_owned().entry;
         let asked = s.aura.asked();
         assert_eq!(
             asked.last().unwrap(),
@@ -3289,7 +3289,7 @@ async fn the_relay_reads_an_entry_of_the_closed_list_under_the_key_of_the_sdk() 
             "{store}"
         );
         let wanted = s.aura.stores().1.proven(store, &key);
-        assert_eq!(answer, unchecked(&wanted), "{store}");
+        assert_eq!(answer.as_option(), Some(&unchecked(&wanted)), "{store}");
     }
 
     // Wpis z dowodem obecności i wpis z dowodem braku przechodzą sprawdzenie wołającego.
@@ -3303,7 +3303,10 @@ async fn the_relay_reads_an_entry_of_the_closed_list_under_the_key_of_the_sdk() 
             })
             .await
             .unwrap()
-            .into_owned();
+            .into_owned()
+            .entry
+            .into_option()
+            .unwrap();
         let ops: Vec<Op> = answer
             .proof
             .iter()
@@ -3547,7 +3550,10 @@ async fn the_relay_reads_an_identity_and_a_revocation_of_mirrorboards() {
     let answer = ask(height, Some(AskedIdentity::Identity(7)))
         .await
         .unwrap()
-        .into_owned();
+        .into_owned()
+        .entry
+        .into_option()
+        .unwrap();
     assert_eq!(
         s.node.asked().last().unwrap(),
         &(identity_key(7), i64::try_from(height).unwrap())
@@ -3620,7 +3626,11 @@ async fn the_relay_reads_an_identity_and_a_revocation_of_mirrorboards() {
         );
         let answer = ask(height, Some(AskedIdentity::Identity(9))).await;
         match answer {
-            Ok(answer) => assert!(passes && answer.into_owned().proof.len() == ops),
+            Ok(answer) => {
+                assert!(
+                    passes && answer.into_owned().entry.as_option().unwrap().proof.len() == ops
+                );
+            }
             Err(error) => assert!(!passes && error.code == connectrpc::ErrorCode::Unavailable),
         }
     }
@@ -3712,7 +3722,11 @@ async fn the_relay_refuses_an_aura_proof_deeper_than_any_store() {
             })
             .await;
         match answer {
-            Ok(answer) => assert!(passes && answer.into_owned().proof.len() == depth),
+            Ok(answer) => {
+                assert!(
+                    passes && answer.into_owned().entry.as_option().unwrap().proof.len() == depth
+                );
+            }
             Err(error) => assert!(
                 !passes && error.code == connectrpc::ErrorCode::Unavailable,
                 "{error:?}"
