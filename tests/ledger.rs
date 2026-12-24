@@ -41,6 +41,7 @@ use aura_guard::ledger::{
     Mirrorboards, NotLocated, ProvenLedger, Seen, Serving, Sought, Stale, Standing, View,
 };
 use aura_guard::ratchet::Ratchet;
+use aura_guard::reads::READS_AT_ONCE;
 use aura_guard::state::StateDir;
 use aura_guard::trust::{Header, Latest};
 use aura_policy::pinned::Unready;
@@ -1163,6 +1164,34 @@ async fn a_read_the_node_never_answers_ends_for_everyone_who_joined_it() {
     s.node.0.silent.store(false, Ordering::SeqCst);
     assert!(view.identity_by_number(7).await.unwrap().is_some());
     assert_eq!(s.node.asked().len(), before + 3);
+}
+
+/// Odczyty obu łańcuchów mają jedną wspólną granicę: gdy oba milczą, węzły dostają razem
+/// [`READS_AT_ONCE`] pytań, a reszta czeka, aż któreś się skończy.
+#[tokio::test(start_paused = true)]
+async fn the_reads_of_both_chains_share_one_bound() {
+    const OF_EACH: usize = READS_AT_ONCE - 1;
+
+    let s = fetched(Duration::from_secs(5)).await;
+    let view = s.ledger.view().await.unwrap();
+    let asked = || s.node.asked().len() + s.aura.asked().len();
+    let before = asked();
+    s.node.0.silent.store(true, Ordering::SeqCst);
+    s.aura.delay(Duration::from_secs(2));
+    let of_mirrorboards = futures::future::join_all((0..OF_EACH).map(|key| {
+        let view = &view;
+        async move { view.revocation(7, &key.to_be_bytes()).await }
+    }));
+    let ids: Vec<u64> = (1..=OF_EACH as u64).collect();
+    let of_aura = Arc::clone(&s.ledger).resources(&ids);
+    // Zegar rusza, gdy nikt nie ma już nic do zrobienia, więc pytają wtedy wszyscy, którzy mogą.
+    let while_silent = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        asked() - before
+    };
+    let (_, _, at_once) = tokio::join!(of_mirrorboards, of_aura, while_silent);
+    assert_eq!(at_once, READS_AT_ONCE);
+    assert_eq!(asked() - before, 2 * OF_EACH, "the rest asks after them");
 }
 
 /// Odczyt, który trwał, aż nagłówek przekroczył limit wieku, nie daje wyniku (przegląd K12, N2),
