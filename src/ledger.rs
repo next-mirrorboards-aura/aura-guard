@@ -75,7 +75,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::gate::{Bound, Gate, GateState};
 use crate::ratchet::{BindingMark, PinMark, Raised, Ratchet, VersionMark};
-use crate::reads::{READS_AT_ONCE, Reads, Recent, Value};
+use crate::reads::{CATALOG_PLACES, READS_AT_ONCE, Reads, Recent, Value};
 
 /// Domyślny odstęp pobrań korzenia z aury w tle: odstęp kroków updatera kopii na localnecie.
 pub const ROOT_REFRESH: Duration = Duration::from_secs(3);
@@ -436,6 +436,15 @@ pub trait Aura: Send + Sync + 'static {
         height: i64,
     ) -> impl Future<Output = Result<Proven, LedgerError>> + Send;
 
+    /// Wpis pod kluczem `key` magazynu `catalog` na wysokości `height`, z dowodem, w odpowiedzi
+    /// najwyżej [`AURA_CATALOG_MESSAGE_LIMIT`] bajtów. Tyle trzeba na wpis typu usługi: niesie
+    /// jego deskryptor, a dowód powtarza go drugi raz.
+    fn catalog(
+        &self,
+        key: &[u8],
+        height: i64,
+    ) -> impl Future<Output = Result<Proven, LedgerError>> + Send;
+
     /// Strona numerów usług z wiązaniem od klucza `after`, bez dowodu, w odpowiedzi najwyżej
     /// [`AURA_CONTENT_MESSAGE_LIMIT`] bajtów (sto wiązań po kilkaset bajtów).
     fn bindings(&self, after: &[u8]) -> impl Future<Output = Result<Bindings, LedgerError>> + Send;
@@ -537,8 +546,15 @@ impl<M> Desk<M> {
     /// Miejsce na jeden odczyt, do końca sprawdzenia jego dowodu: przechodzi do zadania, które go
     /// sprawdza, bo ono biegnie dalej także wtedy, gdy nikt już nie czeka.
     async fn slot(&self) -> OwnedSemaphorePermit {
+        self.slots(1).await
+    }
+
+    /// `count` miejsc naraz na jeden większy odczyt. Kto trzyma już jakieś miejsce, nie bierze
+    /// następnych: dwóch takich czekałoby na siebie.
+    async fn slots(&self, count: usize) -> OwnedSemaphorePermit {
+        let count = u32::try_from(count).expect("a read takes at most READS_AT_ONCE places");
         Arc::clone(&self.slots)
-            .acquire_owned()
+            .acquire_many_owned(count)
             .await
             .expect("the semaphore is never closed")
     }
@@ -665,6 +681,8 @@ struct GateSource<'a, A, M> {
     ledger: &'a ProvenLedger<A, M>,
     header: &'a Header,
     marks: &'a mut Marks,
+    /// Miejsca odczytu wpisu katalogu, póki strażnik trzyma jego bajty.
+    places: Option<OwnedSemaphorePermit>,
 }
 
 impl<A: Aura, M: Mirrorboards> pinned::Source for GateSource<'_, A, M> {
@@ -678,13 +696,15 @@ impl<A: Aura, M: Mirrorboards> pinned::Source for GateSource<'_, A, M> {
 
     async fn entry(&mut self, r#type: &str, version: u64) -> Result<Option<Vec<u8>>, LedgerError> {
         let key = catalog::entry_key(r#type, version);
-        self.ledger
-            .aura_entry(self.header, catalog::STORE_KEY, &key)
-            .await
+        let height = below(self.header)?;
+        self.places = Some(self.ledger.desk.slots(CATALOG_PLACES).await);
+        let proven = self.ledger.aura.catalog(&key, height).await?;
+        checked_aura(self.header, catalog::STORE_KEY, &key, proven).await
     }
 
     fn cataloged(&mut self, cataloged: pinned::Cataloged) {
         let _first = self.ledger.cataloged.set(cataloged);
+        drop(self.places.take());
     }
 
     async fn pin(&mut self, service: u64) -> Result<Option<Vec<u8>>, LedgerError> {
@@ -1354,6 +1374,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             ledger: self,
             header,
             marks,
+            places: None,
         };
         pinned::ready(&asked, service, &mut source).await
     }
@@ -2201,9 +2222,10 @@ async fn checked_aura(
     Ok((!proven.value.is_empty()).then_some(proven.value))
 }
 
-/// Najwięcej bajtów jednej odpowiedzi węzła aury bez treści i z treścią polityki (te same stałe
-/// co `x`).
+/// Najwięcej bajtów jednej odpowiedzi węzła aury: zwykłej, z treścią polityki i z wpisem katalogu
+/// (te same stałe co `x`).
 pub use aura_chain_sdk::chain::{
+    CATALOG_MESSAGE_LIMIT as AURA_CATALOG_MESSAGE_LIMIT,
     CONTENT_MESSAGE_LIMIT as AURA_CONTENT_MESSAGE_LIMIT, MESSAGE_LIMIT as AURA_MESSAGE_LIMIT,
 };
 
@@ -2214,6 +2236,8 @@ pub struct AuraNode {
     chain: aura_chain_sdk::chain::Chain<SharedHttp2Connection>,
     /// Ten sam węzeł i to samo połączenie z limitem odpowiedzi treści polityki.
     contents: aura_chain_sdk::chain::Chain<SharedHttp2Connection>,
+    /// Ten sam węzeł i to samo połączenie z limitem odpowiedzi wpisu katalogu.
+    entries: aura_chain_sdk::chain::Chain<SharedHttp2Connection>,
     latest: Latest,
 }
 
@@ -2229,8 +2253,12 @@ impl AuraNode {
                 config(AURA_MESSAGE_LIMIT),
             ),
             contents: aura_chain_sdk::chain::Chain::new(
-                connection,
+                connection.clone(),
                 config(AURA_CONTENT_MESSAGE_LIMIT),
+            ),
+            entries: aura_chain_sdk::chain::Chain::new(
+                connection,
+                config(AURA_CATALOG_MESSAGE_LIMIT),
             ),
             latest,
         }
@@ -2256,6 +2284,13 @@ impl Aura for AuraNode {
     async fn policy_content(&self, id: u64, height: i64) -> Result<Proven, LedgerError> {
         self.contents
             .proven(policy::STORE_KEY, &policy::content_key(id), height)
+            .await
+            .map_err(|failure| error(format!("aura: {failure}")))
+    }
+
+    async fn catalog(&self, key: &[u8], height: i64) -> Result<Proven, LedgerError> {
+        self.entries
+            .proven(catalog::STORE_KEY, key, height)
             .await
             .map_err(|failure| error(format!("aura: {failure}")))
     }

@@ -179,8 +179,9 @@ Bramkę liczy zadanie w tle razem z korzeniem, z tych samych wysokości, i publi
 
 0. wpis typu usługi w wersji `AURA_GUARD_CATALOG_VERSION` w magazynie `catalog` aury
    z dowodem (FW-311), przeczytany do pierwszego znalezienia i potem zapamiętany (wpis katalogu
-   się nie zmienia). Bez niego bramka nie jest gotowa, a wywołanie dostaje `no_catalog_entry`
-   z typem i wersją oraz z wersją w nagłówku `aura-catalog-version`;
+   się nie zmienia). Odpowiedź z nim może mieć 528 KiB zamiast 64 KiB, więc jej odczyt bierze 13
+   z 32 miejsc na odczyty łańcuchów. Bez niego bramka nie jest gotowa, a wywołanie dostaje
+   `no_catalog_entry` z typem i wersją oraz z wersją w nagłówku `aura-catalog-version`;
 1. tożsamość usługi (`AURA_GUARD_SERVICE_IDENTITY`) z dowodem z Mirrorboards: numer, właściciel,
    klucz; usługa najwyższego poziomu nie ma przestrzeni, do której należałaby jej polityka;
 2. przypięcie usługi w magazynie `catalog` aury z dowodem z L−1: przypięta polityka, łańcuch

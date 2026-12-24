@@ -46,13 +46,14 @@ use aura_chain_testing::stores::Stores;
 use aura_guard::clock::{Clock, GuardClock};
 use aura_guard::gate::{Bound, GateState};
 use aura_guard::ledger::{
-    AURA_CONTENT_MESSAGE_LIMIT, AURA_MESSAGE_LIMIT, Aura, AuraNode, CALLERS_PER_ROOT, Expiry,
-    Found, Ledger, LedgerError, Located, MAX_CLOCK_DRIFT, Mirrorboards, NotLocated, ProvenLedger,
-    Seen, Serving, Sought, Stale, Standing, View,
+    AURA_CATALOG_MESSAGE_LIMIT, AURA_CONTENT_MESSAGE_LIMIT, AURA_MESSAGE_LIMIT, Aura, AuraNode,
+    CALLERS_PER_ROOT, Expiry, Found, Ledger, LedgerError, Located, MAX_CLOCK_DRIFT,
+    MIRRORBOARDS_MESSAGE_LIMIT, Mirrorboards, MirrorboardsNode, NotLocated, ProvenLedger, Seen,
+    Serving, Sought, Stale, Standing, View,
 };
 use aura_guard::local::relay::{Installation, RELAY_READS};
 use aura_guard::ratchet::Ratchet;
-use aura_guard::reads::READS_AT_ONCE;
+use aura_guard::reads::{CATALOG_PLACES, READS_AT_ONCE};
 use aura_guard::state::StateDir;
 use aura_guard::trust::{Header, Latest};
 use aura_policy::pinned::Unready;
@@ -67,6 +68,9 @@ use mirrorboards_chain_sdk::identity::{
 };
 use mirrorboards_chain_sdk::proof::Op;
 use mirrorboards_chain_sdk::proof::Proven;
+use mirrorboards_chain_sdk::proto::cosmos::base::tendermint::v1beta1::{
+    ABCIQueryRequest, ABCIQueryResponse, ProofOp as StoreOp, ProofOps,
+};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
     Identity, PublicService, SealedService, Service,
@@ -297,6 +301,23 @@ fn ours(sequence: u64) -> Vec<u8> {
     binding_of(sequence, Some(&target()), CHAIN_ID, &echo_key())
 }
 
+/// Klucz wpisu katalogu, którego potrzebuje bramka strażnika testów: echo w wersji 1.
+fn entry_key() -> Vec<u8> {
+    catalog::entry_key("xboards.echo.v1.Echo", 1)
+}
+
+/// Wpis katalogu echo w wersji 1 z deskryptorem `bytes` bajtów.
+fn entry_of(bytes: usize) -> Vec<u8> {
+    catalog::Entry {
+        r#type: "xboards.echo.v1.Echo".to_owned(),
+        version: 1,
+        publisher: "akash1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnwduagr".to_owned(),
+        descriptor_set: vec![1; bytes],
+        ..Default::default()
+    }
+    .encode_to_vec()
+}
+
 /// Atrapa węzła aury: nagłówek `height + 1` stanu, który test wybiera, z korzeniem magazynów
 /// stanu i wiązania testu, i wpis stanu z dowodem, tylko na wysokości stanu; liczy pytania
 /// o nagłówek, zapisuje pytania o wpisy i może odpowiadać z opóźnieniem.
@@ -336,6 +357,9 @@ struct AuraState {
     /// Czy pytania o stronę wiązań czekają, aż test je puści, i ile ich teraz czeka.
     paging: watch::Sender<bool>,
     pages: AtomicUsize,
+    /// Czy pytania o wpis katalogu czekają, aż test je puści, i ile ich teraz czeka.
+    cataloging: watch::Sender<bool>,
+    catalogs: AtomicUsize,
     /// Długość ścieżki każdego dowodu, gdy test ją podmienia.
     depth: Mutex<Option<usize>>,
 }
@@ -362,6 +386,8 @@ impl FakeAura {
             hold: watch::Sender::new(false),
             paging: watch::Sender::new(false),
             pages: AtomicUsize::new(0),
+            cataloging: watch::Sender::new(false),
+            catalogs: AtomicUsize::new(0),
             depth: Mutex::new(None),
         }))
     }
@@ -390,6 +416,18 @@ impl FakeAura {
     /// Każdy stan aury ma pod kluczem wiązania usługi 7 bajty `binding` (`None`: brak wpisu).
     fn bind(&self, binding: Option<Vec<u8>>) {
         *self.0.binding.lock().unwrap() = binding;
+    }
+
+    /// Bieżący stan aury ma pod kluczem wpisu katalogu echo w wersji 1 bajty `entry`.
+    fn publish(&self, entry: &[u8]) {
+        let key = hex::encode(entry_key());
+        let mut state = self.0.state.lock().unwrap();
+        let published = state
+            .entries
+            .iter_mut()
+            .find(|entry| entry.store == catalog::STORE_KEY && entry.key == key)
+            .expect("the state names the catalog entry of echo");
+        published.value = Some(hex::encode(entry));
     }
 
     /// Aura jest o blok dalej, z tymi samymi wpisami; o poprzednim stanie dalej odpowiada.
@@ -604,6 +642,14 @@ impl Aura for FakeAura {
         self.0.contents.fetch_add(1, Ordering::SeqCst);
         self.proven(policy::STORE_KEY, &policy::content_key(id), height)
             .await
+    }
+
+    async fn catalog(&self, key: &[u8], height: i64) -> Result<Proven, LedgerError> {
+        self.0.catalogs.fetch_add(1, Ordering::SeqCst);
+        let mut cataloging = self.0.cataloging.subscribe();
+        drop(cataloging.wait_for(|held| !*held).await);
+        self.0.catalogs.fetch_sub(1, Ordering::SeqCst);
+        self.proven(catalog::STORE_KEY, key, height).await
     }
 
     /// Strona z usługą 7, a jako klucz następnej strony to, od czego pytano.
@@ -1472,20 +1518,11 @@ async fn the_aura_node_reads_a_page_of_bindings_up_to_the_limit_of_contents() {
             },
         ),
     );
-    let envelope = ServerEnvelope::read(&Variables::from_pairs([
-        ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
-        ("KOREA_SERVER_SHUTDOWN_NOTICE", "50ms"),
-    ]))
-    .unwrap();
-    let server = Server::bind(&envelope).await.unwrap();
-    let uri = format!("http://{}", server.local_addr()).parse().unwrap();
-    let served = tokio::spawn(server.serve(router, &[], std::future::pending()));
-
-    let (_sender, latest) =
-        tokio::sync::watch::channel(Err("no trusted aura header yet".to_owned()));
-    let node = AuraNode::new(uri, latest);
-    let asked =
-        |after: &'static [u8]| tokio::time::timeout(Duration::from_secs(10), node.bindings(after));
+    let node = Served::new(router).await;
+    let served = node.aura(Err("no trusted aura header yet".to_owned()));
+    let asked = |after: &'static [u8]| {
+        tokio::time::timeout(Duration::from_secs(10), served.bindings(after))
+    };
     let services = asked(&[])
         .await
         .expect("the node answers")
@@ -1493,7 +1530,191 @@ async fn the_aura_node_reads_a_page_of_bindings_up_to_the_limit_of_contents() {
         .services;
     assert_eq!(services, (1..=100).collect::<Vec<u64>>());
     refused(asked(&[1]).await.expect("the node answers"), "aura: ");
-    served.abort();
+}
+
+/// Węzeł łańcucha w procesie testu, z którym strażnik rozmawia przez gRPC jak z prawdziwym.
+struct Served {
+    uri: http::Uri,
+    serving: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
+}
+
+impl Served {
+    async fn new(router: connectrpc::Router) -> Self {
+        let envelope = ServerEnvelope::read(&Variables::from_pairs([
+            ("KOREA_SERVER_LISTEN", "127.0.0.1:0"),
+            ("KOREA_SERVER_SHUTDOWN_NOTICE", "50ms"),
+        ]))
+        .unwrap();
+        let server = Server::bind(&envelope).await.unwrap();
+        let uri = format!("http://{}", server.local_addr()).parse().unwrap();
+        let serving = tokio::spawn(async move {
+            server
+                .serve(router, &[], std::future::pending())
+                .await
+                .unwrap();
+        });
+        Self { uri, serving }
+    }
+
+    /// Węzeł, który na pytanie o wpis magazynu daje `answer`.
+    async fn of_stores(
+        answer: impl Fn(ABCIQueryRequest) -> ABCIQueryResponse + Send + Sync + 'static,
+    ) -> Self {
+        let router = connectrpc::Router::new().route(
+            "cosmos.base.tendermint.v1beta1.Service",
+            "ABCIQuery",
+            connectrpc::handler_fn(
+                move |_: connectrpc::RequestContext, request: ABCIQueryRequest| {
+                    let answer = answer(request);
+                    async move { Ok(connectrpc::Response::new(answer)) }
+                },
+            ),
+        );
+        Self::new(router).await
+    }
+
+    /// Węzeł aury z wpisami bieżącego stanu atrapy `aura`.
+    async fn of(aura: &FakeAura) -> Self {
+        let aura = aura.clone();
+        Self::of_stores(move |request| {
+            let store = request
+                .path
+                .strip_prefix("/store/")
+                .and_then(|path| path.strip_suffix("/key"))
+                .expect("the path of an entry of a store");
+            let proven = aura.stores().1.proven(store, &request.data);
+            let ops = proven.ops.into_iter().map(|op| StoreOp {
+                r#type: op.kind,
+                key: op.key,
+                data: op.data,
+                ..Default::default()
+            });
+            ABCIQueryResponse {
+                height: request.height,
+                value: proven.value,
+                proof_ops: ProofOps {
+                    ops: ops.collect(),
+                    ..Default::default()
+                }
+                .into(),
+                key: request.data,
+                ..Default::default()
+            }
+        })
+        .await
+    }
+
+    /// Węzeł, którego odpowiedź o każdy wpis ma dokładnie `bytes` bajtów.
+    async fn of_size(bytes: usize) -> Self {
+        Self::of_stores(move |request| {
+            let mut answer = ABCIQueryResponse {
+                height: request.height,
+                key: request.data,
+                value: vec![1; bytes],
+                ..Default::default()
+            };
+            let rest = answer.encode_to_vec().len() - bytes;
+            answer.value.truncate(bytes - rest);
+            assert_eq!(answer.encode_to_vec().len(), bytes);
+            answer
+        })
+        .await
+    }
+
+    /// Klient strażnika do tego węzła aury z nagłówkiem lekkiego klienta `latest`.
+    fn aura(&self, latest: Result<Header, String>) -> AuraNode {
+        AuraNode::new(self.uri.clone(), watch::channel(latest).1)
+    }
+
+    /// Klient strażnika do tego węzła Mirrorboards.
+    fn mirrorboards(&self) -> MirrorboardsNode {
+        MirrorboardsNode::new(self.uri.clone())
+    }
+}
+
+/// Każdy odczyt wpisu ma swój limit odpowiedzi: odpowiedź równa limitowi przechodzi, a o bajt
+/// większa to błąd. Limit wpisu katalogu ma tylko [`Aura::catalog`].
+#[tokio::test]
+async fn every_read_of_an_entry_has_its_own_limit() {
+    /// Który odczyt.
+    #[derive(Debug, Clone, Copy)]
+    enum Read {
+        Proven,
+        Content,
+        Catalog,
+        Mirrorboards,
+    }
+    let read = async |bytes: usize, read: Read| {
+        let node = Served::of_size(bytes).await;
+        let aura = node.aura(Err("no trusted aura header yet".to_owned()));
+        let answer = async {
+            match read {
+                Read::Proven => aura.proven(catalog::STORE_KEY, &entry_key(), 9).await,
+                Read::Content => aura.policy_content(1, 9).await,
+                Read::Catalog => aura.catalog(&entry_key(), 9).await,
+                Read::Mirrorboards => node.mirrorboards().proven(&identity_key(7), 9).await,
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), answer)
+            .await
+            .expect("the node answers")
+    };
+    for (asked, limit) in [
+        (Read::Proven, AURA_MESSAGE_LIMIT),
+        (Read::Content, AURA_CONTENT_MESSAGE_LIMIT),
+        (Read::Catalog, AURA_CATALOG_MESSAGE_LIMIT),
+        (Read::Mirrorboards, MIRRORBOARDS_MESSAGE_LIMIT),
+    ] {
+        assert!(!read(limit, asked).await.unwrap().value.is_empty());
+        refused(read(limit + 1, asked).await, "resource_exhausted");
+    }
+}
+
+/// Ledger strażnika `mania/echo`, który o aurę pyta przez gRPC węzeł `node` z bieżącym stanem
+/// atrapy, a lekki klient ufa nagłówkowi tego stanu. Kopia stanu strażnika leży w `directory`.
+async fn ledger_of(
+    s: &Setup,
+    node: &Served,
+    directory: &tempfile::TempDir,
+) -> Arc<ProvenLedger<AuraNode, FakeMirrorboards>> {
+    let header = s.aura.header().await.unwrap();
+    Arc::new(ProvenLedger::new(
+        node.aura(Ok(header)),
+        s.node.clone(),
+        serving(ECHO),
+        ratchet(directory.path()),
+        REFRESH,
+        aura_guard::CHAIN_TIMEOUT,
+        s.clock.clock(),
+    ))
+}
+
+/// Wpis katalogu z największym deskryptorem otwiera bramkę: strażnik czyta go z węzła aury przez gRPC,
+/// choć odpowiedź z dowodem jest osiem razy większa od limitu zwykłego wpisu.
+#[tokio::test]
+async fn the_gate_reads_the_largest_catalog_entry_from_the_aura_node() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("pinned");
+    s.aura.publish(&entry_of(catalog::MAX_DESCRIPTOR_SET_BYTES));
+    let proven = s.aura.stores().1.proven(catalog::STORE_KEY, &entry_key());
+    assert!(bytes_of(&proven) > 8 * AURA_MESSAGE_LIMIT);
+
+    let node = Served::of(&s.aura).await;
+    let directory = tempfile::tempdir().unwrap();
+    let ledger = ledger_of(&s, &node, &directory).await;
+    ledger.refresh_now().await.unwrap();
+    ready(ledger.view().await.unwrap().gate().state());
+}
+
+/// Bajty wartości i operacji dowodu wpisu `proven`.
+fn bytes_of(proven: &Proven) -> usize {
+    proven.value.len() + proven.ops.iter().map(|op| op.data.len()).sum::<usize>()
 }
 
 /// Stan bramki ostatniej migawki i jej epoka.
@@ -1761,6 +1982,85 @@ async fn without_the_catalog_entry_of_its_version_the_gate_is_not_ready() {
             .count();
         assert_eq!(reads, asked);
     }
+}
+
+/// Pytania o odwołania `count` różnych kluczy tożsamości 7, jak od tylu dzwoniących.
+async fn callers(view: &impl View, count: usize) {
+    let keys = 0..count;
+    futures::future::join_all(
+        keys.map(|key| async move { view.revocation(7, &key.to_be_bytes()).await }),
+    )
+    .await;
+}
+
+/// Odczyt wpisu katalogu zajmuje tyle wspólnych miejsc, ile kosztuje jego pamięć, więc dzwoniącym
+/// zostaje reszta; po wpisie miejsca wracają, a bramka się otwiera.
+#[tokio::test(start_paused = true)]
+async fn a_catalog_entry_takes_its_share_of_the_places() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("no catalog entry");
+    s.refresh().await.unwrap();
+    let view = s.ledger.view().await.unwrap();
+    s.aura.advance();
+    s.aura.publish(&entry_of(1));
+    s.aura.0.cataloging.send_replace(true);
+    let refreshing = async {
+        s.refresh().await.unwrap();
+        // Bramka jest już otwarta, a dzwoniący nadal czekają na węzeł.
+        std::future::pending::<()>().await;
+    };
+    let asking = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        callers(&view, READS_AT_ONCE).await;
+    };
+    let counting = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(s.aura.0.catalogs.load(Ordering::SeqCst), 1);
+        s.node.0.silent.store(true, Ordering::SeqCst);
+        let before = s.node.asked().len();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            s.node.asked().len() - before,
+            READS_AT_ONCE - CATALOG_PLACES
+        );
+        s.aura.0.cataloging.send_replace(false);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(s.node.asked().len() - before, READS_AT_ONCE);
+        ready(&gate_of(&s).await.0);
+    };
+    tokio::select! {
+        () = refreshing => panic!("the refresh waits for the end of the test"),
+        () = asking => panic!("the node is silent, so no caller has an answer yet"),
+        () = counting => {}
+    }
+}
+
+/// Odświeżenie, które nie doczekało się wpisu katalogu, oddaje wszystkie miejsca, a następne otwiera
+/// bramkę.
+#[tokio::test(start_paused = true)]
+async fn a_catalog_entry_that_never_comes_gives_its_places_back() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("no catalog entry");
+    s.refresh().await.unwrap();
+    let view = s.ledger.view().await.unwrap();
+    s.aura.advance();
+    s.aura.publish(&entry_of(1));
+    s.aura.0.cataloging.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(1), s.refresh())
+        .await
+        .expect_err("the entry never comes");
+
+    let before = s.node.asked().len();
+    s.node.0.silent.store(true, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(1), callers(&view, READS_AT_ONCE))
+        .await
+        .expect_err("the node is silent");
+    assert_eq!(s.node.asked().len() - before, READS_AT_ONCE);
+
+    s.node.0.silent.store(false, Ordering::SeqCst);
+    s.aura.0.cataloging.send_replace(false);
+    s.refresh().await.unwrap();
+    ready(&gate_of(&s).await.0);
 }
 
 /// Wpis katalogu raz dowiedziony zostaje: wpis nie znika ani się nie zmienia, więc strażnik nie

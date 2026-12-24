@@ -20,8 +20,12 @@ use std::time::Duration;
 use aura_chain_sdk::cell::guard_envelope::CALLS_PER_CONNECTION;
 use korea::server::{HANDOVER, Limits};
 
-use crate::ledger::{AURA_CONTENT_MESSAGE_LIMIT, AURA_MESSAGE_LIMIT, MIRRORBOARDS_MESSAGE_LIMIT};
+use crate::ledger::{
+    AURA_CATALOG_MESSAGE_LIMIT, AURA_CONTENT_MESSAGE_LIMIT, AURA_MESSAGE_LIMIT,
+    MIRRORBOARDS_MESSAGE_LIMIT,
+};
 use crate::local::relay::RELAY_READS;
+use crate::reads::READS_AT_ONCE;
 use crate::{MAX_BODY_BYTES, SERVICE_STREAM_WINDOW};
 
 /// Najmniejsza pamięć kontenera strażnika komórki: 64 MiB.
@@ -39,9 +43,20 @@ const USED_PERCENT: usize = 85;
 
 /// To, co nie rośnie z ruchem: procesy z bibliotekami (10 MiB), wolumeny w pamięci (2), stan zaufania
 /// w czasie odświeżenia (3: przy `MAX_VALIDATORS` walidatorach jeden krok lekkiego klienta), odczyty
-/// łańcuchów w toku z wywołaniami, które na nie czekają (4), okna połączeń z węzłami i pamięć odczytów
+/// łańcuchów w toku ([`READ`]) z wywołaniami, które na nie czekają (4), okna połączeń z węzłami i pamięć odczytów
 /// (3). Połączenia, które czekają na miejsce, bierze zapas: najwyżej 64 bufory odbioru, do 4 MiB.
 const FIXED: usize = 22 << 20;
+
+/// Jeden odczyt łańcucha w toku, na który [`FIXED`] daje jedno z [`READS_AT_ONCE`] miejsc:
+/// odpowiedź węzła i jej kopia.
+pub const READ: usize = 2 * AURA_MESSAGE_LIMIT;
+
+const _: () = assert!(READS_AT_ONCE * READ <= 4 << 20);
+
+/// Jeden odczyt wpisu katalogu w toku: najwyżej trzy odpowiedzi. Najpierw bufor, a przy
+/// powiększaniu także jego poprzednia, dwa razy mniejsza wersja, potem bufor i kopia, a na końcu
+/// wartość i dowód, który niesie ją drugi raz. Liczba dotyczy odpowiedzi uczciwego węzła.
+pub const CATALOG_READ: usize = 3 * AURA_CATALOG_MESSAGE_LIMIT;
 
 /// Odczyty `Relay` w locie u strażnika wspólnej usługi ([`crate::local::relay`]): każdy z
 /// [`RELAY_READS`] trzyma odpowiedź węzła i jej kopię w odpowiedzi dla programu obok. Każda
@@ -284,10 +299,19 @@ mod tests {
     use aura_chain_sdk::cell::guard_envelope::DEFAULT_MAX_CALLS;
 
     use super::{
-        CALL, FIXED, MAX_BODY_BYTES, Plan, RELAY, SMALLEST, SMALLEST_SHARED, TooSmall, UNIT,
+        CALL, CATALOG_READ, FIXED, MAX_BODY_BYTES, Plan, READ, RELAY, SMALLEST, SMALLEST_SHARED,
+        TooSmall, UNIT,
     };
+    use crate::reads::CATALOG_PLACES;
 
     const CALLS: usize = DEFAULT_MAX_CALLS as usize;
+
+    /// Odczyt wpisu katalogu bierze miejsca, które razem kosztują co najmniej tyle, ile on trzyma.
+    #[test]
+    fn a_catalog_entry_takes_the_places_its_memory_costs() {
+        assert_eq!((READ, CATALOG_READ), (128 * 1024, 1_584 * 1024));
+        assert_eq!(CATALOG_PLACES, 13);
+    }
 
     /// Suma największych wartości mieści się w 85% limitu, a większy kontener daje więcej naraz.
     #[test]

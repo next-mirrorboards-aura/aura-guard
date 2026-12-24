@@ -14,9 +14,18 @@ use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared, WeakShared};
 
 use crate::ledger::LedgerError;
+use crate::memory::{CATALOG_READ, READ};
 
 /// Najwięcej odczytów obu łańcuchów naraz, od pytania do końca sprawdzenia dowodu; następne czekają.
 pub const READS_AT_ONCE: usize = 32;
+
+/// Miejsca z [`READS_AT_ONCE`], które odczyt wpisu katalogu dla bramki bierze naraz: jego odpowiedź
+/// jest większa od zwykłej, a rachunek pamięci zostaje ten sam. Wpis czyta tylko bramka, która go
+/// jeszcze nie dowiodła, więc strażnik i tak wtedy odmawia.
+pub const CATALOG_PLACES: usize = CATALOG_READ.div_ceil(READ);
+
+// Większej liczby semafor nie da nigdy: bramka czekałaby bez końca.
+const _: () = assert!(CATALOG_PLACES <= READS_AT_ONCE);
 
 /// Najwięcej bajtów odczytów w pamięci jednego korzenia ([`ENTRY_BYTES`] na wpis ponad klucz
 /// i wartość); kolejne idą do węzła bez zapisu.
