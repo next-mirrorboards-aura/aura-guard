@@ -4,15 +4,17 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use aura_chain_sdk::serving::{Idle, Stopped};
+use aura_guard::clock::{Clock, GuardClock};
 use aura_guard::memory::Plan;
 use aura_guard::{MAX_BODY_BYTES, MAX_MESSAGE_BYTES, Settings};
 use common::*;
 use connectrpc::client::{ClientBody, full_body};
 use korea::server::HANDOVER;
+use mirrorboards_chain_sdk::call;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -33,6 +35,11 @@ struct World {
 
 impl World {
     async fn new(settings: Settings) -> Self {
+        Self::on_clock(settings, GuardClock::new().as_clock()).await
+    }
+
+    /// To samo ze strażnikiem na zegarze `clock`.
+    async fn on_clock(settings: Settings, clock: Clock) -> Self {
         let bodies = Arc::new(AtomicUsize::new(0));
         let service = slow_service(Slow {
             delay: Duration::ZERO,
@@ -41,7 +48,7 @@ impl World {
         .await;
         let chain = FakeChain::new();
         chain.place(4, Ok(runs_on(CALLER_LEASE, 3)));
-        let guard = Arc::new(guard(settings, chain.clone(), service.uri()).await);
+        let guard = Arc::new(clocked(settings, chain.clone(), service.uri(), clock).await);
         Self {
             chain,
             bodies,
@@ -157,34 +164,58 @@ async fn a_largest_message_without_a_length_that_flows_for_fifteen_seconds_passe
     a_steady_largest_message_passes(false).await;
 }
 
-/// Zapowiedziane bajty, które nie przychodzą, wracają po trzeciej części czasu i bierze je inna
-/// tożsamość.
-#[tokio::test(flavor = "multi_thread")]
-async fn bytes_that_do_not_come_go_to_another_identity() {
-    let world = World::new(room_for(MAX_BODY_BYTES)).await;
+/// Wywołanie, które zapowiedziało największe ciało i milczy; wraca, gdy zajęło całe miejsce na ciała.
+async fn holds_every_byte(world: &World) -> JoinHandle<Answer> {
     let before = world.chain.queries();
     let headers = with_length(signed(BODY), MAX_BODY_BYTES);
     let silent = world.call(headers, endless_body(b"{"));
     world.asked(before + PERSON).await;
-
-    let other = || signed_with(&zosia_delegation(), BODY);
-    let full = async || {
-        let answer = say_raw(&world.guard, BODY, &other()).await;
-        if answer.status == http::StatusCode::OK {
-            return false;
-        }
-        refused(&answer, "resource_exhausted", "bodies_exhausted");
-        true
-    };
-    while !full().await {
+    while other_passes(world).await {
         assert!(
             !silent.is_finished(),
             "the silent call never held its bytes"
         );
     }
+    silent
+}
+
+/// Czy przechodzi wywołanie innej tożsamości; jedyną odmową jest brak miejsca na ciało.
+async fn other_passes(world: &World) -> bool {
+    let answer = say_raw(&world.guard, BODY, &signed_with(&zosia_delegation(), BODY)).await;
+    if answer.status != http::StatusCode::OK {
+        refused(&answer, "resource_exhausted", "bodies_exhausted");
+        return false;
+    }
+    true
+}
+
+/// Zapowiedziane bajty, które nie przychodzą, wracają po trzeciej części czasu i bierze je inna
+/// tożsamość.
+#[tokio::test(flavor = "multi_thread")]
+async fn bytes_that_do_not_come_go_to_another_identity() {
+    let world = World::new(room_for(MAX_BODY_BYTES)).await;
+    let silent = holds_every_byte(&world).await;
     let answer = silent.await.unwrap();
     refused(&answer, "deadline_exceeded", "body_too_slow");
-    passed(&say_raw(&world.guard, BODY, &other()).await);
+    assert!(other_passes(&world).await);
+    world.end().await;
+}
+
+/// Kto przerywa wywołanie w połowie ciała, oddaje jego bajty od razu, a nie z terminem ciała, który
+/// jest tu dłuższy niż cierpliwość testu.
+#[tokio::test(flavor = "multi_thread")]
+async fn bytes_of_a_sender_that_goes_away_go_to_another_identity() {
+    let world = World::new(Settings {
+        body_timeout: 6 * PATIENCE,
+        ..room_for(MAX_BODY_BYTES)
+    })
+    .await;
+    let gone = holds_every_byte(&world).await;
+    gone.abort();
+    assert!(gone.await.is_err_and(|error| error.is_cancelled()));
+    tokio::time::timeout(PATIENCE, async { while !other_passes(&world).await {} })
+        .await
+        .expect("the bytes are free again");
     world.end().await;
 }
 
@@ -374,7 +405,8 @@ async fn a_right_lost_while_the_body_comes_stops_the_call_before_the_service() {
 }
 
 /// Odwołanie w następnym korzeniu, gdy strażnik sprawdza jeszcze klucz na poprzednim, też zatrzymuje
-/// wywołanie.
+/// wywołanie. Rejestr odpowiedzi w toku, który sprawdza klucze osobno, o tym korzeniu jeszcze nie wie,
+/// więc odmowa jest z powtórzonego sprawdzenia.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_key_revoked_during_the_second_check_stops_the_call() {
     let world = World::new(settings()).await;
@@ -388,7 +420,7 @@ async fn a_key_revoked_during_the_second_check_stops_the_call() {
     // Odpowiedź na to pytanie to jeszcze „nieodwołany”.
     world.asked(before + 1).await;
     world.chain.revoke(1, &public(&DEVICE));
-    world.chain.state(12);
+    world.chain.state_untold(12);
     world.chain.speak();
 
     let answer = call.answer.await.unwrap();
@@ -489,6 +521,46 @@ async fn the_second_check_waits_in_the_line_of_its_caller() {
         passed(&one.await.unwrap());
     }
     world.end().await;
+}
+
+/// Delegacja, która kończy się w trakcie ciała, działa do ostatniej milisekundy przed swoim końcem, a w
+/// chwili końca już nie, tak samo jak przy sprawdzeniu przed ciałem.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegation_ends_at_its_last_moment_also_after_the_body() {
+    let seconds = now().seconds;
+    let end = seconds + 3600;
+    let end_ms = u64::try_from(end).unwrap() * 1000;
+    for (after_body, passes) in [(end_ms - 1, true), (end_ms, false)] {
+        let guard_time = Arc::new(AtomicU64::new(end_ms - 1000));
+        let clock: Clock = {
+            let time = guard_time.clone();
+            Arc::new(move || UNIX_EPOCH + Duration::from_millis(time.load(Ordering::SeqCst)))
+        };
+        let world = World::on_clock(settings(), clock).await;
+        let delegation = delegation_of(1, &MANIA, seconds - 60, end);
+        let signature = Signature {
+            time_ms: end_ms - 1000,
+            ..Signature::new()
+        };
+        let headers = vec![
+            ("aura-delegation", call::encode_header(&delegation)),
+            ("aura-signature", signature.header(SAY, &delegation, BODY)),
+        ];
+        let (go, may_go) = oneshot::channel();
+        let before = world.chain.queries();
+        let answer = world.call(headers, gated_body(BODY, may_go));
+        world.asked(before + PERSON).await;
+        guard_time.store(after_body, Ordering::SeqCst);
+        go.send(()).unwrap();
+        let answer = answer.await.unwrap();
+        if passes {
+            passed(&answer);
+        } else {
+            refused(&answer, "unauthenticated", "delegation_expired");
+        }
+        assert_eq!(world.bodies(), usize::from(passes));
+        world.end().await;
+    }
 }
 
 /// Bez nowego korzenia ciało, które dochodzi długo, nie kosztuje ani jednego pytania więcej.

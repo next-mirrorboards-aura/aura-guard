@@ -357,6 +357,16 @@ impl FakeChain {
         self.publish();
     }
 
+    /// To samo, ale ten, kto czeka na wieść o nowej migawce, jeszcze jej nie dostał: widzi ją tylko ten,
+    /// kto o nią pyta.
+    pub fn state_untold(&self, height: u64) {
+        *self.state_height.lock().unwrap() = Some(height);
+        self.published.send_if_modified(|published| {
+            *published = Some(self.snapshot());
+            false
+        });
+    }
+
     /// Próg stanu aury, który podnosi życie strażnika.
     pub fn floor(&self) -> Floor {
         self.floor.clone()
@@ -402,12 +412,16 @@ impl FakeChain {
     }
 
     fn publish(&self) {
-        self.published.send_replace(Some(Published {
+        self.published.send_replace(Some(self.snapshot()));
+    }
+
+    fn snapshot(&self) -> Published {
+        Published {
             gate: self.current_gate(),
             expires: self.expiry(),
             clock: Arc::new(SystemTime::now),
             state_height: self.state_height(),
-        }));
+        }
     }
 
     /// Strażnik stoi na stanie `standing`; bez tego nie ma korzenia.
