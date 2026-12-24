@@ -61,8 +61,9 @@ use aura_policy::pinned::{self, Ready, Service, Unready};
 use buffa::Message;
 use bytes::Bytes;
 use connectrpc::client::{Http2Connection, SharedHttp2Connection};
+use connectrpc::{ConnectError, ErrorCode};
 use futures::{FutureExt as _, StreamExt as _};
-use mirrorboards_chain_sdk::chain::node_config;
+use mirrorboards_chain_sdk::chain::{self as mirrorboards_chain, node_config};
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{
     REVOKED_VALUE, STORE_KEY, identity_key, name_key, numbers_key, revocation_key,
@@ -126,6 +127,88 @@ fn error(text: impl Into<String>) -> LedgerError {
         }
     }
     LedgerError(bounded)
+}
+
+/// Najkrótszy odstęp ostrzeżeń o nieudanych odpowiedziach jednego węzła ([`Failures`]): tempo pytań
+/// zależy od dzwoniących i od programu obok, więc ostrzeżenie przy każdym zalałoby dziennik.
+const WARN_EVERY: Duration = Duration::from_secs(60);
+
+/// Nieudane odczyty jednego węzła: błąd dla wołającego, a gdy zawiodła sama odpowiedź, także
+/// ostrzeżenie w dzienniku, najwyżej raz na [`WARN_EVERY`].
+#[derive(Debug)]
+struct Failures {
+    /// Nazwa łańcucha węzła w opisie błędu.
+    chain: &'static str,
+    warned: Mutex<Option<Instant>>,
+}
+
+impl Failures {
+    fn of(chain: &'static str) -> Self {
+        Self {
+            chain,
+            warned: Mutex::new(None),
+        }
+    }
+
+    /// Błąd `failure` odczytu `read` z odpowiedzią najwyżej `limit` bajtów; `answered` mówi, czy
+    /// zawiodła odpowiedź. Ostrzeżenie podaje to, co wiadomo: kod w opisie błędu ma też inne powody
+    /// niż odpowiedź ponad limit.
+    fn failed(
+        &self,
+        read: &str,
+        limit: usize,
+        answered: bool,
+        failure: impl std::fmt::Display,
+    ) -> LedgerError {
+        let failure = error(format!("{}: {failure}", self.chain));
+        if answered && self.due(Instant::now()) {
+            let LedgerError(failure) = &failure;
+            tracing::warn!(%failure, read, limit, "a read of a node failed on its answer");
+        }
+        failure
+    }
+
+    /// Czy ostrzec w chwili `now`; jeśli tak, następne ostrzeżenie dopiero po [`WARN_EVERY`].
+    fn due(&self, now: Instant) -> bool {
+        let mut warned = self
+            .warned
+            .lock()
+            .expect("the failures lock is not poisoned");
+        if warned.is_some_and(|last| now.duration_since(last) < WARN_EVERY) {
+            return false;
+        }
+        *warned = Some(now);
+        true
+    }
+}
+
+/// Czy węzeł aury odpowiedział, a jego odpowiedzi nie dało się wziąć.
+fn aura_answered(failure: &ChainError) -> bool {
+    match failure {
+        ChainError::Call(call) => call_answered(call),
+        ChainError::Node(node) => mirrorboards_answered(node),
+        ChainError::Unreadable(_) | ChainError::Bound(_) => true,
+    }
+}
+
+/// To samo dla węzła Mirrorboards i wpisów, które oba węzły dają tym samym klientem.
+fn mirrorboards_answered(failure: &mirrorboards_chain::ChainError) -> bool {
+    use mirrorboards_chain::ChainError;
+
+    match failure {
+        ChainError::Call(call) => call_answered(call),
+        ChainError::Unreadable(_) | ChainError::Bound(_) => true,
+        ChainError::Refused { .. } => false,
+    }
+}
+
+/// Klient odmawia odpowiedzi ponad limit jednym z dwóch kodów: `internal`, gdy przekracza go trochę
+/// i mieści się jeszcze w buforze, a `resource_exhausted`, gdy nie. Oba może też przysłać węzeł.
+fn call_answered(failure: &ConnectError) -> bool {
+    matches!(
+        failure.code,
+        ErrorCode::ResourceExhausted | ErrorCode::Internal
+    )
 }
 
 /// Stan łańcucha Mirrorboards dla strażnika: widok na jednej wysokości na każde wywołanie.
@@ -2287,6 +2370,7 @@ pub struct AuraNode {
     /// Ten sam węzeł i to samo połączenie z limitem odpowiedzi wpisu katalogu.
     entries: aura_chain_sdk::chain::Chain<SharedHttp2Connection>,
     latest: Latest,
+    failures: Failures,
 }
 
 impl AuraNode {
@@ -2309,7 +2393,14 @@ impl AuraNode {
                 config(AURA_CATALOG_MESSAGE_LIMIT),
             ),
             latest,
+            failures: Failures::of("aura"),
         }
+    }
+
+    /// Błąd `failure` odczytu `read` z odpowiedzią najwyżej `limit` bajtów.
+    fn failed(&self, read: &str, limit: usize, failure: ChainError) -> LedgerError {
+        self.failures
+            .failed(read, limit, aura_answered(&failure), failure)
     }
 }
 
@@ -2326,37 +2417,36 @@ impl Aura for AuraNode {
         self.chain
             .proven(store, key, height)
             .await
-            .map_err(|failure| error(format!("aura: {failure}")))
+            .map_err(|failure| self.failed(store, AURA_MESSAGE_LIMIT, failure))
     }
 
     async fn policy_content(&self, id: u64, height: i64) -> Result<Proven, LedgerError> {
         self.contents
             .proven(policy::STORE_KEY, &policy::content_key(id), height)
             .await
-            .map_err(|failure| error(format!("aura: {failure}")))
+            .map_err(|failure| self.failed("policy content", AURA_CONTENT_MESSAGE_LIMIT, failure))
     }
 
     async fn catalog(&self, key: &[u8], height: i64) -> Result<Proven, LedgerError> {
         self.entries
             .proven(catalog::STORE_KEY, key, height)
             .await
-            .map_err(|failure| error(format!("aura: {failure}")))
+            .map_err(|failure| self.failed("catalog entry", AURA_CATALOG_MESSAGE_LIMIT, failure))
     }
 
     async fn bindings(&self, after: &[u8]) -> Result<Bindings, LedgerError> {
-        self.contents.bindings(after).await.map_err(|failure| {
-            if matches!(failure, ChainError::Unreadable(_) | ChainError::Bound(_)) {
-                tracing::warn!(%failure, "the aura node gave a page of bindings no one can read");
-            }
-            error(format!("aura: {failure}"))
-        })
+        self.contents
+            .bindings(after)
+            .await
+            .map_err(|failure| self.failed("bindings", AURA_CONTENT_MESSAGE_LIMIT, failure))
     }
 }
 
 /// Węzeł Mirrorboards przez gRPC.
 #[derive(Debug)]
 pub struct MirrorboardsNode {
-    chain: mirrorboards_chain_sdk::chain::Chain<SharedHttp2Connection>,
+    chain: mirrorboards_chain::Chain<SharedHttp2Connection>,
+    failures: Failures,
 }
 
 impl MirrorboardsNode {
@@ -2364,10 +2454,11 @@ impl MirrorboardsNode {
     pub fn new(uri: http::Uri) -> Self {
         let connection = node_connection(uri.clone());
         Self {
-            chain: mirrorboards_chain_sdk::chain::Chain::new(
+            chain: mirrorboards_chain::Chain::new(
                 connection,
                 node_config(uri, MIRRORBOARDS_MESSAGE_LIMIT),
             ),
+            failures: Failures::of("Mirrorboards"),
         }
     }
 }
@@ -2377,7 +2468,11 @@ impl Mirrorboards for MirrorboardsNode {
         self.chain
             .proven(STORE_KEY, key, height)
             .await
-            .map_err(|failure| error(format!("Mirrorboards: {failure}")))
+            .map_err(|failure| {
+                let answered = mirrorboards_answered(&failure);
+                self.failures
+                    .failed(STORE_KEY, MIRRORBOARDS_MESSAGE_LIMIT, answered, failure)
+            })
     }
 }
 
@@ -2399,4 +2494,49 @@ fn nanos(time: SystemTime) -> i128 {
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970");
     i128::try_from(since.as_nanos()).expect("the clock fits in i128")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pierwsza nieudana odpowiedź węzła ostrzega od razu, następna dopiero po [`WARN_EVERY`].
+    #[test]
+    fn a_node_is_warned_of_once_in_a_minute() {
+        let failures = Failures::of("aura");
+        let start = Instant::now();
+        let due: Vec<bool> = [0, 1, 59, 60, 61, 119, 120]
+            .into_iter()
+            .map(|second| failures.due(start + Duration::from_secs(second)))
+            .collect();
+        assert_eq!(due, [true, false, false, true, false, false, true]);
+    }
+
+    /// Ostrzega odpowiedź, której nie dało się wziąć, a nie węzeł, który nie odpowiada albo odmawia.
+    #[test]
+    fn only_a_failed_answer_is_warned_of() {
+        use mirrorboards_chain::ChainError as NodeError;
+
+        for (code, answered) in [
+            (ErrorCode::ResourceExhausted, true),
+            (ErrorCode::Internal, true),
+            (ErrorCode::Unavailable, false),
+            (ErrorCode::DeadlineExceeded, false),
+        ] {
+            let call = || ConnectError::new(code, "a failed call");
+            assert_eq!(aura_answered(&ChainError::Call(call())), answered);
+            let node = NodeError::Call(call());
+            assert_eq!(mirrorboards_answered(&node), answered);
+            assert_eq!(aura_answered(&ChainError::Node(node)), answered);
+        }
+        let refused = NodeError::Refused {
+            codespace: "sdk".to_owned(),
+            code: 38,
+            log: "no such height".to_owned(),
+        };
+        assert!(!aura_answered(&ChainError::Node(refused)));
+        let unreadable = NodeError::Unreadable("another key");
+        assert!(aura_answered(&ChainError::Node(unreadable)));
+        assert!(aura_answered(&ChainError::Unreadable("another key")));
+    }
 }

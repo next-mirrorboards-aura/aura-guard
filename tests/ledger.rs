@@ -8,6 +8,9 @@
 //! ustawia test, i dowodzi ich względem korzenia tych magazynów w nagłówku; zgodność dowodów
 //! z węzłem trzymają wektory Go w `aura-chain-sdk`.
 
+#[path = "common/logs.rs"]
+mod logs;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,6 +65,7 @@ use connectrpc::ErrorCode;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use korea::envelope::{Envelope as _, Variables};
 use korea::server::{Server, ServerEnvelope};
+use logs::Logs;
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{
     REVOCATIONS_PREFIX, identity_key, name_key, numbers_key, revocation_key,
@@ -1608,7 +1612,8 @@ async fn the_aura_node_gives_the_header_of_the_light_client() {
 }
 
 /// Stronę wiązań węzeł aury czyta przez gRPC z limitem odpowiedzi z treścią: strona większa niż
-/// [`AURA_MESSAGE_LIMIT`] przychodzi cała, a ponad [`AURA_CONTENT_MESSAGE_LIMIT`] to błąd.
+/// [`AURA_MESSAGE_LIMIT`] przychodzi cała, a ponad [`AURA_CONTENT_MESSAGE_LIMIT`] to błąd i wiersz
+/// dziennika.
 #[tokio::test]
 async fn the_aura_node_reads_a_page_of_bindings_up_to_the_limit_of_contents() {
     let page = |bytes_each: usize| QueryBindingsResponse {
@@ -1656,7 +1661,10 @@ async fn the_aura_node_reads_a_page_of_bindings_up_to_the_limit_of_contents() {
         .unwrap()
         .services;
     assert_eq!(services, (1..=100).collect::<Vec<u64>>());
+    let logs = Logs::default();
+    let _capture = logs.capture();
     refused(asked(&[1]).await.expect("the node answers"), "aura: ");
+    assert_eq!(logs.count("a read of a node failed on its answer"), 1);
 }
 
 /// Węzeł łańcucha w procesie testu, z którym strażnik rozmawia przez gRPC jak z prawdziwym.
@@ -1801,6 +1809,48 @@ async fn every_read_of_an_entry_has_its_own_limit() {
         assert!(!read(limit, asked).await.unwrap().value.is_empty());
         refused(read(limit + 1, asked).await, "resource_exhausted");
     }
+}
+
+/// Odpowiedź ponad limit trafia do dziennika, gdy przekracza go o bajt i gdy nie mieści się już
+/// w buforze klienta (64 KiB i nagłówek ponad limit), z nazwą odczytu i limitem, ale z jednego węzła
+/// tylko raz: następna odmowa, także innego odczytu, nie dopisuje wiersza.
+#[tokio::test]
+async fn an_answer_over_the_limit_is_warned_of_once() {
+    let warnings = "a read of a node failed on its answer";
+    for over in [1, 64 * 1024 + 6] {
+        let logs = Logs::default();
+        let _capture = logs.capture();
+        let node = Served::of_size(AURA_CATALOG_MESSAGE_LIMIT + over).await;
+        let aura = node.aura(Err("no trusted aura header yet".to_owned()));
+        refused(aura.catalog(&entry_key(), 9).await, "aura: ");
+        assert_eq!(logs.count(warnings), 1, "{over}");
+        assert_eq!(logs.count("catalog entry"), 1, "{over}");
+        assert_eq!(logs.count("limit=540672"), 1, "{over}");
+        refused(aura.catalog(&entry_key(), 9).await, "aura: ");
+        refused(aura.policy_content(1, 9).await, "aura: ");
+        assert_eq!(logs.count(warnings), 1, "{over}");
+
+        let node = Served::of_size(MIRRORBOARDS_MESSAGE_LIMIT + over).await;
+        let mirrorboards = node.mirrorboards();
+        for _ in 0..2 {
+            let answer = mirrorboards.proven(&identity_key(7), 9).await;
+            refused(answer, "Mirrorboards: ");
+        }
+        assert_eq!(logs.count(warnings), 2, "{over}");
+    }
+
+    // Odmowa węzła to jego odpowiedź, którą dało się przeczytać.
+    let logs = Logs::default();
+    let _capture = logs.capture();
+    let node = Served::of_stores(|request| ABCIQueryResponse {
+        height: request.height,
+        code: 38,
+        ..Default::default()
+    })
+    .await;
+    let aura = node.aura(Err("no trusted aura header yet".to_owned()));
+    refused(aura.catalog(&entry_key(), 9).await, "refused");
+    assert_eq!(logs.count(warnings), 0);
 }
 
 /// Ledger strażnika `mania/echo`, który o aurę pyta przez gRPC węzeł `node` z bieżącym stanem

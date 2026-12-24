@@ -3,12 +3,15 @@
 //! `testdata/light/staking.json`), na atrapie CometBFT RPC; czas tokio jest wstrzymany, więc
 //! odstępy odświeżeń mijają od razu.
 
+#[path = "common/logs.rs"]
+mod logs;
+
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use aura_chain_sdk::checkpoint::{self as delivery, Delivered, OperatorKey};
@@ -24,6 +27,7 @@ use aura_guard::trust::{
     TRUST_FILE, TRUST_LABEL, TrustError,
 };
 use hmac::{Hmac, Mac as _};
+use logs::Logs;
 use mirrorboards_chain_sdk::proof::Proven;
 use serde_json::json;
 use sha2::Sha256;
@@ -1070,74 +1074,6 @@ async fn an_expired_saved_header_must_still_be_on_the_chain_of_the_checkpoint() 
             matches!(&error, TrustError::Conflict { height: 5, reason } if reason.contains("the saved trust state")),
             "same checkpoint {same}: {error}"
         );
-    }
-}
-
-thread_local! {
-    /// Dziennik testu, który biegnie na tym wątku; `None`, gdy test go nie czyta.
-    static LOGS: RefCell<Option<Logs>> = const { RefCell::new(None) };
-}
-
-/// Dziennik `tracing` testu w pamięci, bez kolorów.
-///
-/// Odbiorca jest jeden na cały program i stoi, zanim ruszy pierwszy strażnik ([`Test::new`]). `tracing`
-/// pamięta dla całego procesu, czy ktoś słucha danego miejsca w kodzie, a pyta o to raz, na wątku, który
-/// doszedł tam pierwszy: przy odbiorcy jednego wątku drugi test mógłby odebrać mu wiersze.
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-/// Koniec zbierania dziennika testu.
-struct Capture;
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        LOGS.take();
-    }
-}
-
-/// Pisze do dziennika testu, który biegnie na tym wątku.
-struct Written;
-
-impl std::io::Write for Written {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        LOGS.with_borrow(|logs| {
-            if let Some(logs) = logs {
-                logs.0.lock().unwrap().extend_from_slice(bytes);
-            }
-        });
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logs {
-    /// Stawia odbiorcę programu; następne wywołania czekają, aż stanie, i nic nie robią.
-    fn install() {
-        static INSTALLED: Once = Once::new();
-        INSTALLED.call_once(|| {
-            let collector = tracing_subscriber::fmt()
-                .with_ansi(false)
-                .with_writer(|| Written)
-                .finish();
-            tracing::subscriber::set_global_default(collector).unwrap();
-        });
-    }
-
-    /// Zbiera dziennik wątku testu do końca [`Capture`] (test tokio biegnie na jednym wątku).
-    fn capture(&self) -> Capture {
-        Self::install();
-        LOGS.set(Some(self.clone()));
-        Capture
-    }
-
-    /// Ile razy dziennik ma `text`.
-    fn count(&self, text: &str) -> usize {
-        String::from_utf8_lossy(&self.0.lock().unwrap())
-            .matches(text)
-            .count()
     }
 }
 
