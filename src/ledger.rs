@@ -764,6 +764,9 @@ struct Snapshot {
     gate: Arc<Gate>,
     /// Numer tożsamości usługi z tego korzenia, gdy jest.
     service: Option<u64>,
+    /// Wysokość stanu aury, od której strażnik widzi wiązanie tej migawki; `None`, gdy nie wskazuje ono
+    /// tego strażnika.
+    bound_since: Option<u64>,
 }
 
 /// Korzeń z aury z odczytami sprawdzonymi na nim.
@@ -1115,6 +1118,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                     }
                     Some(_) => {}
                 }
+                let bound_since = current.bound_since.map(|(_, height)| height);
                 current.aura_height = aura_height;
                 current.last_root = Some((anchor.client_id.clone(), anchor.height));
                 let gate = Arc::new(Gate::new(current.epoch, state, bound));
@@ -1128,6 +1132,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                     anchor,
                     gate,
                     service,
+                    bound_since,
                 }));
                 Ok(())
             }
@@ -1580,15 +1585,13 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
     }
 
     /// Miejsce, w którym teraz działa wspólna usługa `sought` w aurze strażnika: tożsamość z korzenia
-    /// Mirrorboards i wiązanie z jej bieżącego klucza, oba z jednej migawki.
+    /// Mirrorboards, wiązanie z jej bieżącego klucza i wysokość, od której widać własne wiązanie, wszystko
+    /// z jednej migawki.
     pub async fn locate(&self, sought: &Sought) -> Result<Located, NotLocated> {
         let snapshot = self.snapshot()?;
         let anchor = &snapshot.anchor;
         let seen = self.seen(anchor)?;
-        let bound_since = {
-            let current = self.current.lock().expect("the root lock is not poisoned");
-            current.bound_since.ok_or(NotLocated::Unbound)?.1
-        };
+        let bound_since = snapshot.bound_since.ok_or(NotLocated::Unbound)?;
         let reader = self.reader(Arc::clone(anchor));
         let identity = match sought {
             Sought::Number(number) => reader.identity_by_number(*number).await?,

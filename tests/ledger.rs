@@ -37,7 +37,7 @@ use aura_chain_testing::stores::Stores;
 use aura_guard::clock::{Clock, GuardClock};
 use aura_guard::gate::{Bound, GateState};
 use aura_guard::ledger::{
-    Aura, AuraNode, CALLERS_PER_ROOT, Expiry, Found, Ledger, LedgerError, MAX_CLOCK_DRIFT,
+    Aura, AuraNode, CALLERS_PER_ROOT, Expiry, Found, Ledger, LedgerError, Located, MAX_CLOCK_DRIFT,
     Mirrorboards, NotLocated, ProvenLedger, Seen, Serving, Sought, Stale, Standing, View,
 };
 use aura_guard::ratchet::Ratchet;
@@ -289,6 +289,8 @@ type Market = HashMap<(&'static str, Vec<u8>), Vec<u8>>;
 
 struct AuraState {
     state: Mutex<State>,
+    /// Magazyny stanów, które aura ma już za sobą ([`FakeAura::advance`]), po wysokości.
+    past: Mutex<HashMap<i64, Stores>>,
     /// Bajty wpisu wiązania usługi 7 w każdym stanie; bez nich stan dowodzi braku wiązania.
     binding: Mutex<Option<Vec<u8>>>,
     /// Bajty wpisów zasobów w każdym stanie, po numerze.
@@ -319,6 +321,7 @@ impl FakeAura {
     fn new(time: i64) -> Self {
         Self(Arc::new(AuraState {
             state: Mutex::new(state("current")),
+            past: Mutex::new(HashMap::new()),
             binding: Mutex::new(None),
             resources: Mutex::new(HashMap::new()),
             market: Mutex::new(HashMap::new()),
@@ -361,8 +364,10 @@ impl FakeAura {
         *self.0.binding.lock().unwrap() = binding;
     }
 
-    /// Aura jest o blok dalej, z tymi samymi wpisami.
+    /// Aura jest o blok dalej, z tymi samymi wpisami; o poprzednim stanie dalej odpowiada.
     fn advance(&self) {
+        let (state, stores) = self.stores();
+        self.0.past.lock().unwrap().insert(state.height, stores);
         self.0.state.lock().unwrap().height += 1;
     }
 
@@ -532,12 +537,15 @@ impl Aura for FakeAura {
         let delay = *self.0.delay.lock().unwrap();
         tokio::time::sleep(delay).await;
         let (state, stores) = self.stores();
-        // Węzeł zna tylko stan na wysokości stanu: zapytanie na innej nie ma odpowiedzi.
-        if height != state.height {
-            return Err(LedgerError(format!(
-                "the test aura has no state at height {height}"
-            )));
-        }
+        // Węzeł zna tylko bieżący stan i te za sobą: zapytanie na innej wysokości nie ma odpowiedzi.
+        let past = self.0.past.lock().unwrap();
+        let stores = if height == state.height {
+            &stores
+        } else {
+            past.get(&height).ok_or_else(|| {
+                LedgerError(format!("the test aura has no state at height {height}"))
+            })?
+        };
         let mut proven = stores.proven(store, key);
         let bound = store == catalog::STORE_KEY && key == binding::key(7);
         let corrupt = match self.0.corrupt.lock().unwrap().as_deref() {
@@ -2591,6 +2599,30 @@ async fn a_shared_service_is_located_by_its_number_and_its_name() {
     s.refresh().await.unwrap();
     let located = s.ledger.locate(&Sought::Number(7)).await.unwrap();
     assert_eq!((located.sequence, located.bound_since), (5, first + 2));
+}
+
+/// Odpowiedź o miejscu jest z jednej migawki także wtedy, gdy w trakcie jej odczytów wchodzi następna,
+/// z nowym wiązaniem: licznik, wysokość stanu i wysokość, od której widać wiązanie, są z tej samej.
+#[tokio::test(start_paused = true)]
+async fn a_binding_that_changes_during_a_question_is_not_in_its_answer() {
+    let s = shared();
+    let bound = |sequence| binding_of(sequence, Some(&placed_at(ADDRESS)), CHAIN_ID, &echo_key());
+    let first = u64::try_from(state("pinned").height).unwrap();
+    s.aura.bind(Some(bound(4)));
+    s.refresh().await.unwrap();
+    // Pytanie czeka na wiązanie z pierwszego stanu, gdy strażnik przyjmuje już drugi.
+    s.aura.delay(Duration::from_secs(1));
+    let (located, ()) = tokio::join!(s.ledger.locate(&Sought::Number(7)), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        s.aura.delay(Duration::ZERO);
+        s.aura.advance();
+        s.aura.bind(Some(bound(5)));
+        s.refresh().await.unwrap();
+    });
+    let said = |located: Located| (located.sequence, located.seen.height, located.bound_since);
+    assert_eq!(said(located.unwrap()), (4, first + 1, first));
+    let located = s.ledger.locate(&Sought::Number(7)).await.unwrap();
+    assert_eq!(said(located), (5, first + 2, first + 1));
 }
 
 /// Klient gniazda, na którym strażnik odpowiada z `ledger`, każde pytanie najwyżej `timeout`.
