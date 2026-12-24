@@ -737,9 +737,11 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
   wywołaniom z sieci. `Relay` ma tylko strażnik wspólnej usługi: gniazdo łącznika komórki
   (`local::serve`) go nie zna.
 - Gniazdo przyjmuje najwyżej 4 połączenia naraz, wspólnie dla `Ledger` i `Relay`, a na każdym
-  najwyżej 100 pytań naraz. Programowi wystarcza jedno połączenie. Program, który zajmie
+  najwyżej 100 pytań naraz. Programowi wystarcza jedno połączenie, wspólne dla jego klientów:
+  także bezczynne zajmuje miejsce, dopóki program go nie zamknie, a piąte strażnik przyjmie dopiero,
+  gdy któreś się zwolni, więc pytanie na nim czeka do terminu klienta. Program, który zajmie
   wszystkie, np. długimi odczytami `Relay`, dostaje dalej odpowiedzi `Ledger` na swoich połączeniach,
-  a nowe połączenie czeka, aż któreś się zwolni. Do gniazda wchodzi tylko ten sam użytkownik, więc to
+  a nowe połączenie czeka. Do gniazda wchodzi tylko ten sam użytkownik, więc to
   ten sam program: szkodzi sobie. Wywołania z sieci mają port strażnika i własne połączenia,
   a z 32 miejsc odczytów łańcuchów pytania `Ledger` biorą najwyżej 8: `Resources` 4 i `Locate` 4,
   a osobno liczą się też pytania w toku, po 32, więc milczący węzeł Mirrorboards nie wstrzymuje

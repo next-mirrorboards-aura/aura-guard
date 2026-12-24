@@ -323,7 +323,7 @@ mod tests {
     /// Odpowiedzi `Relay`, których program nie odebrał, jest najwyżej tyle, ile pytań naraz, a każda
     /// ma najwyżej limit wpisu katalogu; w JSON-ie bajty idą jako base64, o jedną trzecią dłuższe.
     /// Razem to więcej niż zapas ponad rozdzielone 85% limitu, który mieści ich najwyżej tyle, ile
-    /// podaje tabela.
+    /// podaje README.
     #[test]
     fn the_answers_the_program_has_not_taken_have_a_bound() {
         assert_eq!((CONNECTIONS, STREAMS), (4, 100));
