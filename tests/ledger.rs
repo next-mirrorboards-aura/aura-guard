@@ -1475,11 +1475,12 @@ impl Entries {
 impl aura_policy::pinned::Source for Entries {
     type Error = std::convert::Infallible;
 
-    async fn entry(&mut self) -> Result<aura_policy::pinned::Entry, Self::Error> {
-        let key = catalog::entry_key("xboards.echo.v1.Echo", 1);
-        Ok(aura_policy::pinned::Entry::Proven(
-            self.get(catalog::STORE_KEY, &key),
-        ))
+    fn known(&self, _type: &str, _version: u64) -> Option<&aura_policy::pinned::Cataloged> {
+        None
+    }
+
+    async fn entry(&mut self, r#type: &str, version: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+        Ok(self.get(catalog::STORE_KEY, &catalog::entry_key(r#type, version)))
     }
 
     fn cataloged(&mut self, _cataloged: aura_policy::pinned::Cataloged) {}

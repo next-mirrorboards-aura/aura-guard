@@ -591,18 +591,24 @@ pub(crate) mod tests {
     impl aura_policy::pinned::Source for Fixed {
         type Error = std::convert::Infallible;
 
-        async fn entry(&mut self) -> Result<aura_policy::pinned::Entry, Self::Error> {
+        fn known(&self, _type: &str, _version: u64) -> Option<&aura_policy::pinned::Cataloged> {
+            None
+        }
+
+        async fn entry(
+            &mut self,
+            r#type: &str,
+            version: u64,
+        ) -> Result<Option<Vec<u8>>, Self::Error> {
             use buffa::Message;
 
             let entry = aura_chain_sdk::proto::aura::catalog::v1::Entry {
-                r#type: FIXED_TYPE.to_owned(),
-                version: 1,
+                r#type: r#type.to_owned(),
+                version,
                 publisher: "akash1publisher".to_owned(),
                 ..Default::default()
             };
-            Ok(aura_policy::pinned::Entry::Proven(Some(
-                entry.encode_to_vec(),
-            )))
+            Ok(Some(entry.encode_to_vec()))
         }
 
         fn cataloged(&mut self, _cataloged: aura_policy::pinned::Cataloged) {}

@@ -666,16 +666,15 @@ impl<A: Aura, M: Mirrorboards> pinned::Source for GateSource<'_, A, M> {
 
     // Wpis katalogu wersji, którą strażnik obsługuje (FW-311): czytany przy każdym nagłówku,
     // dopóki aura go nie dowiedzie, bo wpis może wejść chwilę po komórce.
-    async fn entry(&mut self) -> Result<pinned::Entry, LedgerError> {
-        if let Some(cataloged) = self.ledger.cataloged.get() {
-            return Ok(pinned::Entry::Known(*cataloged));
-        }
-        let key = catalog::entry_key(&self.ledger.service_type, self.ledger.catalog_version);
-        let entry = self
-            .ledger
+    fn known(&self, _type: &str, _version: u64) -> Option<&pinned::Cataloged> {
+        self.ledger.cataloged.get()
+    }
+
+    async fn entry(&mut self, r#type: &str, version: u64) -> Result<Option<Vec<u8>>, LedgerError> {
+        let key = catalog::entry_key(r#type, version);
+        self.ledger
             .aura_entry(self.header, catalog::STORE_KEY, &key)
-            .await?;
-        Ok(pinned::Entry::Proven(entry))
+            .await
     }
 
     fn cataloged(&mut self, cataloged: pinned::Cataloged) {
