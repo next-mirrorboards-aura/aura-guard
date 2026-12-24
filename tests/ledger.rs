@@ -51,7 +51,7 @@ use aura_guard::ledger::{
     MIRRORBOARDS_MESSAGE_LIMIT, Mirrorboards, MirrorboardsNode, NotLocated, ProvenLedger, Seen,
     Serving, Sought, Stale, Standing, View,
 };
-use aura_guard::local::relay::{Installation, RELAY_READS};
+use aura_guard::local::relay::{CATALOG_READS, Installation, RELAY_READS};
 use aura_guard::ratchet::Ratchet;
 use aura_guard::reads::{CATALOG_PLACES, READS_AT_ONCE};
 use aura_guard::state::StateDir;
@@ -3112,12 +3112,22 @@ fn installation() -> Installation {
     }
 }
 
-/// Gniazdo w katalogu `directory`, na którym strażnik odpowiada z `ledger`, każde pytanie najwyżej
+/// Gniazdo w katalogu `directory`, na którym strażnik odpowiada z ledgera `s`, każde pytanie najwyżej
 /// `timeout`: samym `Ledger` jak łącznikowi komórki albo, gdy `relay`, także `Relay` jak programowi
 /// wspólnej usługi.
 fn socket(
     directory: &tempfile::TempDir,
     s: &Setup,
+    timeout: Duration,
+    relay: bool,
+) -> std::path::PathBuf {
+    socket_of(directory, Arc::clone(&s.ledger), timeout, relay)
+}
+
+/// To samo z ledgerem `ledger`.
+fn socket_of<A: Aura, M: Mirrorboards>(
+    directory: &tempfile::TempDir,
+    ledger: Arc<ProvenLedger<A, M>>,
     timeout: Duration,
     relay: bool,
 ) -> std::path::PathBuf {
@@ -3127,7 +3137,6 @@ fn socket(
     std::fs::set_permissions(directory.path(), owner).unwrap();
     let path = directory.path().join("guard.sock");
     let listener = aura_guard::local::listen(&path).unwrap();
-    let ledger = Arc::clone(&s.ledger);
     if relay {
         tokio::spawn(aura_guard::local::relay::serve(
             listener,
@@ -3886,11 +3895,14 @@ async fn the_relay_refuses_an_entry_off_the_list_out_of_its_shape_or_above_the_t
     assert_eq!(s.aura.asked().len(), asked, "the node is not asked");
 
     let binding = || Some(AskedEntry::Binding(7));
+    let latest = || Some(AskedEntry::CatalogLatest("xboards.echo.v1.Echo".to_owned()));
     for height in [state + 1, u64::MAX] {
-        assert_eq!(
-            code(ask(height, binding()).await),
-            connectrpc::ErrorCode::Unavailable
-        );
+        for entry in [binding(), latest()] {
+            assert_eq!(
+                code(ask(height, entry).await),
+                connectrpc::ErrorCode::Unavailable
+            );
+        }
     }
     assert_eq!(
         s.aura.asked().len(),
@@ -4093,6 +4105,155 @@ async fn the_relay_pages_the_bindings_in_its_own_places() {
     s.aura.0.paging.send_replace(false);
     for waited in waiting {
         assert_eq!(waited.await.unwrap().unwrap(), vec![7]);
+    }
+}
+
+/// Przez `Relay` przechodzi największy wpis katalogu i dowód, że typu nie ma. Typ mniejszy od
+/// opublikowanych leży zaraz za wpisami, więc jego dowód braku niesie największy z nich; oba sprawdza
+/// SDK, a żaden nie mieści się w limicie zwykłego wpisu.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_gives_the_largest_entry_and_the_absence_beside_it() {
+    let s = setup_for(Duration::from_secs(5), ECHO);
+    s.aura.to("pinned");
+    s.aura.publish(&entry_of(catalog::MAX_DESCRIPTOR_SET_BYTES));
+    let node = Served::of(&s.aura).await;
+    let directory = tempfile::tempdir().unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let ledger = ledger_of(&s, &node, &kept).await;
+    ledger.refresh_now().await.unwrap();
+    let path = socket_of(&directory, ledger, Duration::from_secs(10), true);
+    let (connection, config) = connect(&path);
+    let client = RelayClient::new(connection, config);
+
+    let app_hash = s.aura.stores().1.root();
+    let absent = "aura.none.v1.None";
+    let entry = AskedEntry::CatalogEntry(Box::new(CatalogEntry {
+        r#type: "xboards.echo.v1.Echo".to_owned(),
+        version: 1,
+        ..Default::default()
+    }));
+    for (entry, key) in [
+        (entry, entry_key()),
+        (
+            AskedEntry::CatalogLatest(absent.to_owned()),
+            catalog::latest_key(absent),
+        ),
+    ] {
+        let answer = client
+            .proven(ProvenRequest {
+                height: aura_state(&s),
+                entry: Some(entry),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned()
+            .entry
+            .into_option()
+            .unwrap();
+        let ops = answer.proof.into_iter().map(|op| Op {
+            kind: op.r#type,
+            key: op.key,
+            data: op.data,
+        });
+        let proven = Proven {
+            value: answer.value,
+            ops: ops.collect(),
+        };
+        assert!(bytes_of(&proven) > AURA_MESSAGE_LIMIT);
+        let checked = if proven.value.is_empty() {
+            mirrorboards_chain_sdk::proof::verify_non_membership(
+                &app_hash,
+                catalog::STORE_KEY,
+                &proven.ops,
+                &key,
+            )
+        } else {
+            mirrorboards_chain_sdk::proof::verify_membership(
+                &app_hash,
+                catalog::STORE_KEY,
+                &proven.ops,
+                &key,
+                &proven.value,
+            )
+        };
+        assert_eq!(
+            (checked, proven.value.is_empty()),
+            (Ok(()), key != entry_key())
+        );
+    }
+}
+
+/// Odczyty katalogu przez `Relay` mają własne miejsce: idą po jednym, a w tym czasie osiem stron
+/// wiązań i pytanie `Ledger` dostaje swoje.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_reads_the_catalog_in_a_place_of_its_own() {
+    let s = shared();
+    s.refresh().await.unwrap();
+    let state = aura_state(&s);
+    trusted(&s, state + 1);
+    let directory = tempfile::tempdir().unwrap();
+    let path = socket(&directory, &s, Duration::from_secs(10), true);
+    let (connection, config) = connect(&path);
+    let client = RelayClient::new(connection.clone(), config.clone());
+    let ledger = LedgerClient::new(connection, config);
+
+    s.aura.0.cataloging.send_replace(true);
+    s.aura.0.paging.send_replace(true);
+    let entries: Vec<_> = (0..=CATALOG_READS)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .proven(ProvenRequest {
+                        height: state,
+                        entry: Some(AskedEntry::CatalogLatest("xboards.echo.v1.Echo".to_owned())),
+                        ..Default::default()
+                    })
+                    .await
+                    .map(drop)
+            })
+        })
+        .collect();
+    let pages: Vec<_> = (0..RELAY_READS)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .bindings(BindingsRequest::default())
+                    .await
+                    .map(|answer| answer.into_owned().services)
+            })
+        })
+        .collect();
+    let waiting = || {
+        (
+            s.aura.0.catalogs.load(Ordering::SeqCst),
+            s.aura.0.pages.load(Ordering::SeqCst),
+        )
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while waiting() != (CATALOG_READS, RELAY_READS) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(waiting(), (CATALOG_READS, RELAY_READS));
+    let found = ledger
+        .resources(ResourcesRequest {
+            ids: vec![1],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.into_owned().found.len(), 1);
+
+    s.aura.0.cataloging.send_replace(false);
+    for entry in entries {
+        entry.await.unwrap().unwrap();
+    }
+    s.aura.0.paging.send_replace(false);
+    for page in pages {
+        assert_eq!(page.await.unwrap().unwrap(), vec![7]);
     }
 }
 

@@ -5,8 +5,8 @@
 //!
 //! Strażnik nie przyjmuje surowego magazynu ani klucza: każde pytanie to wariant z zamkniętej
 //! listy, a klucz buduje funkcja SDK. Wpisy i strony idą od węzłów bez sprawdzenia; zaufane jest
-//! tylko to, co mówi odpowiedź `Header`. Odczyty z sieci mają osobne miejsca ([`RELAY_READS`]),
-//! więc nie zabierają ich wywołaniom, które strażnik sprawdza.
+//! tylko to, co mówi odpowiedź `Header`. Odczyty z sieci mają osobne miejsca ([`RELAY_READS`],
+//! [`CATALOG_READS`]), więc nie zabierają ich wywołaniom, które strażnik sprawdza.
 
 use std::num::{NonZeroI64, NonZeroU64};
 use std::sync::Arc;
@@ -27,10 +27,14 @@ use tokio::net::UnixListener;
 use tokio::sync::Semaphore;
 
 use crate::config::Common;
-use crate::ledger::{Aura, LedgerError, Mirrorboards, ProvenLedger};
+use crate::ledger::{Asked, Aura, LedgerError, Mirrorboards, ProvenLedger};
 
-/// Najwięcej odczytów z sieci naraz.
+/// Najwięcej odczytów z sieci naraz, poza odczytami katalogu.
 pub const RELAY_READS: usize = 8;
+
+/// Najwięcej odczytów katalogu ([`Asked::Catalog`]) naraz: ich odpowiedzi są tak duże, że mają
+/// własne miejsce, a pozostałych nie wstrzymują.
+pub const CATALOG_READS: usize = 1;
 
 /// Najdłuższy klucz strony wiązań w pytaniu i w odpowiedzi.
 const MOST_PAGE_KEY_BYTES: usize = aura_chain_sdk::chain::MOST_BINDINGS_KEY_BYTES;
@@ -77,6 +81,7 @@ struct Relay<A, M> {
     installation: Installation,
     timeout: Duration,
     reads: Semaphore,
+    catalog: Semaphore,
 }
 
 impl<A: Aura, M: Mirrorboards> Relay<A, M> {
@@ -86,18 +91,19 @@ impl<A: Aura, M: Mirrorboards> Relay<A, M> {
             installation,
             timeout,
             reads: Semaphore::new(RELAY_READS),
+            catalog: Semaphore::new(CATALOG_READS),
         }
     }
 
-    /// Wynik `reading` w terminie, razem z czekaniem na miejsce; po terminie i przy każdym błędzie
-    /// `unavailable`.
+    /// Wynik `reading` w terminie, razem z czekaniem na miejsce z `places`; po terminie i przy każdym
+    /// błędzie `unavailable`.
     async fn within<T>(
         &self,
+        places: &Semaphore,
         reading: impl Future<Output = Result<T, LedgerError>>,
     ) -> Result<T, ConnectError> {
         tokio::time::timeout(self.timeout, async {
-            let _place = self
-                .reads
+            let _place = places
                 .acquire()
                 .await
                 .expect("the semaphore is never closed");
@@ -150,9 +156,13 @@ impl<A: Aura, M: Mirrorboards> proto::Relay for Relay<A, M> {
         let request = request.to_owned_message();
         let height = NonZeroU64::new(request.height)
             .ok_or_else(|| ConnectError::invalid_argument("aura state 0 has no entries"))?;
-        let (store, key) = aura_key(request.entry).map_err(ConnectError::invalid_argument)?;
+        let asked = asked(request.entry).map_err(ConnectError::invalid_argument)?;
+        let places = match asked {
+            Asked::Catalog(_) => &self.catalog,
+            Asked::Entry(..) => &self.reads,
+        };
         let proven = self
-            .within(self.ledger.relay_aura(store, &key, height))
+            .within(places, self.ledger.relay_aura(&asked, height))
             .await?;
         Ok(proto::ProvenResponse {
             entry: unchecked(proven).into(),
@@ -176,7 +186,7 @@ impl<A: Aura, M: Mirrorboards> proto::Relay for Relay<A, M> {
             })?;
         let key = identity_entry(request.entry).map_err(ConnectError::invalid_argument)?;
         let proven = self
-            .within(self.ledger.relay_mirrorboards(&key, height))
+            .within(&self.reads, self.ledger.relay_mirrorboards(&key, height))
             .await?;
         Ok(proto::MirrorboardsProvenResponse {
             entry: unchecked(proven).into(),
@@ -197,7 +207,9 @@ impl<A: Aura, M: Mirrorboards> proto::Relay for Relay<A, M> {
                 "a page key has at most {MOST_PAGE_KEY_BYTES} bytes"
             )));
         }
-        let page = self.within(self.ledger.relay_bindings(&after)).await?;
+        let page = self
+            .within(&self.reads, self.ledger.relay_bindings(&after))
+            .await?;
         Ok(proto::BindingsResponse {
             services: page.services,
             next: page.next,
@@ -207,11 +219,18 @@ impl<A: Aura, M: Mirrorboards> proto::Relay for Relay<A, M> {
     }
 }
 
-/// Magazyn i klucz aury wariantu `entry`; spoza listy albo spoza kształtu to powód odmowy.
-fn aura_key(entry: Option<Entry>) -> Result<(&'static str, Vec<u8>), &'static str> {
+/// Wpis aury wariantu `entry`; spoza listy albo spoza kształtu to powód odmowy.
+fn asked(entry: Option<Entry>) -> Result<Asked, &'static str> {
     let wrong = |_| "an entry out of its shape";
     let from_one = |number: u64| (number != 0).then_some(number).ok_or("a number is from 1");
-    Ok(match entry.ok_or("an entry of the closed list")? {
+    let (store, key) = match entry.ok_or("an entry of the closed list")? {
+        Entry::CatalogLatest(r#type) => {
+            return Ok(Asked::Catalog(catalog::latest_key(service_type(&r#type)?)));
+        }
+        Entry::CatalogEntry(of) => {
+            let (r#type, version) = (service_type(&of.r#type)?, from_one(of.version)?);
+            return Ok(Asked::Catalog(catalog::entry_key(r#type, version)));
+        }
         Entry::Binding(service) => (
             catalog::STORE_KEY,
             binding::key(from_one(service)?).to_vec(),
@@ -225,14 +244,6 @@ fn aura_key(entry: Option<Entry>) -> Result<(&'static str, Vec<u8>), &'static st
             market::escrow_key(&of.owner, from_one(of.dseq)?).map_err(wrong)?,
         ),
         Entry::Resource(id) => (resource::STORE_KEY, resource::key(from_one(id)?).to_vec()),
-        Entry::CatalogLatest(r#type) => (
-            catalog::STORE_KEY,
-            catalog::latest_key(service_type(&r#type)?),
-        ),
-        Entry::CatalogEntry(of) => (
-            catalog::STORE_KEY,
-            catalog::entry_key(service_type(&of.r#type)?, from_one(of.version)?),
-        ),
         Entry::Provider(provider) => (
             market::PROVIDER_STORE,
             market::provider_key(&provider).map_err(wrong)?,
@@ -258,7 +269,8 @@ fn aura_key(entry: Option<Entry>) -> Result<(&'static str, Vec<u8>), &'static st
             market::group_key(&of.owner, from_one(of.dseq)?, of.gseq).map_err(wrong)?,
         ),
         Entry::Group(_) => return Err("a number is from 1"),
-    })
+    };
+    Ok(Asked::Entry(store, key))
 }
 
 /// Pełna nazwa typu usługi w katalogu.

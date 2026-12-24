@@ -24,7 +24,7 @@ use crate::ledger::{
     AURA_CATALOG_MESSAGE_LIMIT, AURA_CONTENT_MESSAGE_LIMIT, AURA_MESSAGE_LIMIT,
     MIRRORBOARDS_MESSAGE_LIMIT,
 };
-use crate::local::relay::RELAY_READS;
+use crate::local::relay::{CATALOG_READS, RELAY_READS};
 use crate::reads::READS_AT_ONCE;
 use crate::{MAX_BODY_BYTES, SERVICE_STREAM_WINDOW};
 
@@ -58,14 +58,17 @@ const _: () = assert!(READS_AT_ONCE * READ <= 4 << 20);
 /// wartość i dowód, który niesie ją drugi raz. Liczba dotyczy odpowiedzi uczciwego węzła.
 pub const CATALOG_READ: usize = 3 * AURA_CATALOG_MESSAGE_LIMIT;
 
-/// Odczyty `Relay` w locie u strażnika wspólnej usługi ([`crate::local::relay`]): każdy z
-/// [`RELAY_READS`] trzyma odpowiedź węzła i jej kopię w odpowiedzi dla programu obok. Każda
+/// Odczyty `Relay` w locie u strażnika wspólnej usługi ([`crate::local::relay`]): [`RELAY_READS`]
+/// zwykłych, z których każdy trzyma odpowiedź węzła i jej kopię, i [`CATALOG_READS`] katalogu
+/// ([`CATALOG_READ`]). Miejsce wraca, gdy odczyt się kończy, więc odpowiedzi od tej chwili, jeszcze
+/// przed zakodowaniem, aż program obok je odbierze, w tym rachunku nie ma. Każda
 /// odpowiedź ma granicę sprawdzaną przed dekodowaniem (`mirrorboards_chain_sdk::wire`): najwyżej
 /// sto wpisów strony i `proof::MAX_DEPTH` operacji dowodu. Największa jest strona wiązań:
 /// bufor do [`AURA_CONTENT_MESSAGE_LIMIT`], widok stu wpisów (bez kopii wiązań) i sto numerów.
 /// Wpis z dowodem to bufor do [`AURA_MESSAGE_LIMIT`] (u Mirrorboards
 /// [`MIRRORBOARDS_MESSAGE_LIMIT`]), wpis z niego i odpowiedź, razem mniej niż dwie strony wiązań.
-pub const RELAY: usize = RELAY_READS * 2 * AURA_CONTENT_MESSAGE_LIMIT;
+pub const RELAY: usize =
+    RELAY_READS * 2 * AURA_CONTENT_MESSAGE_LIMIT + CATALOG_READS * CATALOG_READ;
 
 const _: () = assert!(
     3 * AURA_MESSAGE_LIMIT <= 2 * AURA_CONTENT_MESSAGE_LIMIT
@@ -339,12 +342,12 @@ mod tests {
         }
     }
 
-    /// Strażnik wspólnej usługi liczy osiem odczytów `Relay` po dwie strony wiązań ponad to, co
-    /// liczy strażnik komórki, i nadal mieści sumę w 85% limitu.
+    /// Strażnik wspólnej usługi liczy osiem odczytów `Relay` po dwie strony wiązań i jeden odczyt
+    /// katalogu ponad to, co liczy strażnik komórki, i nadal mieści sumę w 85% limitu.
     #[test]
     fn the_shared_guard_holds_its_relay_reads_within_its_limit() {
-        assert_eq!(RELAY, 2_560 * 1024);
-        for (mebibytes, connections, of_a_cell) in [(72, 18, 20), (128, 47, 49), (256, 113, 115)] {
+        assert_eq!(RELAY, (2_560 + 1_584) * 1024);
+        for (mebibytes, connections, of_a_cell) in [(72, 17, 20), (128, 46, 49), (256, 112, 115)] {
             let limit = mebibytes << 20;
             let plan = Plan::shared(limit, CALLS).unwrap();
             let sum = FIXED + RELAY + CALLS * CALL + plan.connections * UNIT;

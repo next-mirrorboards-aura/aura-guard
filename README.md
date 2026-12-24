@@ -691,9 +691,10 @@ w komórce, `AURA_SHARED_MEMORY` we wspólnej usłudze. Brak wartości, mniej ni
 i 72 MiB we wspólnej usłudze (odmowa nazywa tę wartość) albo więcej wywołań w locie, niż ta
 pamięć uniesie, to odmowa startu. Skrót konfiguracji limitu nie obejmuje: żadne sprawdzenie od
 niego nie zależy. Tabela niżej to strażnik komórki. Strażnik wspólnej usługi liczy ponad to
-2,5 MiB na osiem odczytów `Relay` (każdy do dwóch stron wiązań; SDK liczy rekordy odpowiedzi
-przed dekodowaniem), więc potrzebuje co najmniej 72 MiB i ma o dwa połączenia mniej niż
-w tabeli.
+4 MiB na odczyty `Relay` w locie: osiem zwykłych (każdy do dwóch stron wiązań; SDK liczy rekordy
+odpowiedzi przed dekodowaniem) i jeden katalogu (do trzech odpowiedzi po 528 KiB). Potrzebuje więc
+co najmniej 72 MiB i ma o trzy połączenia mniej niż w tabeli. Odpowiedzi `Relay` i `Ledger` od końca
+odczytu, jeszcze przed zakodowaniem, aż program obok je odbierze, w tym rachunku nie ma.
 
 | Pamięć | Ciała 1 MiB naraz | Ciała 1 MiB naraz jednej tożsamości | Połączenia | Zapamiętane wywołania |
 |---|---|---|---|---|
@@ -729,8 +730,9 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
   nagłówek aury, któremu ufa lekki klient strażnika, z chain-id obu łańcuchów (chain-id Mirrorboards
   i punkt instalacji z koperty), wpisy aury i Mirrorboards z zamkniętej listy z dowodem od węzła,
   którego strażnik nie sprawdza, i strony numerów usług z wiązaniem. Odczyty `Relay` mają osiem
-  własnych miejsc, więc nie zabierają ich pytaniom `Ledger` ani wywołaniom z sieci. `Relay` ma tylko
-  strażnik wspólnej usługi: gniazdo łącznika komórki (`local::serve`) go nie zna.
+  własnych miejsc i dziewiąte tylko na katalog, więc nie zabierają ich pytaniom `Ledger` ani
+  wywołaniom z sieci. `Relay` ma tylko strażnik wspólnej usługi: gniazdo łącznika komórki
+  (`local::serve`) go nie zna.
 - Gniazdo przyjmuje najwyżej 16 połączeń naraz, wspólnie dla `Ledger` i `Relay`. Program, który zajmie
   wszystkie, np. długimi odczytami `Relay`, dostaje dalej odpowiedzi `Ledger` na swoich połączeniach,
   a nowe połączenie czeka, aż któreś się zwolni. Do gniazda wchodzi tylko ten sam użytkownik, więc to
