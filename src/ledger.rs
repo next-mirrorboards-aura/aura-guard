@@ -2262,7 +2262,7 @@ impl Aura for AuraNode {
 
     async fn bindings(&self, after: &[u8]) -> Result<Bindings, LedgerError> {
         self.contents.bindings(after).await.map_err(|failure| {
-            if matches!(failure, ChainError::Unreadable(_)) {
+            if matches!(failure, ChainError::Unreadable(_) | ChainError::Bound(_)) {
                 tracing::warn!(%failure, "the aura node gave a page of bindings no one can read");
             }
             error(format!("aura: {failure}"))

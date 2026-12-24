@@ -43,11 +43,10 @@ const USED_PERCENT: usize = 85;
 const FIXED: usize = 22 << 20;
 
 /// Odczyty `Relay` w locie u strażnika wspólnej usługi ([`crate::local::relay`]): każdy z
-/// [`RELAY_READS`] trzyma odpowiedź węzła i jej kopię w odpowiedzi dla programu obok. Rachunek nie
-/// zależy od treści odpowiedzi: SDK liczy jej rekordy przed dekodowaniem
-/// (`mirrorboards_chain_sdk::wire`), więc dekodowanie tworzy najwyżej sto wpisów strony i
-/// `proof::MAX_DEPTH` operacji dowodu, ile by węzeł nie przysłał. Największa jest strona wiązań:
-/// bufor do [`AURA_CONTENT_MESSAGE_LIMIT`], widoki stu wpisów (bez kopii wiązań) i sto numerów.
+/// [`RELAY_READS`] trzyma odpowiedź węzła i jej kopię w odpowiedzi dla programu obok. Każda
+/// odpowiedź ma granicę sprawdzaną przed dekodowaniem (`mirrorboards_chain_sdk::wire`): najwyżej
+/// sto wpisów strony i `proof::MAX_DEPTH` operacji dowodu. Największa jest strona wiązań:
+/// bufor do [`AURA_CONTENT_MESSAGE_LIMIT`], widok stu wpisów (bez kopii wiązań) i sto numerów.
 /// Wpis z dowodem to bufor do [`AURA_MESSAGE_LIMIT`] (u Mirrorboards
 /// [`MIRRORBOARDS_MESSAGE_LIMIT`]), wpis z niego i odpowiedź, razem mniej niż dwie strony wiązań.
 pub const RELAY: usize = RELAY_READS * 2 * AURA_CONTENT_MESSAGE_LIMIT;
