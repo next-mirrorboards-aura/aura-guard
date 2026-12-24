@@ -351,6 +351,8 @@ pub(crate) async fn enter<L: Ledger>(
             let view = ask(settings, line, ledger.view()).await?;
             let expires = view.expires();
             if !expires.is(&pending.root_expires) {
+                // Podpis przeszedł już przed ciałem, więc odczyty tego korzenia mogą zostać w pamięci.
+                view.signed();
                 caller::still(settings, line, &view, &pending.judged.credential).await?;
                 pending.root_expires = expires;
             }

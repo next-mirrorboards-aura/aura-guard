@@ -116,6 +116,9 @@ pub struct FakeChain {
     wrong_numbers: AtomicBool,
     wrong_names: AtomicBool,
     queries: AtomicUsize,
+    /// Odczyty o tożsamościach, które zostały w pamięci bieżącego korzenia; `None`, gdy każde pytanie idzie do
+    /// węzła.
+    kept: Mutex<Option<HashSet<Read>>>,
     /// Co się dzieje zaraz po następnym widoku.
     after_view: Mutex<Option<AfterView>>,
     /// Każda odpowiedź przychodzi z nowym korzeniem.
@@ -376,6 +379,17 @@ impl FakeChain {
         *self.after_view.lock().unwrap() = Some(Box::new(then));
     }
 
+    /// Od teraz odczyty dzwoniących, których podpis przeszedł, zostają w pamięci korzenia, jak w ledgerze.
+    pub fn keep_reads(&self) {
+        *self.kept.lock().unwrap() = Some(HashSet::new());
+    }
+
+    fn keep(&self, reads: impl IntoIterator<Item = Read>) {
+        if let Some(kept) = &mut *self.kept.lock().unwrap() {
+            kept.extend(reads);
+        }
+    }
+
     /// Od teraz przed każdą odpowiedzią węzła przychodzi nowy korzeń.
     pub fn root_with_every_answer(&self) {
         self.restless.store(true, Ordering::SeqCst);
@@ -426,6 +440,9 @@ impl FakeChain {
     }
 
     fn publish(&self) {
+        if let Some(kept) = &mut *self.kept.lock().unwrap() {
+            kept.clear();
+        }
         self.published.send_replace(Some(self.snapshot()));
     }
 
@@ -543,12 +560,33 @@ pub struct SharedChain(pub Arc<FakeChain>);
 
 /// Widok atrapy: bramka i koniec życia migawki, na której powstał, jak w ledgerze. Tożsamości, odwołania
 /// i miejsca czyta z atrapy, więc widzi je takie, jakie są w chwili pytania.
+/// Odczyt widoku: o co pytał i o którą tożsamość.
+type Read = (&'static str, u64);
+
 type AfterView = Box<dyn FnOnce(&FakeChain) + Send>;
 
 pub struct FakeView {
     chain: Arc<FakeChain>,
     expires: Expiry,
     gate: Arc<Gate>,
+    /// Odczyty sprzed podpisu dzwoniącego; `None`, gdy przeszedł.
+    unsigned: Mutex<Option<Vec<Read>>>,
+}
+
+impl FakeView {
+    /// Odpowiedź na odczyt `read`; jak w ledgerze zostaje w pamięci korzenia, gdy podpis przeszedł.
+    async fn read<T>(&self, read: Read, value: T) -> Result<T, LedgerError> {
+        let kept = |kept: &Option<HashSet<Read>>| kept.as_ref().is_some_and(|k| k.contains(&read));
+        if kept(&self.chain.kept.lock().unwrap()) {
+            return Ok(value);
+        }
+        let value = self.chain.answer_of(read.1, value).await?;
+        match &mut *self.unsigned.lock().unwrap() {
+            Some(unsigned) => unsigned.push(read),
+            None => self.chain.keep([read]),
+        }
+        Ok(value)
+    }
 }
 
 impl Ledger for SharedChain {
@@ -570,6 +608,7 @@ impl Ledger for SharedChain {
             chain: Arc::clone(&self.0),
             expires: published.expires,
             gate: published.gate,
+            unsigned: Mutex::new(Some(Vec::new())),
         })
     }
 
@@ -588,6 +627,11 @@ impl Ledger for SharedChain {
 }
 
 impl View for FakeView {
+    fn signed(&self) {
+        let read = self.unsigned.lock().unwrap().take();
+        self.chain.keep(read.into_iter().flatten());
+    }
+
     async fn identity_by_number(&self, number: u64) -> Result<Option<Identity>, LedgerError> {
         let found = self
             .chain
@@ -603,7 +647,7 @@ impl View for FakeView {
                 }
                 identity
             });
-        self.chain.answer_of(number, found).await
+        self.read(("identity", number), found).await
     }
 
     async fn identity(&self, name: &str) -> Result<Option<Identity>, LedgerError> {
@@ -639,7 +683,7 @@ impl View for FakeView {
         if self.chain.unknown_keys.lock().unwrap().contains(&identity) {
             return self.chain.answer(revocation).await;
         }
-        self.chain.answer_of(identity, revocation).await
+        self.read(("revocation", identity), revocation).await
     }
 
     async fn serving(

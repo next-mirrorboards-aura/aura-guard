@@ -642,6 +642,25 @@ async fn a_delegation_ends_at_its_last_moment_also_after_the_body() {
     }
 }
 
+/// Odczyty drugiego sprawdzenia zostają w pamięci korzenia: drugie wywołanie tej samej tożsamości, którego
+/// ciało dochodzi po tym samym nowym korzeniu, nie pyta węzła od nowa.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_second_check_reads_a_caller_once_per_root() {
+    let world = World::new(settings()).await;
+    let first = world.begun(&delegation(), PERSON).await;
+    let second = world.begun(&delegation(), PERSON).await;
+    world.chain.keep_reads();
+    world.chain.state(11);
+    let before = world.chain.queries();
+    passed(&first.finish().await);
+    let after_first = world.chain.queries();
+    assert!(after_first > before);
+    passed(&second.finish().await);
+    assert_eq!(world.chain.queries(), after_first);
+    assert_eq!(world.bodies(), 2);
+    world.end().await;
+}
+
 /// Ciało niezgodne z podpisem odpada przed drugim sprawdzeniem klucza: po nowym korzeniu nie kosztuje ani
 /// jednego pytania.
 #[tokio::test(flavor = "multi_thread")]
