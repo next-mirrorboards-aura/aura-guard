@@ -558,13 +558,14 @@ impl FakeChain {
 #[derive(Clone)]
 pub struct SharedChain(pub Arc<FakeChain>);
 
-/// Widok atrapy: bramka i koniec życia migawki, na której powstał, jak w ledgerze. Tożsamości, odwołania
-/// i miejsca czyta z atrapy, więc widzi je takie, jakie są w chwili pytania.
 /// Odczyt widoku: o co pytał i o którą tożsamość.
 type Read = (&'static str, u64);
 
+/// Co atrapa robi zaraz po następnym widoku.
 type AfterView = Box<dyn FnOnce(&FakeChain) + Send>;
 
+/// Widok atrapy: bramka i koniec życia migawki, na której powstał, jak w ledgerze. Tożsamości, odwołania
+/// i miejsca czyta z atrapy, więc widzi je takie, jakie są w chwili pytania.
 pub struct FakeView {
     chain: Arc<FakeChain>,
     expires: Expiry,

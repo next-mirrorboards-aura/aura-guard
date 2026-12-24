@@ -695,3 +695,25 @@ async fn without_a_new_root_a_late_body_costs_no_question() {
     }
     world.end().await;
 }
+
+/// Wywołanie odrzucone po wpisie do rejestru odpowiedzi nie zostaje w nim: nowy korzeń nie kosztuje
+/// pytania o jego klucz.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_refused_after_its_entry_leaves_the_registry() {
+    let world = World::new(settings()).await;
+    let headers = signed(BODY);
+    let (go, may_go) = oneshot::channel();
+    let before = world.chain.queries();
+    let late = world.call(headers.clone(), gated_body(BODY, may_go));
+    world.asked(before + PERSON).await;
+    // Te same nagłówki przechodzą, zanim dojdzie ciało pierwszego wywołania.
+    passed(&say_raw(&world.guard, BODY, &headers).await);
+    go.send(()).unwrap();
+    refused(&late.await.unwrap(), "unauthenticated", "nonce_used");
+
+    let before = world.chain.queries();
+    world.chain.state(11);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.chain.queries(), before);
+    world.end().await;
+}
