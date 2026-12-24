@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use buffa_types::google::protobuf::Timestamp;
 use http::HeaderMap;
-use korea::caller::{Caller, Delegation};
+use korea::caller::Caller;
 use mirrorboards_chain_sdk::at::At;
 use mirrorboards_chain_sdk::call::{
     self, CallError, DELEGATION_HEADER, INSTANCE_LENGTH, SIGNATURE_HEADER, VerifiedCall,
@@ -205,17 +205,18 @@ pub(crate) async fn before_body<L: Ledger>(
         .map_err(delegation_refusal)?;
     in_window(&call, millis(at))?;
     // Reguły rodzaju: dopiero tu usługa kosztuje pytania aury, po podpisie, który znał jej klucz.
-    // Delegacja usługi nie ma końca okresu (AF-Q320).
-    let (credential, delegation_ends) = match authorized {
+    let credential = match authorized {
         UnrevokedDelegation::Client(client) => {
             let credential = Credential {
                 identity: issuer.number,
                 identity_key: issuer.key.clone(),
                 key: client.key().to_vec(),
-                kind: Kind::Client,
+                kind: Kind::Client {
+                    ends: instant(client.not_after()),
+                },
             };
             caller::admits(settings, line, &view, &issuer, &credential.kind).await?;
-            (credential, Some(instant(client.not_after())))
+            credential
         }
         UnrevokedDelegation::Service(unbound) => {
             let kind = Kind::Service {
@@ -233,13 +234,12 @@ pub(crate) async fn before_body<L: Ledger>(
                     place.as_ref().and_then(caller::Place::at),
                 )
                 .map_err(delegation_refusal)?;
-            let credential = Credential {
+            Credential {
                 identity: issuer.number,
                 identity_key: issuer.key.clone(),
                 key: service.key().to_vec(),
                 kind,
-            };
-            (credential, None)
+            }
         }
     };
 
@@ -302,16 +302,12 @@ pub(crate) async fn before_body<L: Ledger>(
     )
     .map_err(|denied| Refusal::new(Reason::PolicyDenied, denied.to_string()))?;
     view.admitted(issuer.number, &credential.key);
-    let delegation = match delegation_ends {
-        Some(_) => Delegation::Client,
-        None => Delegation::Service,
-    };
+    let delegation = credential.kind.told();
     let judged = Judged {
         epoch: gate.epoch(),
         service: service.number,
         owner: issuer.owner,
         credential: Arc::new(credential),
-        delegation_ends,
         path: path.to_owned(),
         instance: run.instance,
         binding_sequence: run.sequence,

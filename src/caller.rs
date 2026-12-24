@@ -13,6 +13,7 @@ use std::future::Future;
 use aura_chain_sdk::guard::Reason;
 use aura_chain_sdk::serving::Idle;
 use futures::FutureExt as _;
+use korea::caller::Delegation;
 use mirrorboards_chain_sdk::at::At;
 use mirrorboards_chain_sdk::delegation::{DelegationError, Revocation};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
@@ -41,7 +42,10 @@ pub(crate) struct Credential {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
     /// Klucz urządzenia.
-    Client,
+    Client {
+        /// Koniec okresu delegacji w nanosekundach od epoki.
+        ends: i128,
+    },
     /// Klucz działającej usługi.
     Service {
         /// Aura z delegacji.
@@ -55,8 +59,25 @@ impl Kind {
     /// Rodzaj dzwoniącego dla polityki.
     pub(crate) fn policy(&self) -> aura_policy::Kind {
         match self {
-            Self::Client => aura_policy::Kind::Client,
+            Self::Client { .. } => aura_policy::Kind::Client,
             Self::Service { .. } => aura_policy::Kind::Service,
+        }
+    }
+
+    /// Rodzaj delegacji, który widzi usługa: ten z podpisanej delegacji.
+    pub(crate) fn told(&self) -> Delegation {
+        match self {
+            Self::Client { .. } => Delegation::Client,
+            Self::Service { .. } => Delegation::Service,
+        }
+    }
+
+    /// Czy w chwili `now` (nanosekundy od epoki) delegacja jest po końcu swojego okresu. Delegacja usługi
+    /// okresu nie ma (AF-Q320).
+    pub(crate) fn ended(&self, now: i128) -> bool {
+        match self {
+            Self::Client { ends } => now >= *ends,
+            Self::Service { .. } => false,
         }
     }
 }
@@ -123,13 +144,13 @@ pub(crate) async fn admits<V: View>(
     kind: &Kind,
 ) -> Result<Option<Place>, Refusal> {
     let (installation, at) = match kind {
-        Kind::Client if identity.service.is_set() => {
+        Kind::Client { .. } if identity.service.is_set() => {
             return Err(Refusal::new(
                 Reason::ClientOfAService,
                 "the identity of a service calls only with the key of the running service",
             ));
         }
-        Kind::Client => return Ok(None),
+        Kind::Client { .. } => return Ok(None),
         Kind::Service { installation, at } => (installation, at),
     };
     if *installation != settings.installation {

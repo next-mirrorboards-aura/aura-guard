@@ -16,6 +16,10 @@ use connectrpc::{ErrorCode, Protocol};
 use futures::StreamExt as _;
 use http::HeaderMap;
 use mirrorboards_chain_sdk::call;
+use mirrorboards_chain_sdk::delegation;
+use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
+    DelegationContent, DelegationKind,
+};
 use std::time::Duration;
 use xboards_echo_api::{EchoClient, SayRequest, WatchRequest};
 
@@ -3428,6 +3432,64 @@ async fn a_running_service_calls_another_one() {
     ] {
         assert!(seen.lines().any(|seen| seen == line), "{line} in {seen}");
     }
+    guarding.stop().await;
+    service.stop().await;
+}
+
+/// Usługa dowiaduje się rodzaju z podpisanej delegacji, a okres do niego pasuje: klucz urządzenia go ma,
+/// klucz usługi nie. Delegacja z okresem drugiego rodzaju to odmowa i usługa niczego nie dostaje.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_kind_of_a_delegation_is_the_one_it_was_signed_with() {
+    use DelegationKind::{DELEGATION_KIND_CLIENT as CLIENT, DELEGATION_KIND_SERVICE as SERVICE};
+
+    let chain = FakeChain::new();
+    chain.place(4, Ok(runs_on(CALLER_LEASE, 3)));
+    let service = headers_service().await;
+    let guarding = guard(settings(), chain, service.uri()).await;
+    let now = now().seconds;
+    let answer = async |kind: DelegationKind, period: bool| {
+        let (identity, key) = if kind == CLIENT {
+            (1, MANIA)
+        } else {
+            (4, CALLER)
+        };
+        let mut content = DelegationContent {
+            chain_id: CHAIN_ID.to_owned(),
+            identity,
+            kind: kind.into(),
+            key: public(&DEVICE),
+            ..Default::default()
+        };
+        if kind == SERVICE {
+            content.installation = INSTALLATION.to_owned();
+            content.lease = CALLER_LEASE.to_owned();
+        }
+        if period {
+            content.not_before = at(now - 60).into();
+            content.not_after = at(now + 3600).into();
+        }
+        let delegation = delegation::sign(&content, &key).unwrap();
+        say_raw(&guarding, BODY, &signed_with(&delegation, BODY)).await
+    };
+    for (kind, period, said) in [
+        (CLIENT, true, "aura-caller-delegation: CLIENT"),
+        (SERVICE, false, "aura-caller-delegation: SERVICE"),
+    ] {
+        let answer = answer(kind, period).await;
+        assert_eq!(answer.status, http::StatusCode::OK);
+        let seen = String::from_utf8(answer.body.to_vec()).unwrap();
+        assert!(seen.lines().any(|seen| seen == said), "{said} in {seen}");
+    }
+    for (kind, period, why) in [
+        (CLIENT, false, "the validity window is missing or empty"),
+        (SERVICE, true, "the delegation has fields of another kind"),
+    ] {
+        let answer = answer(kind, period).await;
+        refused(&answer, "unauthenticated", "delegation_invalid");
+        let (_, message) = answer.connect_error();
+        assert!(message.contains(why), "{message}");
+    }
+
     guarding.stop().await;
     service.stop().await;
 }

@@ -62,8 +62,6 @@ pub(crate) struct Judged {
     pub owner: u64,
     /// Klucz dzwoniącego z tym, od czego zależy jego ważność.
     pub credential: Arc<Credential>,
-    /// Koniec okresu delegacji w nanosekundach od epoki; delegacja usługi go nie ma.
-    pub delegation_ends: Option<i128>,
     /// Ścieżka żądania, ta sama, którą strażnik przekazuje usłudze.
     pub path: String,
     /// Instancja strażnika, dla której sprawdzono podpis wywołania (FW-321).
@@ -79,7 +77,7 @@ impl Judged {
     /// Czy w chwili `now` (nanosekundy od epoki) trwa okres delegacji, prawostronnie otwarty:
     /// `[not_before, not_after)`. Na łańcuchu nic się wtedy nie zmienia, więc pilnuje tego zegar.
     pub(crate) fn delegated_at(&self, now: i128) -> Result<(), Refusal> {
-        if self.delegation_ends.is_some_and(|ends| now >= ends) {
+        if self.credential.kind.ended(now) {
             return Err(Refusal::new(
                 Reason::DelegationExpired,
                 "the delegation has ended since the call began",
@@ -767,9 +765,8 @@ pub(crate) mod tests {
                 identity: number,
                 identity_key: vec![2; 33],
                 key: vec![3; 33],
-                kind: crate::caller::Kind::Client,
+                kind: crate::caller::Kind::Client { ends: i128::MAX },
             }),
-            delegation_ends: None,
             path: "/xboards.echo.v1.Echo/Say".to_owned(),
             instance: [0; 16],
             binding_sequence: 1,
