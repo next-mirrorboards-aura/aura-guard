@@ -1528,6 +1528,9 @@ pub enum NotLocated {
     /// W tej aurze nie ma takiej usługi.
     #[error("no such service in this aura")]
     Unknown,
+    /// Wpis usługi jest zapieczętowany: strażnik nie wie, w której instalacji ona działa.
+    #[error("the entry of the service is sealed, and a guard reads only public entries")]
+    Sealed,
     /// Usługi nic nie obsługuje pod adresem, na który strażnik może wskazać.
     #[error("nothing serves the service: {0}")]
     NotServing(String),
@@ -1604,7 +1607,8 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             .and_then(|service| service.entry.as_ref())
         {
             Some(Entry::Public(public)) if public.installation == self.installation => public,
-            Some(Entry::Public(_) | Entry::Sealed(_)) | None => return Err(NotLocated::Unknown),
+            Some(Entry::Sealed(_)) => return Err(NotLocated::Sealed),
+            Some(Entry::Public(_)) | None => return Err(NotLocated::Unknown),
         };
         let not_serving = |why: &str| NotLocated::NotServing(why.to_owned());
         let number = identity.number;

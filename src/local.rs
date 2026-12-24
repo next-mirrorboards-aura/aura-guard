@@ -184,7 +184,7 @@ impl<A: Aura, M: Mirrorboards> proto::Ledger for Answers<A, M> {
             .map_err(|why| match why {
                 NotLocated::Ledger(error) => unavailable(error),
                 NotLocated::Unknown => ConnectError::not_found(why.to_string()),
-                NotLocated::NotServing(_) | NotLocated::Unbound => {
+                NotLocated::Sealed | NotLocated::NotServing(_) | NotLocated::Unbound => {
                     ConnectError::failed_precondition(why.to_string())
                 }
             })?;

@@ -45,6 +45,7 @@ use aura_guard::state::StateDir;
 use aura_guard::trust::{Header, Latest};
 use aura_policy::pinned::Unready;
 use buffa::Message as _;
+use connectrpc::ErrorCode;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use mirrorboards_chain_sdk::delegation::Revocation;
 use mirrorboards_chain_sdk::identity::{REVOCATIONS_PREFIX, identity_key, name_key, numbers_key};
@@ -2570,17 +2571,23 @@ async fn a_shared_service_is_located_by_its_number_and_its_name() {
         located.place,
         placed_at(ADDRESS).at.placed().unwrap().place.to_string()
     );
-    // Brak, wpis zapieczętowany i usługa innej instalacji mówią to samo.
+    // Brak i usługa innej instalacji mówią to samo; zapieczętowany wpis ma własną odmowę.
     for sought in [
         Sought::Name(ABSENT.to_owned()),
         Sought::Number(10),
-        Sought::Name(SEALED.to_owned()),
         Sought::Number(9),
         Sought::Name(FAR.to_owned()),
     ] {
         assert_eq!(
             s.ledger.locate(&sought).await,
             Err(NotLocated::Unknown),
+            "{sought:?}"
+        );
+    }
+    for sought in [Sought::Name(SEALED.to_owned()), Sought::Number(8)] {
+        assert_eq!(
+            s.ledger.locate(&sought).await,
+            Err(NotLocated::Sealed),
             "{sought:?}"
         );
     }
@@ -2665,7 +2672,7 @@ async fn a_question_over_the_socket_ends_at_its_deadline() {
         .await
         .expect("the guard answers at its deadline")
         .unwrap_err();
-    assert_eq!(error.code, connectrpc::ErrorCode::Unavailable);
+    assert_eq!(error.code, ErrorCode::Unavailable);
 }
 
 /// Te same odczyty przez gniazdo: każde życie zasobu ma na drucie swoją wartość, a zgodę na
@@ -2743,6 +2750,19 @@ async fn the_socket_says_the_life_of_every_resource_and_the_place_of_a_service()
         located.place,
         placed_at(ADDRESS).at.placed().unwrap().place.to_string()
     );
+
+    // Usługa, której nie ma, i usługa, której wpisu strażnik nie czyta, mają na drucie różne kody.
+    for (name, code) in [
+        (ABSENT, ErrorCode::NotFound),
+        (SEALED, ErrorCode::FailedPrecondition),
+    ] {
+        let request = LocateRequest {
+            service: Some(Asked::Name(name.to_owned())),
+            ..Default::default()
+        };
+        let error = client.locate(request).await.unwrap_err();
+        assert_eq!(error.code, code, "{name}: {error}");
+    }
 }
 
 /// Usługa, na którą strażnik nie może wskazać: na najmie, bez ważnego wiązania albo pod adresem,
