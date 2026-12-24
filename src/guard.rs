@@ -21,6 +21,7 @@ use http::{Method, Request, Response, Uri, Version};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 
+use crate::body;
 use crate::check::{self, Run};
 use crate::clock::Clock;
 use crate::ledger::Ledger;
@@ -45,9 +46,6 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Ciało odpowiedzi strażnika: odmowa albo strumień od usługi.
 pub type GuardBody = UnsyncBoxBody<Bytes, BoxError>;
-
-/// Ciało bez `Content-Length` rośnie w przydziale o tyle bajtów.
-const BODY_STEP: usize = 64 * 1024;
 
 /// Przedrostek nagłówków Aury: od dzwoniącego żaden nie przechodzi (FW-184).
 const AURA_PREFIX: &str = "aura-";
@@ -368,7 +366,7 @@ impl<L: Ledger> Inner<L> {
             lifecycle_body(&parts.headers)?;
         }
 
-        let pending = check::before_body(
+        let mut pending = check::before_body(
             &self.settings,
             &self.clock,
             run,
@@ -392,13 +390,19 @@ impl<L: Ledger> Inner<L> {
 
         // Bajty ciała przed ciałem (przegląd K8, B1): wszystkie, które zapowiada `Content-Length`,
         // a bez niego po trochu, w miarę jak przychodzą. Wracają, gdy usługa weźmie ciało.
-        let (body, reserved) = tokio::time::timeout(
+        let (body, reserved) = body::receive(
+            body,
+            content_length(&parts.headers),
+            pending.identity(),
+            &self.bodies,
             self.settings.body_timeout,
-            self.body(body, content_length(&parts.headers), pending.identity()),
         )
-        .await
-        .map_err(|_| Refusal::new(Reason::BodyTooSlow, "the body did not arrive in time"))??;
+        .await?;
         whole_messages(response::family(&parts.headers), &body)?;
+
+        // Klucz na korzeniu, który przyszedł w trakcie ciała. Stąd do wpisu w rejestrze strażnik na nic
+        // nie czeka: następny korzeń może trafić tylko między te kroki, a nie w czas oczekiwania.
+        check::once_more(&mut pending, &self.settings, &self.ledger, &self.held).await?;
 
         let identity = pending.caller().to_owned();
         let (judged, proven) = (pending.judged().clone(), pending.proven().clone());
@@ -510,69 +514,6 @@ impl<L: Ledger> Inner<L> {
         };
         let body = Held::new(body, ticket, ending, slot);
         Ok(Response::from_parts(parts, Paced::new(body).boxed_unsync()))
-    }
-
-    /// Całe ciało `body` tożsamości `identity` w jednym buforze, z udziałem w przydziale bajtów, który
-    /// je liczy. `length` to `Content-Length`: tyle bajtów strażnik bierze od razu i najwyżej tyle
-    /// przyjmuje. Bez niego bierze po [`BODY_STEP`], najwyżej [`MAX_BODY_BYTES`].
-    async fn body<B>(
-        &self,
-        body: B,
-        length: Option<usize>,
-        identity: u64,
-    ) -> Result<(Bytes, Share), Refusal>
-    where
-        B: http_body::Body<Data = Bytes>,
-    {
-        let too_large = || {
-            Refusal::new(
-                Reason::BodyTooLarge,
-                format!("the body has more than {MAX_BODY_BYTES} bytes"),
-            )
-        };
-        let exhausted = |error| {
-            Refusal::new(
-                Reason::BodiesExhausted,
-                match error {
-                    QuotaError::Identity => "this identity has too many body bytes in flight",
-                    QuotaError::Total => "this guard has too many body bytes in flight",
-                },
-            )
-        };
-        if length.is_some_and(|length| length > MAX_BODY_BYTES) {
-            return Err(too_large());
-        }
-        let limit = length.unwrap_or(MAX_BODY_BYTES);
-        let mut share = self
-            .bodies
-            .take(identity, length.unwrap_or(BODY_STEP))
-            .map_err(exhausted)?;
-        let mut whole = Vec::with_capacity(share.amount());
-        let mut body = std::pin::pin!(body);
-        while let Some(frame) = body.frame().await {
-            let frame = frame
-                .map_err(|_| Refusal::new(Reason::BodyUnreadable, "the body could not be read"))?;
-            let Ok(data) = frame.into_data() else {
-                continue;
-            };
-            if data.len() > limit - whole.len() {
-                return Err(match length {
-                    Some(_) => Refusal::new(
-                        Reason::BodyTooLarge,
-                        "the body is longer than its Content-Length",
-                    ),
-                    None => too_large(),
-                });
-            }
-            while whole.len() + data.len() > share.amount() {
-                share
-                    .grow(BODY_STEP.min(limit - share.amount()))
-                    .map_err(exhausted)?;
-                whole.reserve_exact(share.amount() - whole.len());
-            }
-            whole.extend_from_slice(&data);
-        }
-        Ok((Bytes::from(whole), share))
     }
 }
 

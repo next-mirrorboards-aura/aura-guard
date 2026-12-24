@@ -158,13 +158,14 @@ pub(crate) async fn admits<V: View>(
 }
 
 /// Czy klucz `credential` dalej może dzwonić na stanie widoku `view`: wszystko, co przy wejściu
-/// wywołania zależało od łańcuchów. Odmowa [`Reason::ChainUnavailable`] znaczy, że nie wiadomo.
+/// wywołania zależało od łańcuchów. Pytania idą kolejką `line`. Odmowa [`Reason::ChainUnavailable`]
+/// znaczy, że nie wiadomo.
 pub(crate) async fn still<V: View>(
     settings: &Settings,
+    line: Line<'_>,
     view: &V,
     credential: &Credential,
 ) -> Result<(), Refusal> {
-    let line = Line::Guard;
     let identity = issuer(settings, line, view, credential.identity).await?;
     if identity.key != credential.identity_key {
         return Err(Refusal::new(

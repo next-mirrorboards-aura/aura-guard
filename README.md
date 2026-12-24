@@ -468,11 +468,19 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    ([Pamięć](#pamięć)); bez miejsca
    `bodies_exhausted`, więc jedna tożsamość z wolnymi ciałami nie blokuje innych. Bajty wracają,
    gdy usługa weźmie ciało, a nie dopiero z jej odpowiedzią. Ciało ma najwyżej zarezerwowane
-   bajty i dochodzi w czasie `AURA_GUARD_BODY_TIMEOUT`, w buforze;
+   bajty i dochodzi do bufora w terminie, który rośnie z tym, co przyszło: trzecia część
+   `AURA_GUARD_BODY_TIMEOUT` od razu, a reszta w miarę, jak przychodzą bajty, cała przy największym
+   ciele. Przy domyślnych `30s` cisza od początku trwa najwyżej 10 s, a ciało z `Content-Length`,
+   które płynie co najmniej 36 KB/s, zdąży; ciału bez niego może w trakcie zabraknąć przydziału, a strażnik,
+   który się zamyka, czeka na ciała najwyżej 10 s;
    strumienie od klienta i dwukierunkowe nie przechodzą. Ciało to całe wiadomości po najwyżej
    1 MiB (FW-294): każda koperta, a bez kopert (Connect bez strumienia) całe ciało. Ciało, które
    kończy się w kopercie, to `body_unreadable`. Jego SHA-256 musi się zgadzać z podpisem, a okno
-   podpisu i okres delegacji nie mogą się skończyć, zanim ciało dojdzie.
+   podpisu i okres delegacji nie mogą się skończyć, zanim ciało dojdzie. Gdy w trakcie ciała przyszedł
+   nowszy korzeń z aury, strażnik sprawdza na nim jeszcze raz klucz dzwoniącego: odwołanie, klucz
+   tożsamości i miejsce dzwoniącej usługi (krok 5); zmianę bramki ocenia rejestr. Na te sprawdzenia jest
+   razem jeden `AURA_GUARD_CHAIN_TIMEOUT`, a gdy łańcuch nie odpowie, odmową jest
+   `chain_unavailable`. Bez nowego korzenia nie ma ani jednego pytania więcej.
 9. Pamięć nonce (`src/nonces.rs`): jeden podpis przechodzi najwyżej raz. Wpis to numer tożsamości, czas podpisu
    i nonce. Miejsc jest stała liczba ([Pamięć](#pamięć)); gdy ich brakuje, strażnik zapomina najstarszy podpis
    tej tożsamości, która ma ich najwięcej, więc kto dzwoni dużo, skraca okno sobie. Zapomniany
@@ -644,7 +652,7 @@ poprawka: jedna wartość ma jeden skrót konfiguracji. Test
 | `AURA_GUARD_CHAIN_TIMEOUT` | limit czasu jednego pytania łańcucha; domyślnie `5s` |
 | `AURA_GUARD_ROOT_REFRESH` | odstęp pobrań korzenia z aury w tle i odświeżeń lekkiego klienta; domyślnie `3s` |
 | `AURA_GUARD_LIGHT_TIMEOUT` | termin jednej aktualizacji lekkiego klienta z bisekcją; domyślnie `30s` |
-| `AURA_GUARD_BODY_TIMEOUT` | limit czasu całego ciała żądania; domyślnie `10s` |
+| `AURA_GUARD_BODY_TIMEOUT` | limit czasu największego ciała żądania; cisza od początku trwa najwyżej trzecią część, a mniejsze ciało ma odpowiednio mniej (krok 8), więc `10s` daje ciszy 3,3 s; wartość bliska 60 s, czyli okna podpisu, nic nie daje; domyślnie `30s` |
 | `AURA_GUARD_STREAM_TIMEOUT` | limit czasu na otwarcie strumienia: Connect, gRPC i gRPC-Web (nagłówki odpowiedzi usługi); domyślnie `10s` |
 | `AURA_GUARD_UNARY_TIMEOUT` | limit czasu na odpowiedź usługi na wywołanie Connect bez strumienia, czyli całą akcję; domyślnie `5m` |
 | `AURA_GUARD_MAX_CALLS` | limit wywołań w locie strażnika, od 1 do `MOST_CALLS` z SDK (8191), nie większy niż pozwala pamięć strażnika ([Pamięć](#pamięć)) ani niż `KOREA_SERVER_MAX_STREAMS` usługi; domyślnie `DEFAULT_MAX_CALLS` z SDK (128) |
@@ -684,7 +692,7 @@ zależy.
 | 256 MiB | 43 | 10 | 115 | 44 160 |
 
 Połączenia do strażnika otwiera brama, z każdego swojego wątku osobno, więc bywa ich więcej niż miejsc.
-Nowe dostaje miejsce najdłużej bezczynnego, a gdy wszystkie mają wywołania w toku, czeka do 5 sekund, aż
+Nowe dostaje miejsce najdłużej bezczynnego, a gdy wszystkie mają wywołania w toku, czeka do 7 sekund, aż
 któreś je skończy. Na jednym połączeniu mieści się 16 wywołań (`CALLS_PER_CONNECTION` w SDK); brama musi znać tę liczbę
 z góry, bo wywołania ponad nią na świeżym połączeniu przepadają, zanim strażnik ją ogłosi.
 

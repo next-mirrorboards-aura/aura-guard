@@ -210,8 +210,9 @@ pub struct GuardEnvelope {
     /// przyjętym bloku.
     #[field(default = "30s")]
     pub light_timeout: NonZeroDuration,
-    /// Najdłuższy czas na całe ciało żądania.
-    #[field(default = "10s")]
+    /// Najdłuższy czas na największe ciało żądania; cisza od początku trwa najwyżej trzecią część
+    /// ([`Settings::body_timeout`](crate::Settings::body_timeout)).
+    #[field(default = "30s")]
     pub body_timeout: NonZeroDuration,
     /// Najdłuższy czas na otwarcie strumienia: Connect, gRPC i gRPC-Web (nagłówki odpowiedzi
     /// usługi).
@@ -521,6 +522,16 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("AURA_GUARD_AURA_RPC"), "{error}");
         assert_eq!(envelope().aura_rpc, "127.0.0.1:26757".parse().unwrap());
+    }
+
+    /// Czas bez zmiennej w kopercie jest ten sam, co domyślny czas strażnika.
+    #[test]
+    fn the_times_without_a_variable_are_the_defaults_of_the_guard() {
+        let envelope = envelope();
+        assert_eq!(envelope.chain_timeout.get(), crate::CHAIN_TIMEOUT);
+        assert_eq!(envelope.body_timeout.get(), crate::BODY_TIMEOUT);
+        assert_eq!(envelope.stream_timeout.get(), crate::STREAM_TIMEOUT);
+        assert_eq!(envelope.unary_timeout.get(), crate::UNARY_TIMEOUT);
     }
 
     /// Katalog stanu z zapadką jest wymagany (KP3): bez niego strażnik nie wstaje.

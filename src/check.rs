@@ -2,7 +2,8 @@
 //! podpisu i nonce bez łańcucha, wiązanie usługi z tym strażnikiem w migawce (FW-316, K18.6),
 //! potem delegacja z łańcucha Mirrorboards, zaraz po niej podpis wywołania kluczem z niej,
 //! odwołanie, usługa strażnika na łańcuchu i bramka jej polityki, wszystko z jednego widoku
-//! ([`crate::ledger::View`]), czyli z jednej migawki. [`after_body`]: skrót
+//! ([`crate::ledger::View`]), czyli z jednej migawki. [`once_more`]: klucz dzwoniącego jeszcze raz,
+//! gdy w trakcie ciała przyszła nowsza migawka. [`after_body`]: skrót
 //! ciała, okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce. Zegar to zegar
 //! strażnika ([`crate::clock`]); czas wywołania, jego okno i pamięć nonce liczą się w
 //! milisekundach, jak czas podpisu (FW-311).
@@ -40,7 +41,7 @@ pub(crate) struct Pending {
     caller: Caller,
     identity: u64,
     call: VerifiedCall,
-    /// Koniec życia korzenia, na którym sprawdzono dzwoniącego (nanosekundy od epoki).
+    /// Koniec życia korzenia, na którym ostatnio sprawdzono dzwoniącego.
     root_expires: Expiry,
     /// Fakty oceny bramki, do ponownej oceny odpowiedzi.
     judged: Judged,
@@ -337,6 +338,39 @@ pub(crate) async fn before_body<L: Ledger>(
         root_expires: view.expires(),
         judged,
     })
+}
+
+/// Klucz dzwoniącego na bieżącym korzeniu, gdy to nie ten, na którym strażnik sprawdził go ostatnio
+/// ([`caller::still`]): ciało trwa dłużej niż odstęp korzeni, a odwołany w tym czasie klucz nie może
+/// wejść. Nowszy korzeń, który przyjdzie w trakcie pytań, sprawdza jeszcze raz. Bez nowego korzenia nie ma
+/// ani jednego pytania. Całość ma jeden [`Settings::chain_timeout`]; gdy łańcuch nie odpowie, wywołanie
+/// odpada, bo nie wiadomo, czy klucz jest jeszcze dobry.
+pub(crate) async fn once_more<L: Ledger>(
+    pending: &mut Pending,
+    settings: &Settings,
+    ledger: &L,
+    held: &Held,
+) -> Result<(), Refusal> {
+    let line = Line::Caller(&held.waiting, pending.identity);
+    let checks = async {
+        loop {
+            let view = ask(settings, line, ledger.view()).await?;
+            let expires = view.expires();
+            if expires.is(&pending.root_expires) {
+                return Ok(());
+            }
+            caller::still(settings, line, &view, &pending.judged.credential).await?;
+            pending.root_expires = expires;
+        }
+    };
+    tokio::time::timeout(settings.chain_timeout, checks)
+        .await
+        .unwrap_or_else(|_| {
+            Err(chain_refusal(LedgerError(format!(
+                "the key of the caller was not checked again within {:?}",
+                settings.chain_timeout
+            ))))
+        })
 }
 
 /// Kończy sprawdzenie ciałem `body`: skrót z podpisu, a potem na jednym zegarze, odczytanym

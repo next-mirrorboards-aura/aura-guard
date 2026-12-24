@@ -143,6 +143,7 @@ mod tests {
         let sources = [
             include_str!("at.rs"),
             include_str!("bin/aura-guard-shared.rs"),
+            include_str!("body.rs"),
             include_str!("caller.rs"),
             include_str!("check.rs"),
             include_str!("clock.rs"),

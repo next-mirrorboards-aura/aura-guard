@@ -34,6 +34,9 @@ use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::{
 use tokio::sync::oneshot;
 
 pub const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Najdłuższe czekanie na odpowiedź strażnika: mieści najdłuższe ciało ze sprawdzeniami.
+const ANSWER: Duration = Duration::from_secs(60);
 pub const CHAIN_ID: &str = "mirrorboards-test";
 pub const INSTALLATION: &str = "aura-test";
 pub const ECHO: &str = "xboards.echo.v1.Echo";
@@ -104,6 +107,8 @@ pub struct FakeChain {
     revoked: Mutex<HashSet<(u64, Vec<u8>)>>,
     down: AtomicBool,
     silent: AtomicBool,
+    /// Tyle trwa odpowiedź węzła.
+    slow: Mutex<Duration>,
     /// Tożsamości, o których widok wie bez pytania węzła: odpowiada od razu, także gdy łańcuch milczy.
     known: Mutex<HashSet<u64>>,
     /// Tożsamości z pamięci widoku, których odwołań w niej nie ma.
@@ -442,6 +447,11 @@ impl FakeChain {
         self.silent.store(false, Ordering::SeqCst);
     }
 
+    /// Węzeł odpowiada na każde pytanie po `after`.
+    pub fn answer_after(&self, after: Duration) {
+        *self.slow.lock().unwrap() = after;
+    }
+
     /// Widok ma tożsamość `identity` i jej odwołania w pamięci.
     pub fn know(&self, identity: u64) {
         self.known.lock().unwrap().insert(identity);
@@ -481,6 +491,10 @@ impl FakeChain {
         // Jak ledger: pierwsze odpytanie niczego nie wysyła (`View`).
         tokio::task::yield_now().await;
         self.queries.fetch_add(1, Ordering::SeqCst);
+        let slow = *self.slow.lock().unwrap();
+        if !slow.is_zero() {
+            tokio::time::sleep(slow).await;
+        }
         while self.silent.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -492,20 +506,34 @@ impl FakeChain {
     }
 }
 
-/// Łańcuch strażnika w teście: wspólna atrapa. Widok to ta sama atrapa: stan atrapy nie ma
-/// wysokości.
+/// Łańcuch strażnika w teście: wspólna atrapa.
 #[derive(Clone)]
 pub struct SharedChain(pub Arc<FakeChain>);
 
-impl Ledger for SharedChain {
-    type View = Self;
+/// Widok atrapy: bramka i koniec życia migawki, na której powstał, jak w ledgerze. Tożsamości, odwołania
+/// i miejsca czyta z atrapy, więc widzi je takie, jakie są w chwili pytania.
+pub struct FakeView {
+    chain: Arc<FakeChain>,
+    expires: Expiry,
+    gate: Arc<Gate>,
+}
 
-    async fn view(&self) -> Result<Self, LedgerError> {
+impl Ledger for SharedChain {
+    type View = FakeView;
+
+    async fn view(&self) -> Result<FakeView, LedgerError> {
         let (state, floor) = (self.0.state_height(), self.0.floor.height());
         if state < floor {
             return Err(LedgerError(Stale::Below { state, floor }.to_string()));
         }
-        Ok(self.clone())
+        let published = self.0.published.borrow().clone();
+        let published = published
+            .ok_or_else(|| LedgerError("the state of the test aura has no root".to_owned()))?;
+        Ok(FakeView {
+            chain: Arc::clone(&self.0),
+            expires: published.expires,
+            gate: published.gate,
+        })
     }
 
     fn standing(&self) -> Result<Standing, LedgerError> {
@@ -522,10 +550,10 @@ impl Ledger for SharedChain {
     }
 }
 
-impl View for SharedChain {
+impl View for FakeView {
     async fn identity_by_number(&self, number: u64) -> Result<Option<Identity>, LedgerError> {
         let found = self
-            .0
+            .chain
             .identities
             .lock()
             .unwrap()
@@ -533,22 +561,22 @@ impl View for SharedChain {
             .find(|i| i.number == number)
             .cloned()
             .map(|mut identity| {
-                if self.0.wrong_numbers.load(Ordering::SeqCst) {
+                if self.chain.wrong_numbers.load(Ordering::SeqCst) {
                     identity.number += 100;
                 }
                 identity
             });
-        self.0.answer_of(number, found).await
+        self.chain.answer_of(number, found).await
     }
 
     async fn identity(&self, name: &str) -> Result<Option<Identity>, LedgerError> {
-        let asked = if self.0.wrong_names.load(Ordering::SeqCst) {
+        let asked = if self.chain.wrong_names.load(Ordering::SeqCst) {
             "zosia/echo"
         } else {
             name
         };
         let found = self
-            .0
+            .chain
             .identities
             .lock()
             .unwrap()
@@ -556,12 +584,12 @@ impl View for SharedChain {
             .find(|i| i.name == asked)
             .cloned();
         let number = found.as_ref().map_or(0, |identity| identity.number);
-        self.0.answer_of(number, found).await
+        self.chain.answer_of(number, found).await
     }
 
     async fn revocation(&self, identity: u64, key: &[u8]) -> Result<Revocation, LedgerError> {
         let revoked = self
-            .0
+            .chain
             .revoked
             .lock()
             .unwrap()
@@ -571,10 +599,10 @@ impl View for SharedChain {
         } else {
             Revocation::NotRevoked
         };
-        if self.0.unknown_keys.lock().unwrap().contains(&identity) {
-            return self.0.answer(revocation).await;
+        if self.chain.unknown_keys.lock().unwrap().contains(&identity) {
+            return self.chain.answer(revocation).await;
         }
-        self.0.answer_of(identity, revocation).await
+        self.chain.answer_of(identity, revocation).await
     }
 
     async fn serving(
@@ -583,23 +611,25 @@ impl View for SharedChain {
         key: &[u8],
     ) -> Result<Result<Serving, Idle>, LedgerError> {
         let known = self
-            .0
+            .chain
             .identities
             .lock()
             .unwrap()
             .iter()
             .any(|i| i.number == service && i.key == key);
         assert!(known, "the guard asks with the key of the identity");
-        let place = self.0.places.lock().unwrap().get(&service).cloned();
-        self.0.answer(place.unwrap_or(Err(Idle::NeverBound))).await
+        let place = self.chain.places.lock().unwrap().get(&service).cloned();
+        self.chain
+            .answer(place.unwrap_or(Err(Idle::NeverBound)))
+            .await
     }
 
     fn expires(&self) -> Expiry {
-        self.0.expiry()
+        self.expires.clone()
     }
 
     fn gate(&self) -> Arc<Gate> {
-        self.0.current_gate()
+        Arc::clone(&self.gate)
     }
 }
 
@@ -1490,7 +1520,7 @@ where
             HeaderValue::from_str(value).unwrap(),
         );
     }
-    let response = tokio::time::timeout(PATIENCE, transport.send(request))
+    let response = tokio::time::timeout(ANSWER, transport.send(request))
         .await
         .expect("the guard answers in time")
         .expect("the guard answers");
@@ -1545,9 +1575,51 @@ pub fn late_body(body: &'static [u8], delay: Duration) -> ClientBody {
     BodyExt::boxed(http_body_util::StreamBody::new(chunks))
 }
 
+/// Ciało `body` w `parts` równych częściach, po jednej co `each`, pierwsza od razu.
+pub fn paced_body(body: &'static [u8], parts: usize, each: Duration) -> ClientBody {
+    let part = body.len().div_ceil(parts);
+    let chunks = futures::stream::iter(body.chunks(part).enumerate()).then(move |(index, data)| {
+        let wait = if index == 0 { Duration::ZERO } else { each };
+        async move {
+            tokio::time::sleep(wait).await;
+            Ok::<_, connectrpc::ConnectError>(http_body::Frame::data(Bytes::from_static(data)))
+        }
+    });
+    BodyExt::boxed(http_body_util::StreamBody::new(chunks))
+}
+
 /// Adres, z którym połączenie kończy się błędem od razu: port 0 na 127.0.0.1. Nikt na nim nie
 /// słucha ani go nie zwiąże (związanie portu 0 daje inny port), więc nie trzeba go trzymać; jądro
 /// odmawia od razu (Linux: connection refused, macOS: can't assign requested address).
 pub fn refusing_address() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+/// Odmowa Connect: kod i powód na początku komunikatu.
+pub fn refused(answer: &Answer, code: &str, reason: &str) {
+    let (got_code, message) = answer.connect_error();
+    assert_eq!(got_code, code, "{message}");
+    assert!(
+        message.starts_with(&format!("{reason}: ")),
+        "want {reason}, got {message}"
+    );
+}
+
+pub fn zosia_delegation() -> Vec<u8> {
+    let now = now().seconds;
+    delegation_of(5, &ZOSIA, now - 60, now + 3600)
+}
+
+/// Nagłówki z jawnym `Content-Length`.
+pub fn with_length(
+    mut headers: Vec<(&'static str, String)>,
+    length: usize,
+) -> Vec<(&'static str, String)> {
+    headers.push(("content-length", length.to_string()));
+    headers
+}
+
+/// Delegacja usługi 4 z jej najmu.
+pub fn calling() -> Vec<u8> {
+    service_delegation(4, &CALLER, INSTALLATION, CALLER_LEASE)
 }

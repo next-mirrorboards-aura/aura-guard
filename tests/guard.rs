@@ -35,16 +35,6 @@ fn say(text: &str) -> SayRequest {
     }
 }
 
-/// Odmowa Connect: kod i powód na początku komunikatu.
-fn refused(answer: &Answer, code: &str, reason: &str) {
-    let (got_code, message) = answer.connect_error();
-    assert_eq!(got_code, code, "{message}");
-    assert!(
-        message.starts_with(&format!("{reason}: ")),
-        "want {reason}, got {message}"
-    );
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_call_passes_over_every_protocol_and_echo_sees_the_caller() {
     let (_chain, echo, guard) = pair().await;
@@ -2085,24 +2075,10 @@ async fn waits_for_its_body(chain: &FakeChain, before: usize) {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 }
 
-fn zosia_delegation() -> Vec<u8> {
-    let now = now().seconds;
-    delegation_of(5, &ZOSIA, now - 60, now + 3600)
-}
-
 /// `body` w kopercie strumienia bez flag.
 fn enveloped(body: &[u8]) -> Vec<u8> {
     let length = u32::try_from(body.len()).unwrap().to_be_bytes();
     [&[0][..], &length, body].concat()
-}
-
-/// Nagłówki z jawnym `Content-Length`.
-fn with_length(
-    mut headers: Vec<(&'static str, String)>,
-    length: usize,
-) -> Vec<(&'static str, String)> {
-    headers.push(("content-length", length.to_string()));
-    headers
 }
 
 /// Bajty ciał w locie (przegląd K8, B1): ciało zajmuje swój `Content-Length`; każda tożsamość ma przydział mniejszy niż limit strażnika, więc jedna nie
@@ -3429,11 +3405,6 @@ async fn a_caller_in_a_namespace_comes_with_its_own_number() {
 
     guarding.stop().await;
     service.stop().await;
-}
-
-/// Delegacja usługi 4 z jej najmu.
-fn calling() -> Vec<u8> {
-    service_delegation(4, &CALLER, INSTALLATION, CALLER_LEASE)
 }
 
 /// Działająca usługa woła drugą i ta widzi, że dzwoni usługa; klucza nikt nie musi odnawiać.

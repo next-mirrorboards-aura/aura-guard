@@ -27,9 +27,10 @@
 //!    w małej puli dla obcych, po podpisie w przydziale tożsamości; bez miejsca odmowa od razu;
 //! 7. miejsce wywołania w locie ([`quota`]): przydział tożsamości i limit strażnika;
 //! 8. ciało w jednym buforze: bajty z `Content-Length`, a bez niego po 64 KiB, w przydziale
-//!    bajtów ciał tożsamości i w limicie strażnika ([`quota`]); najwyżej tyle bajtów w czasie
-//!    [`Settings::body_timeout`], jego skrót z podpisu, potem znów okno wywołania i okres
-//!    delegacji. Bajty wracają, gdy usługa weźmie ciało;
+//!    bajtów ciał tożsamości i w limicie strażnika ([`quota`]); najwyżej tyle bajtów w terminie, który
+//!    rośnie z tym, co przyszło ([`Settings::body_timeout`]). Gdy w tym czasie przyszedł nowszy
+//!    korzeń, klucz dzwoniącego jeszcze raz na nim. Potem skrót ciała z podpisu i znów okno wywołania
+//!    i okres delegacji. Bajty wracają, gdy usługa weźmie ciało;
 //! 9. pamięć nonce ([`nonces`]), na tym samym odczycie zegara co ostatnie okna;
 //! 10. przekazanie, z odpowiedzią usługi (nagłówkami) w [`Settings::stream_timeout`] dla strumienia
 //!     (Connect, gRPC, gRPC-Web) albo w [`Settings::unary_timeout`] dla wywołania Connect bez
@@ -62,6 +63,7 @@
 use std::time::Duration;
 
 pub mod at;
+mod body;
 mod caller;
 mod check;
 pub mod clock;
@@ -102,8 +104,9 @@ pub const MAX_BODY_BYTES: usize = MAX_MESSAGE_BYTES + ENVELOPE;
 /// Domyślny najdłuższy czas na jedno pytanie łańcucha Mirrorboards.
 pub const CHAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Domyślny najdłuższy czas na całe ciało żądania.
-pub const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Domyślny najdłuższy czas na największe ciało żądania ([`Settings::body_timeout`]). Razem ze sprawdzeniami
+/// przed ciałem i po nim mieści się w oknie podpisu (60 s).
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Domyślny najdłuższy czas na otwarcie strumienia (Connect, gRPC, gRPC-Web): nagłówki odpowiedzi
 /// usługi, po których strumień trwa dowolnie. Usługa wysyła je od razu, więc dłuższa cisza to
@@ -153,7 +156,8 @@ pub struct Settings {
     pub here: Here,
     /// Najdłuższy czas na jedno pytanie łańcucha.
     pub chain_timeout: Duration,
-    /// Najdłuższy czas na całe ciało żądania.
+    /// Najdłuższy czas na największe ciało żądania ([`MAX_BODY_BYTES`]). Cisza od początku trwa najwyżej
+    /// trzecią część, a każdy przyjęty bajt dodaje swoją część reszty, więc krótsze ciało ma mniej.
     pub body_timeout: Duration,
     /// Najdłuższy czas na otwarcie strumienia: Connect, gRPC, gRPC-Web (nagłówki odpowiedzi
     /// usługi).

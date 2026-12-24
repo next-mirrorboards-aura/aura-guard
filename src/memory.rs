@@ -14,7 +14,7 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use aura_chain_sdk::cell::guard_envelope::CALLS_PER_CONNECTION;
-use korea::server::Limits;
+use korea::server::{HANDOVER, Limits};
 
 use crate::{MAX_BODY_BYTES, SERVICE_STREAM_WINDOW};
 
@@ -121,8 +121,11 @@ const PREFACE: Duration = Duration::from_secs(5);
 
 /// Najdłuższe czekanie połączenia ponad [`Plan::connections`] na miejsce. Brama otwiera je z każdego
 /// swojego wątku, więc bywa ich więcej, niż wynikałoby z liczby wywołań; miejsce oddaje wtedy
-/// najdłużej bezczynne albo to, które pierwsze skończy wywołania.
-const WAIT: Duration = Duration::from_secs(5);
+/// najdłużej bezczynne albo to, które pierwsze skończy wywołania. Dłuższe niż [`HANDOVER`], więc klient,
+/// który nie kończy zamykania, nie zabiera czekającemu miejsca.
+const WAIT: Duration = Duration::from_secs(7);
+
+const _: () = assert!(WAIT.as_millis() > HANDOVER.as_millis());
 
 /// Czas bez wywołań, po którym połączenie się kończy; dłuższy niż bezczynność połączeń bramy.
 const IDLE: Duration = Duration::from_secs(120);

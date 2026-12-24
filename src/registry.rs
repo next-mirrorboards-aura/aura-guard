@@ -45,6 +45,7 @@ use aura_chain_sdk::guard::{CATALOG_VERSION_HEADER, Reason};
 
 use crate::refusal::Refusal;
 use crate::stage::Stage;
+use crate::waiting::Line;
 
 /// Najdłuższa przerwa między ocenami bez zmiany migawki: koniec życia mija też na zegarze
 /// strażnika, a skoku zegara nie zapowiada żadne zdarzenie.
@@ -467,7 +468,7 @@ impl Registry {
         });
         futures::stream::iter(open)
             .for_each_concurrent(CREDENTIALS_AT_ONCE, async |(credential, answers)| {
-                match caller::still(settings, &view, &credential).await {
+                match caller::still(settings, Line::Guard, &view, &credential).await {
                     Ok(()) => {
                         for answer in answers {
                             answer.prove(expires.clone());
