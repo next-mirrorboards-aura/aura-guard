@@ -237,7 +237,9 @@ Bramka obowiązuje też odpowiedzi, które już płyną (FW-262). Każde przekaz
 w rejestrze z faktami oceny (usługa, dzwoniący, ścieżka) i epoką bramki, na której przeszło.
 Wpis powstaje przed przekazaniem usłudze, pod tą samą blokadą co ponowna ocena: wywołanie
 ocenione na innej epoce niż bieżąca (bramka zmieniła się w trakcie ciała) rejestr ocenia od razu,
-a takie, które już nie przechodzi, nie dochodzi do usługi. Rejestr ocenia wszystkie wpisy od nowa
+a takie, które już nie przechodzi, nie dochodzi do usługi. Pod tą samą blokadą porównuje migawkę, na
+której strażnik sprawdził klucz dzwoniącego, z bieżącą: na innej klucz jest sprawdzany jeszcze raz,
+zanim wywołanie wejdzie. Rejestr ocenia wszystkie wpisy od nowa
 przy każdej nowej epoce, przy stanie bez korzenia i w chwili końca życia migawki (zegar
 monotoniczny, a co sekundę także zegar strażnika). Odpowiedź, która już nie przechodzi, dostaje
 werdykt: `policy_denied` albo `policy_unavailable`, a bez żywej migawki `chain_unavailable`, jak
@@ -487,8 +489,8 @@ Od sprawdzeń najtańszych; ciało strażnik czyta dopiero, gdy wszystko poza ni
    podpis, z braku miejsca albo po końcu okna, zostawia próg czasu: podpis nie późniejszy niż próg
    to `call_overtaken` z czasem strażnika w nagłówku `aura-guard-time`. Taka odmowa nie mówi, czy to
    wywołanie już się wykonało. Próg sprawdza też krok 5, zaraz po podpisie, a rozstrzyga zapis,
-   który odczytuje zegar z pamięcią na wyłączność. Zapisane jest też wywołanie, które odmówi dopiero polityka
-   zmieniona w czasie jego ciała. Restart zapomina wszystko; powtórkę zatrzymuje wtedy instancja strażnika
+   który odczytuje zegar z pamięcią na wyłączność. Zapis przychodzi po wpisie do rejestru odpowiedzi, więc
+   wywołanie, którego nie wpuści polityka zmieniona w czasie jego ciała, nie zużywa nonce. Restart zapomina wszystko; powtórkę zatrzymuje wtedy instancja strażnika
    w podpisie. Gdy zegar strażnika ucieknie w przód i wróci, próg z tego czasu zostaje: tożsamości bez wpisów
    dostają `call_overtaken`, dopóki zegar go nie minie. Restart strażnika zdejmuje próg bezpiecznie.
 10. Przekazanie przez h2c, z odpowiedzią usługi (nagłówkami) w limicie czasu. Strumień (Connect

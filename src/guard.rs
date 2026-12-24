@@ -400,12 +400,20 @@ impl<L: Ledger> Inner<L> {
         .await?;
         whole_messages(response::family(&parts.headers), &body)?;
 
-        // Klucz na korzeniu, który przyszedł w trakcie ciała. Stąd do wpisu w rejestrze strażnik na nic
-        // nie czeka: następny korzeń może trafić tylko między te kroki, a nie w czas oczekiwania.
-        check::once_more(&mut pending, &self.settings, &self.ledger, &self.held).await?;
+        // Wpis przed przekazaniem, z kluczem dzwoniącego na bieżącym korzeniu: zmiana bramki od oceny
+        // wywołania (w trakcie ciała) albo w trakcie czekania na nagłówki usługi kończy wywołanie odmową
+        // (FW-262). Każda odmowa stąd do końca oddaje wpis.
+        let ticket = check::enter(
+            &mut pending,
+            &self.settings,
+            &self.ledger,
+            &self.held,
+            &self.registry,
+        )
+        .await?;
 
         let identity = pending.caller().to_owned();
-        let (judged, proven) = (pending.judged().clone(), pending.proven().clone());
+        let streaming = pending.judged().streaming;
         let caller = check::after_body(pending, &body, &self.settings, &self.clock, &self.held)?;
 
         let mut headers = parts.headers;
@@ -428,7 +436,7 @@ impl<L: Ledger> Inner<L> {
             .path_and_query(path.as_str())
             .build()
             .expect("the path of a request makes a URI");
-        let timeout = if judged.streaming {
+        let timeout = if streaming {
             self.settings.stream_timeout
         } else {
             self.settings.unary_timeout
@@ -446,9 +454,6 @@ impl<L: Ledger> Inner<L> {
                 "the service behind the guard did not answer",
             )
         };
-        // Wpis przed przekazaniem: zmiana bramki od oceny wywołania (w trakcie ciała) albo
-        // w trakcie czekania na nagłówki usługi kończy wywołanie odmową (FW-262).
-        let ticket = self.registry.enter(judged, proven)?;
         let response = tokio::select! {
             biased;
             refusal = ticket.open().closed() => {

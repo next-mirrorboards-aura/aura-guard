@@ -116,6 +116,10 @@ pub struct FakeChain {
     wrong_numbers: AtomicBool,
     wrong_names: AtomicBool,
     queries: AtomicUsize,
+    /// Co się dzieje zaraz po następnym widoku.
+    after_view: Mutex<Option<AfterView>>,
+    /// Każda odpowiedź przychodzi z nowym korzeniem.
+    restless: AtomicBool,
     root_expires: Mutex<Option<i128>>,
     standing: Mutex<Option<Standing>>,
     gate: Mutex<Option<GateState>>,
@@ -367,6 +371,16 @@ impl FakeChain {
         });
     }
 
+    /// Robi `then` zaraz po tym, jak strażnik weźmie następny widok: widok jest jeszcze sprzed zmiany.
+    pub fn after_view(&self, then: impl FnOnce(&Self) + Send + 'static) {
+        *self.after_view.lock().unwrap() = Some(Box::new(then));
+    }
+
+    /// Od teraz przed każdą odpowiedzią węzła przychodzi nowy korzeń.
+    pub fn root_with_every_answer(&self) {
+        self.restless.store(true, Ordering::SeqCst);
+    }
+
     /// Próg stanu aury, który podnosi życie strażnika.
     pub fn floor(&self) -> Floor {
         self.floor.clone()
@@ -512,6 +526,9 @@ impl FakeChain {
         while self.silent.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        if self.restless.load(Ordering::SeqCst) {
+            self.publish();
+        }
         if self.down.load(Ordering::SeqCst) {
             Err(LedgerError("the test chain is down".to_owned()))
         } else {
@@ -526,6 +543,8 @@ pub struct SharedChain(pub Arc<FakeChain>);
 
 /// Widok atrapy: bramka i koniec życia migawki, na której powstał, jak w ledgerze. Tożsamości, odwołania
 /// i miejsca czyta z atrapy, więc widzi je takie, jakie są w chwili pytania.
+type AfterView = Box<dyn FnOnce(&FakeChain) + Send>;
+
 pub struct FakeView {
     chain: Arc<FakeChain>,
     expires: Expiry,
@@ -543,6 +562,10 @@ impl Ledger for SharedChain {
         let published = self.0.published.borrow().clone();
         let published = published
             .ok_or_else(|| LedgerError("the state of the test aura has no root".to_owned()))?;
+        let after = self.0.after_view.lock().unwrap().take();
+        if let Some(after) = after {
+            after(&self.0);
+        }
         Ok(FakeView {
             chain: Arc::clone(&self.0),
             expires: published.expires,

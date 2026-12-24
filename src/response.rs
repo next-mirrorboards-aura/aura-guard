@@ -912,9 +912,7 @@ mod tests {
     fn open(ending: Result<Family, &'static str>) -> Answer {
         let (published, receiver) = watch::channel(published(1, ready(ALLOW_ANYONE), LONG));
         let registry = Registry::new(receiver, crate::registry::tests::serving(), 1);
-        let ticket = registry
-            .enter(judged(1, 7, 5), crate::registry::tests::live())
-            .unwrap();
+        let ticket = crate::registry::tests::enter(&registry, judged(1, 7, 5)).unwrap();
         let (service, body) = Channel::<Bytes, BoxError>::new(16);
         let slot = Quota::new(1, 1).take(7, 1).unwrap();
         Answer {
@@ -1320,9 +1318,7 @@ mod tests {
         let quota = Quota::new(2, 2);
         let whole = Held::new(
             Empty::new().map_err(Into::into).boxed_unsync(),
-            registry
-                .enter(judged(1, 7, 5), crate::registry::tests::live())
-                .unwrap(),
+            crate::registry::tests::enter(&registry, judged(1, 7, 5)).unwrap(),
             Ok(Family::Grpc),
             quota.take(7, 1).unwrap(),
         );
@@ -1365,9 +1361,7 @@ mod tests {
         let (mut service, body) = Channel::<Bytes, BoxError>::new(16);
         let mut held = Held::new(
             body.boxed_unsync(),
-            registry
-                .enter(judged(1, 7, 5), crate::registry::tests::live())
-                .unwrap(),
+            crate::registry::tests::enter(&registry, judged(1, 7, 5)).unwrap(),
             Ok(Family::Connect),
             quota.take(7, 1).unwrap(),
         );
@@ -1445,9 +1439,7 @@ mod tests {
                 frames: [frame.freeze()].into(),
             }
             .boxed_unsync(),
-            registry
-                .enter(judged(1, 7, 5), crate::registry::tests::live())
-                .unwrap(),
+            crate::registry::tests::enter(&registry, judged(1, 7, 5)).unwrap(),
             Ok(Family::Connect),
             quota.take(7, 1).unwrap(),
         );
@@ -1483,9 +1475,7 @@ mod tests {
                 frames: [Bytes::from_static(&[0, 0, 0, 0, 3]), rest.freeze()].into(),
             }
             .boxed_unsync(),
-            registry
-                .enter(judged(1, 7, 5), crate::registry::tests::live())
-                .unwrap(),
+            crate::registry::tests::enter(&registry, judged(1, 7, 5)).unwrap(),
             Ok(Family::Connect),
             quota.take(7, 1).unwrap(),
         );

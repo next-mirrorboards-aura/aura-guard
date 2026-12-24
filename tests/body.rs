@@ -429,6 +429,85 @@ async fn a_key_revoked_during_the_second_check_stops_the_call() {
     world.end().await;
 }
 
+/// Odwołanie w korzeniu, który przyszedł już po tym, jak strażnik wziął bieżący do wpisu, też zatrzymuje
+/// wywołanie: wpis porównuje korzenie jeszcze raz. Rejestr i tu nic o nowym korzeniu nie wie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_revoked_right_before_the_entry_stops_the_call() {
+    let world = World::new(settings()).await;
+    let call = world.begun(&delegation(), PERSON).await;
+    world.chain.after_view(revoked_untold);
+    refused(
+        &call.finish().await,
+        "unauthenticated",
+        "delegation_revoked",
+    );
+    assert_eq!(world.bodies(), 0);
+    world.end().await;
+}
+
+/// To samo, gdy wywołanie nie ma ciała: na nic nie czeka, a korzeń przychodzi po widoku, który bierze do
+/// wpisu, drugim z kolei. Na jednym korzeniu to samo wywołanie przechodzi.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_revoked_right_before_the_entry_stops_a_call_without_a_body() {
+    let world = World::new(settings()).await;
+    passed(&say_raw(&world.guard, b"", &signed(b"")).await);
+    assert_eq!(world.bodies(), 1);
+
+    world
+        .chain
+        .after_view(|chain| chain.after_view(revoked_untold));
+    let answer = say_raw(&world.guard, b"", &signed(b"")).await;
+    refused(&answer, "unauthenticated", "delegation_revoked");
+    assert_eq!(world.bodies(), 1);
+    world.end().await;
+}
+
+/// Nowy korzeń z odwołanym kluczem urządzenia, o którym rejestr jeszcze nie wie.
+fn revoked_untold(chain: &FakeChain) {
+    chain.revoke(1, &public(&DEVICE));
+    chain.state_untold(11);
+}
+
+/// Korzenie, które przychodzą szybciej, niż strażnik zdąży sprawdzić klucz, nie trzymają wywołania dłużej
+/// niż jeden limit czasu.
+#[tokio::test(flavor = "multi_thread")]
+async fn roots_that_never_stop_coming_end_the_call_in_one_limit() {
+    let world = World::new(Settings {
+        chain_timeout: Duration::from_secs(1),
+        ..settings()
+    })
+    .await;
+    let call = world.begun(&delegation(), PERSON).await;
+    world.chain.root_with_every_answer();
+    world.chain.state(11);
+    let answer = tokio::time::timeout(PATIENCE, call.finish())
+        .await
+        .expect("the guard stops asking");
+    refused(&answer, "unavailable", "chain_unavailable");
+    assert_eq!(world.bodies(), 0);
+    world.end().await;
+}
+
+/// Wywołanie, którego nie wpuszcza zmieniona polityka, nie zużywa jednorazowego numeru: gdy polityka znów
+/// wpuszcza, to samo wywołanie przechodzi.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_refused_at_its_entry_does_not_use_its_nonce() {
+    let world = World::new(settings()).await;
+    let headers = signed(BODY);
+    let (go, may_go) = oneshot::channel();
+    let before = world.chain.queries();
+    let answer = world.call(headers.clone(), gated_body(BODY, may_go));
+    world.asked(before + PERSON).await;
+    world.chain.gate(ready(2, ALLOW_NAMESPACE_99));
+    go.send(()).unwrap();
+    refused(&answer.await.unwrap(), "permission_denied", "policy_denied");
+
+    world.chain.gate(ready(2, ALLOW_ANYONE));
+    passed(&say_raw(&world.guard, BODY, &headers).await);
+    assert_eq!(world.bodies(), 1);
+    world.end().await;
+}
+
 /// Korzeń, na którym zaczęło się wywołanie, kończy życie w trakcie ciała, a następny żyje: wywołanie
 /// przechodzi, bo klucz jest sprawdzony na następnym.
 #[tokio::test(flavor = "multi_thread")]

@@ -2,8 +2,8 @@
 //! podpisu i nonce bez łańcucha, wiązanie usługi z tym strażnikiem w migawce (FW-316, K18.6),
 //! potem delegacja z łańcucha Mirrorboards, zaraz po niej podpis wywołania kluczem z niej,
 //! odwołanie, usługa strażnika na łańcuchu i bramka jej polityki, wszystko z jednego widoku
-//! ([`crate::ledger::View`]), czyli z jednej migawki. [`once_more`]: klucz dzwoniącego jeszcze raz,
-//! gdy w trakcie ciała przyszła nowsza migawka. [`after_body`]: skrót
+//! ([`crate::ledger::View`]), czyli z jednej migawki. [`enter`]: wpis do rejestru odpowiedzi, z kluczem
+//! dzwoniącego sprawdzonym jeszcze raz, gdy w trakcie ciała przyszła nowsza migawka. [`after_body`]: skrót
 //! ciała, okno wywołania i okres delegacji na świeżym zegarze, pamięć nonce. Zegar to zegar
 //! strażnika ([`crate::clock`]); czas wywołania, jego okno i pamięć nonce liczą się w
 //! milisekundach, jak czas podpisu (FW-311).
@@ -32,7 +32,7 @@ use aura_chain_sdk::guard::{CATALOG_VERSION_HEADER, GUARD_TIME_HEADER, Reason};
 use aura_policy::pinned::{self, Unready};
 
 use crate::refusal::Refusal;
-use crate::registry::Judged;
+use crate::registry::{Judged, Registry, Ticket};
 use crate::response;
 use crate::waiting::{Line, Waiting};
 
@@ -61,11 +61,6 @@ impl Pending {
     /// Fakty, na których bramka przepuściła wywołanie.
     pub(crate) fn judged(&self) -> &Judged {
         &self.judged
-    }
-
-    /// Koniec życia migawki, na której sprawdzono dzwoniącego.
-    pub(crate) fn proven(&self) -> &Expiry {
-        &self.root_expires
     }
 }
 
@@ -336,30 +331,38 @@ pub(crate) async fn before_body<L: Ledger>(
     })
 }
 
-/// Klucz dzwoniącego na bieżącym korzeniu, gdy to nie ten, na którym strażnik sprawdził go ostatnio
+/// Wpisuje wywołanie do rejestru odpowiedzi `registry` z kluczem dzwoniącego sprawdzonym na bieżącym
+/// korzeniu. Gdy to nie ten, na którym strażnik sprawdził go ostatnio, sprawdza jeszcze raz
 /// ([`caller::still`]): ciało trwa dłużej niż odstęp korzeni, a odwołany w tym czasie klucz nie może
-/// wejść. Nowszy korzeń, który przyjdzie w trakcie pytań, sprawdza jeszcze raz. Bez nowego korzenia nie ma
-/// ani jednego pytania. Całość ma jeden [`Settings::chain_timeout`]; gdy łańcuch nie odpowie, wywołanie
-/// odpada, bo nie wiadomo, czy klucz jest jeszcze dobry.
-pub(crate) async fn once_more<L: Ledger>(
+/// wejść. Rejestr porównuje korzeń przy wpisie ([`Registry::enter`]), więc nowszy, który przyjdzie w
+/// trakcie, też kosztuje następne sprawdzenie. Bez nowego korzenia nie ma ani jednego pytania. Całość ma
+/// jeden [`Settings::chain_timeout`]; gdy łańcuch nie odpowie, wywołanie odpada, bo nie wiadomo, czy klucz
+/// jest jeszcze dobry.
+pub(crate) async fn enter<L: Ledger>(
     pending: &mut Pending,
     settings: &Settings,
     ledger: &L,
     held: &Held,
-) -> Result<(), Refusal> {
+    registry: &Arc<Registry>,
+) -> Result<Ticket, Refusal> {
     let line = Line::Caller(&held.waiting, pending.identity);
-    let checks = async {
+    let entering = async {
         loop {
             let view = ask(settings, line, ledger.view()).await?;
             let expires = view.expires();
-            if expires.is(&pending.root_expires) {
-                return Ok(());
+            if !expires.is(&pending.root_expires) {
+                caller::still(settings, line, &view, &pending.judged.credential).await?;
+                pending.root_expires = expires;
             }
-            caller::still(settings, line, &view, &pending.judged.credential).await?;
-            pending.root_expires = expires;
+            let proven = pending.root_expires.clone();
+            if let Some(ticket) = registry.enter(pending.judged.clone(), proven)? {
+                return Ok(ticket);
+            }
+            // Odpowiedzi z pamięci widoku nie czekają, a limit czasu działa tylko wtedy, gdy pętla czeka.
+            tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(settings.chain_timeout, checks)
+    tokio::time::timeout(settings.chain_timeout, entering)
         .await
         .unwrap_or_else(|_| {
             Err(chain_refusal(LedgerError(format!(
