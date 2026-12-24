@@ -55,7 +55,7 @@ use aura_guard::ledger::{
     RESOURCES_PER_QUESTION, RESOURCES_PER_ROOT, Seen, Serving, Sought, Stale, Standing, View,
 };
 use aura_guard::local::relay::{CATALOG_READS, Installation, RELAY_READS};
-use aura_guard::local::{CONNECTIONS, STREAMS};
+use aura_guard::local::{CONNECTIONS, QUESTIONS, STREAMS};
 use aura_guard::ratchet::Ratchet;
 use aura_guard::reads::{CATALOG_PLACES, PROGRAM_READS_OF_EACH, READS_AT_ONCE};
 use aura_guard::state::StateDir;
@@ -4604,6 +4604,63 @@ async fn a_socket_without_the_relay_answers_none_of_its_paths() {
         .await
         .unwrap();
     assert_eq!(found.into_owned().found.len(), 1);
+}
+
+/// Także na gnieździe milczący węzeł Mirrorboards nie wstrzymuje zasobów: `Resources` dostaje
+/// odpowiedź, gdy tyle pytań `Locate`, ile strażnik bierze wszystkich naraz, czeka na ten węzeł.
+///
+/// Wszystko biegnie na jednym wątku i jednym połączeniu, które już stoi, więc pytania dochodzą do
+/// strażnika w kolejności wysłania: pytanie o zasób przychodzi po wszystkich pytaniach o miejsce.
+#[tokio::test]
+async fn a_silent_mirrorboards_node_does_not_hold_the_resources_on_the_socket() {
+    let s = located();
+    s.refresh().await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = socket(&directory, &s, Duration::from_secs(30), false);
+    let (connection, config) = connect(&path);
+    let ledger = LedgerClient::new(connection, config);
+    let resource = |id| {
+        let ledger = ledger.clone();
+        tokio::spawn(async move {
+            let question = ResourcesRequest {
+                ids: vec![id],
+                ..Default::default()
+            };
+            ledger
+                .resources(question)
+                .await
+                .map(|answer| answer.into_owned().found.len())
+        })
+    };
+    assert_eq!(resource(1).await.unwrap().unwrap(), 1);
+
+    let before = s.node.asked().len();
+    s.node.0.silent.store(true, Ordering::SeqCst);
+    let places: Vec<_> = (0..QUESTIONS)
+        .map(|_| {
+            let ledger = ledger.clone();
+            tokio::spawn(async move {
+                let question = LocateRequest {
+                    service: Some(Asked::Number(8)),
+                    ..Default::default()
+                };
+                ledger.locate(question).await.map(drop)
+            })
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while s.node.asked().len() == before && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(s.node.asked().len() - before, 1, "one read of one service");
+    let found = tokio::time::timeout(Duration::from_secs(5), resource(2))
+        .await
+        .expect("the resources do not wait for the Mirrorboards node");
+    assert_eq!(found.unwrap().unwrap(), 1);
+    assert!(places.iter().all(|place| !place.is_finished()));
+    for place in places {
+        place.abort();
+    }
 }
 
 /// Strażnik mówi każdemu połączeniu gniazda, także bez `Relay`, ile pytań naraz na nim przyjmie.

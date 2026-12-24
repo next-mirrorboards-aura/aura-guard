@@ -29,7 +29,10 @@ use crate::state::own_dir;
 
 pub mod relay;
 
-/// Najwięcej pytań naraz; następne czekają w swoim terminie.
+/// Najwięcej pytań `Ledger` naraz, po połowie na `Resources` i na `Locate`; następne czekają w swoim
+/// terminie. `Locate` zaczyna od węzła Mirrorboards, a `Resources` pyta tylko aurę, więc milczący
+/// węzeł Mirrorboards nie zabiera miejsc pytaniom o zasoby. Odczyty mają i tak mniej miejsc
+/// ([`crate::reads::PROGRAM_READS_OF_EACH`]), więc połowa ich nie spowalnia.
 pub const QUESTIONS: usize = 64;
 
 /// Najwięcej połączeń naraz, wspólnie dla `Ledger` i `Relay`. Program ma jedno, a po restarcie przez
@@ -96,7 +99,8 @@ fn ledger_router<A: Aura, M: Mirrorboards>(
     Router::new().add_service(Arc::new(Answers {
         ledger,
         timeout,
-        questions: Semaphore::new(QUESTIONS),
+        resources: Semaphore::new(QUESTIONS / 2),
+        services: Semaphore::new(QUESTIONS / 2),
     }))
 }
 
@@ -143,18 +147,21 @@ async fn accept(listener: UnixListener, router: Router) -> std::convert::Infalli
 struct Answers<A, M> {
     ledger: Arc<ProvenLedger<A, M>>,
     timeout: Duration,
-    questions: Semaphore,
+    /// Pytania o zasoby w toku.
+    resources: Semaphore,
+    /// Pytania o miejsce usługi w toku.
+    services: Semaphore,
 }
 
 impl<A: Aura, M: Mirrorboards> Answers<A, M> {
-    /// Wynik `reading` w terminie, razem z czekaniem na miejsce; po terminie `unavailable`.
+    /// Wynik `reading` w terminie, razem z czekaniem na miejsce z `places`; po terminie `unavailable`.
     async fn within<T, E: From<LedgerError>>(
         &self,
+        places: &Semaphore,
         reading: impl Future<Output = Result<T, E>>,
     ) -> Result<T, E> {
         tokio::time::timeout(self.timeout, async {
-            let _place = self
-                .questions
+            let _place = places
                 .acquire()
                 .await
                 .expect("the semaphore is never closed");
@@ -184,7 +191,7 @@ impl<A: Aura, M: Mirrorboards> proto::Ledger for Answers<A, M> {
             )));
         }
         let (seen, found) = self
-            .within(Arc::clone(&self.ledger).resources(&ids))
+            .within(&self.resources, Arc::clone(&self.ledger).resources(&ids))
             .await
             .map_err(unavailable)?;
         Ok(proto::ResourcesResponse {
@@ -211,7 +218,7 @@ impl<A: Aura, M: Mirrorboards> proto::Ledger for Answers<A, M> {
             }
         };
         let located = self
-            .within(self.ledger.locate(&sought))
+            .within(&self.services, self.ledger.locate(&sought))
             .await
             .map_err(|why| match why {
                 NotLocated::Ledger(error) => unavailable(error),
