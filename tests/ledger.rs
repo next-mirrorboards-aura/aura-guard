@@ -53,7 +53,7 @@ use aura_guard::ledger::{
 };
 use aura_guard::local::relay::{CATALOG_READS, Installation, RELAY_READS};
 use aura_guard::ratchet::Ratchet;
-use aura_guard::reads::{CATALOG_PLACES, READS_AT_ONCE};
+use aura_guard::reads::{CATALOG_PLACES, PROGRAM_READS, READS_AT_ONCE};
 use aura_guard::state::StateDir;
 use aura_guard::trust::{Header, Latest};
 use aura_policy::pinned::Unready;
@@ -1287,6 +1287,133 @@ async fn the_reads_of_both_chains_share_one_bound() {
     let (_, _, at_once) = tokio::join!(of_mirrorboards, of_aura, while_silent);
     assert_eq!(at_once, READS_AT_ONCE);
     assert_eq!(asked() - before, 2 * OF_EACH, "the rest asks after them");
+}
+
+/// Program obok ma naraz najwyżej [`PROGRAM_READS`] odczytów: gdy aura milczy, a on pyta o tysiące
+/// zasobów, dzwoniący z sieci dostaje swój odczyt od razu.
+#[tokio::test(start_paused = true)]
+async fn the_resources_of_the_program_leave_the_callers_their_places() {
+    let s = shared();
+    s.refresh().await.unwrap();
+    let view = s.ledger.view().await.unwrap();
+    let before = s.aura.asked().len();
+    s.aura.delay(Duration::from_secs(3600));
+    let program = futures::future::join_all((0..64_u64).map(|question| {
+        let ids: Vec<u64> = (1..=100).map(|id| question * 100 + id).collect();
+        let ledger = Arc::clone(&s.ledger);
+        async move { ledger.resources(&ids).await }
+    }));
+    let caller = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(s.aura.asked().len() - before, PROGRAM_READS);
+        tokio::time::timeout(Duration::from_secs(1), view.identity_by_number(8))
+            .await
+            .expect("a caller does not wait for the program")
+            .unwrap()
+    };
+    tokio::select! {
+        _ = program => panic!("aura is silent, so the program has no answer yet"),
+        identity = caller => assert_eq!(identity.unwrap().name, SEALED),
+    }
+}
+
+/// To samo dla pytań o miejsce: gdy węzeł Mirrorboards milczy, dostaje od programu
+/// [`PROGRAM_READS`] pytań, a dzwoniącym zostaje cała reszta miejsc.
+#[tokio::test(start_paused = true)]
+async fn the_questions_of_the_program_about_a_place_leave_the_callers_their_places() {
+    let s = located();
+    s.refresh().await.unwrap();
+    let view = s.ledger.view().await.unwrap();
+    let before = s.node.asked().len();
+    s.node.0.silent.store(true, Ordering::SeqCst);
+    let program = futures::future::join_all((0..64).map(|question| {
+        let ledger = Arc::clone(&s.ledger);
+        async move {
+            ledger
+                .locate(&Sought::Name(format!("mania/of-{question}")))
+                .await
+        }
+    }));
+    let asking = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        callers(&view, READS_AT_ONCE - PROGRAM_READS).await;
+    };
+    let counting = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(s.node.asked().len() - before, PROGRAM_READS);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(s.node.asked().len() - before, READS_AT_ONCE);
+    };
+    tokio::select! {
+        _ = program => panic!("the node is silent, so the program has no answer yet"),
+        () = asking => panic!("the node is silent, so no caller has an answer yet"),
+        () = counting => {}
+    }
+}
+
+/// Pytania programu, które czekają na jego miejsce, nie trzymają wspólnych, a o tożsamość, o którą
+/// pytają, dzwoniący pyta sam: dostaje ją od razu, choć każde miejsce programu jest zajęte.
+#[tokio::test(start_paused = true)]
+async fn a_caller_does_not_wait_for_the_questions_of_the_program_about_its_identity() {
+    let s = located();
+    s.refresh().await.unwrap();
+    let view = s.ledger.view().await.unwrap();
+    s.aura.delay(Duration::from_secs(3600));
+    let ids: Vec<u64> = (1..=PROGRAM_READS as u64).collect();
+    let resources = Arc::clone(&s.ledger).resources(&ids);
+    let places = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sought = Sought::Number(8);
+        let asked = (0..READS_AT_ONCE).map(|_| s.ledger.locate(&sought));
+        futures::future::join_all(asked).await
+    };
+    let caller = async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::timeout(Duration::from_secs(1), view.identity_by_number(8))
+            .await
+            .expect("a caller does not wait for the program")
+            .unwrap()
+    };
+    tokio::select! {
+        _ = resources => panic!("aura is silent, so the program has no answer yet"),
+        _ = places => panic!("the places of the program are taken"),
+        identity = caller => assert_eq!(identity.unwrap().name, SEALED),
+    }
+}
+
+/// Wiele pytań naraz o ten sam zasób to jeden odczyt, a po nieudanym czyta następne z nich.
+#[tokio::test(start_paused = true)]
+async fn a_resource_is_read_once_for_everyone_who_waits_for_it() {
+    let s = shared();
+    s.aura.resource(1, resource_of(7, 0, CHAIN_ID, CLIENT));
+    s.refresh().await.unwrap();
+    let questions = || {
+        futures::future::join_all((0..64).map(|_| {
+            let ledger = Arc::clone(&s.ledger);
+            async move { ledger.resources(&[1]).await }
+        }))
+    };
+    let before = s.aura.asked().len();
+    s.aura.delay(Duration::from_secs(1));
+    for answer in questions().await {
+        assert_eq!(answer.unwrap().1[0].life, Some(Life::Open));
+    }
+    assert_eq!(s.aura.asked().len() - before, 1);
+
+    // Nowy nagłówek zaczyna od nowa; pierwszy odczyt na nim nie przechodzi.
+    s.aura.delay(Duration::ZERO);
+    s.aura.advance();
+    s.refresh().await.unwrap();
+    let before = s.aura.asked().len();
+    s.aura.delay(Duration::from_secs(1));
+    s.aura.corrupt(Some(resource::STORE_KEY));
+    let honest = async {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        s.aura.corrupt(None);
+    };
+    let (answers, ()) = tokio::join!(questions(), honest);
+    let failed = answers.iter().filter(|answer| answer.is_err()).count();
+    assert_eq!((failed, s.aura.asked().len() - before), (1, 2));
 }
 
 /// `Relay` ma własne miejsca: strona wiązań przychodzi także wtedy, gdy odczyty dzwoniących zajęły
@@ -2809,6 +2936,14 @@ fn shared() -> Setup {
     );
     s.aura.to("pinned");
     with_services(&s);
+    s
+}
+
+/// Ten sam strażnik z wiązaniem, które go wskazuje: odpowiada na pytania o miejsce.
+fn located() -> Setup {
+    let s = shared();
+    let bound = binding_of(1, Some(&placed_at(ADDRESS)), CHAIN_ID, &echo_key());
+    s.aura.bind(Some(bound));
     s
 }
 

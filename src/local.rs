@@ -36,7 +36,8 @@ pub const QUESTIONS: usize = 64;
 /// długimi odczytami `Relay`, dostaje dalej odpowiedzi `Ledger` na swoich połączeniach (pytania mają
 /// osobne miejsca), a nowe połączenie czeka, aż któreś się zwolni. Do gniazda wchodzi tylko
 /// użytkownik strażnika, więc to ten sam program: szkodzi sobie. Wywołania z sieci mają port
-/// strażnika i własne połączenia, a miejsca odczytów łańcuchów dzielą z pytaniami `Ledger`.
+/// strażnika i własne połączenia, a z miejsc odczytów łańcuchów pytania `Ledger` biorą najwyżej
+/// [`crate::reads::PROGRAM_READS`].
 const CONNECTIONS: usize = 16;
 
 /// Najwięcej bajtów pytania: sto numerów albo jedna nazwa, z zapasem.

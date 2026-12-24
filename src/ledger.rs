@@ -71,11 +71,11 @@ use mirrorboards_chain_sdk::proof::{self, Proven};
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::Identity;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::gate::{Bound, Gate, GateState};
 use crate::ratchet::{BindingMark, PinMark, Raised, Ratchet, VersionMark};
-use crate::reads::{CATALOG_PLACES, READS_AT_ONCE, Reads, Recent, Value};
+use crate::reads::{CATALOG_PLACES, PROGRAM_READS, READS_AT_ONCE, Reads, Recent, Value};
 
 /// Domyślny odstęp pobrań korzenia z aury w tle: odstęp kroków updatera kopii na localnecie.
 pub const ROOT_REFRESH: Duration = Duration::from_secs(3);
@@ -505,6 +505,8 @@ fn elsewhere(bound: &Target, own: &Target) -> Option<&'static str> {
 pub struct ProvenLedger<A, M> {
     aura: Arc<A>,
     desk: Arc<Desk<M>>,
+    /// Miejsca programu obok ([`PROGRAM_READS`]), brane zawsze przed wspólnymi z [`Desk::slots`].
+    program: Arc<Semaphore>,
     /// Dzwoniący, których strażnik czyta na każdym nowym korzeniu sam.
     recent: Arc<Recent>,
     chain_id: String,
@@ -812,11 +814,15 @@ struct Anchor {
     expires: Expiry,
     /// Odczyty z tego korzenia; nagłówek aury z tym samym korzeniem bierze je bez zmian.
     reads: Arc<Reads>,
-    /// Zasoby aury przeczytane na nagłówku `header`.
-    resources: Mutex<HashMap<u64, Option<Arc<Resource>>>>,
+    /// Zasoby aury na nagłówku `header`: każdy czyta pierwsze pytanie o niego, a następne na nie
+    /// czekają.
+    resources: Mutex<HashMap<u64, Arc<ResourceRead>>>,
     /// Gdzie działają dzwoniące usługi, według numeru, na nagłówku `header` i korzeniu `root`.
     callers: Mutex<HashMap<u64, Result<binding::Serving, Idle>>>,
 }
+
+/// Jeden odczyt zasobu dla wszystkich, którzy o niego pytają; `None`, gdy zasobu nie ma.
+type ResourceRead = OnceCell<Option<Arc<Resource>>>;
 
 impl Anchor {
     /// Wysokość stanu aury, z którego są dowody: nagłówek − 1 (nagłówek ma co najmniej
@@ -858,6 +864,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 timeout,
                 slots: Arc::new(Semaphore::new(READS_AT_ONCE)),
             }),
+            program: Arc::new(Semaphore::new(PROGRAM_READS)),
             recent: Arc::new(Recent::default()),
             chain_id,
             installation,
@@ -1667,6 +1674,15 @@ fn bounded(proven: Proven) -> Result<Proven, LedgerError> {
 
 /// Odczyty aury dla tego, kto stoi obok strażnika ([`crate::local`]): każdy z jednej żywej migawki.
 impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
+    /// Miejsce programu obok. Kto je bierze, nie trzyma jeszcze żadnego wspólnego, więc kolejka
+    /// programu nie zajmuje miejsc dzwoniącym.
+    async fn program_place(&self) -> OwnedSemaphorePermit {
+        Arc::clone(&self.program)
+            .acquire_owned()
+            .await
+            .expect("the semaphore is never closed")
+    }
+
     /// Zasoby o numerach `ids` w ich kolejności, wszystkie z jednego stanu. Jeden nieudany odczyt to
     /// błąd całej odpowiedzi.
     pub async fn resources(
@@ -1713,7 +1729,11 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
     /// Miejsce, w którym teraz działa wspólna usługa `sought` w aurze strażnika: tożsamość z korzenia
     /// Mirrorboards, wiązanie z jej bieżącego klucza i wysokość, od której widać własne wiązanie, wszystko
     /// z jednej migawki.
+    ///
+    /// Miejsce programu trzyma całe pytanie, a nie każdy jego odczyt: do odczytu tożsamości może
+    /// dołączyć dzwoniący, a on w kolejce programu nie stoi.
     pub async fn locate(&self, sought: &Sought) -> Result<Located, NotLocated> {
+        let _program = self.program_place().await;
         let snapshot = self.snapshot()?;
         let anchor = &snapshot.anchor;
         let seen = self.seen(anchor)?;
@@ -1763,50 +1783,64 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         })
     }
 
-    /// Zasób `id` na nagłówku migawki `anchor`, z dowodem.
+    /// Zasób `id` na nagłówku migawki `anchor`, z dowodem; pytania o niego czekają na jeden odczyt.
+    /// Po nieudanym próbuje następne z nich.
     async fn resource(
         &self,
         anchor: &Anchor,
         id: u64,
     ) -> Result<Option<Arc<Resource>>, LedgerError> {
-        let known = |reads: &Mutex<HashMap<_, Option<Arc<Resource>>>>| {
-            let reads = reads.lock().expect("the resources lock is not poisoned");
-            reads.get(&id).cloned()
+        let read = {
+            let mut reads = anchor
+                .resources
+                .lock()
+                .expect("the resources lock is not poisoned");
+            match reads.get(&id) {
+                Some(read) => Arc::clone(read),
+                None => {
+                    let read = Arc::default();
+                    if reads.len() < RESOURCES_PER_ROOT {
+                        reads.insert(id, Arc::clone(&read));
+                    }
+                    read
+                }
+            }
         };
-        if let Some(read) = known(&anchor.resources) {
-            return Ok(read);
-        }
-        let height = below(&anchor.header)?;
+        read.get_or_try_init(|| self.read_resource(&anchor.header, id))
+            .await
+            .cloned()
+    }
+
+    /// Czyta z aury zasób `id` z dowodem na nagłówku `header`.
+    async fn read_resource(
+        &self,
+        header: &Header,
+        id: u64,
+    ) -> Result<Option<Arc<Resource>>, LedgerError> {
+        let height = below(header)?;
+        let program = self.program_place().await;
         let slot = self.desk.slot().await;
         let proven = self
             .aura
             .proven(resource::STORE_KEY, &resource::key(id), height)
             .await?;
-        let app_hash = anchor.header.app_hash.clone();
+        let app_hash = header.app_hash.clone();
         let read = tokio::task::spawn_blocking(move || {
-            let _slot = slot;
+            let _places = (program, slot);
             resource::proven(&app_hash, id, &proven)
         })
         .await
-            .map_err(|_| error("the check of a proof stopped"))?
-            .map_err(|failure| match failure {
-                ResourceError::Proof(invalid) => {
-                    tracing::warn!(%invalid, height, "the aura node gave a resource its proof does not prove");
-                    error(format!(
-                        "the aura node gave an invalid proof of a resource: {invalid}"
-                    ))
-                }
-                ResourceError::Undecodable => error(failure.to_string()),
-            })?
-            .map(Arc::new);
-        let mut reads = anchor
-            .resources
-            .lock()
-            .expect("the resources lock is not poisoned");
-        if reads.len() < RESOURCES_PER_ROOT {
-            reads.insert(id, read.clone());
+        .map_err(|_| error("the check of a proof stopped"))?;
+        match read {
+            Ok(resource) => Ok(resource.map(Arc::new)),
+            Err(ResourceError::Proof(invalid)) => {
+                tracing::warn!(%invalid, height, "the aura node gave a resource its proof does not prove");
+                Err(error(format!(
+                    "the aura node gave an invalid proof of a resource: {invalid}"
+                )))
+            }
+            Err(failure @ ResourceError::Undecodable) => Err(error(failure.to_string())),
         }
-        Ok(read)
     }
 
     /// Stan aury z nagłówka migawki.
