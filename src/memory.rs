@@ -61,7 +61,8 @@ pub const CATALOG_READ: usize = 3 * AURA_CATALOG_MESSAGE_LIMIT;
 /// Odczyty `Relay` w locie u strażnika wspólnej usługi ([`crate::local::relay`]): [`RELAY_READS`]
 /// zwykłych, z których każdy trzyma odpowiedź węzła i jej kopię, i [`CATALOG_READS`] katalogu
 /// ([`CATALOG_READ`]). Miejsce wraca, gdy odczyt się kończy, więc odpowiedzi od tej chwili, jeszcze
-/// przed zakodowaniem, aż program obok je odbierze, w tym rachunku nie ma. Każda
+/// przed zakodowaniem, aż program obok je odbierze, w tym rachunku nie ma. Ogranicza je tylko liczba
+/// pytań naraz ([`crate::local::CONNECTIONS`] razy [`crate::local::STREAMS`]). Każda
 /// odpowiedź ma granicę sprawdzaną przed dekodowaniem (`mirrorboards_chain_sdk::wire`): najwyżej
 /// sto wpisów strony i `proof::MAX_DEPTH` operacji dowodu. Największa jest strona wiązań:
 /// bufor do [`AURA_CONTENT_MESSAGE_LIMIT`], widok stu wpisów (bez kopii wiązań) i sto numerów.
@@ -305,6 +306,8 @@ mod tests {
         CALL, CATALOG_READ, FIXED, MAX_BODY_BYTES, Plan, READ, RELAY, SMALLEST, SMALLEST_SHARED,
         TooSmall, UNIT,
     };
+    use crate::ledger::AURA_CATALOG_MESSAGE_LIMIT;
+    use crate::local::{CONNECTIONS, STREAMS};
     use crate::reads::CATALOG_PLACES;
 
     const CALLS: usize = DEFAULT_MAX_CALLS as usize;
@@ -314,6 +317,25 @@ mod tests {
     fn a_catalog_entry_takes_the_places_its_memory_costs() {
         assert_eq!((READ, CATALOG_READ), (128 * 1024, 1_584 * 1024));
         assert_eq!(CATALOG_PLACES, 13);
+    }
+
+    /// Odpowiedzi `Relay`, których program nie odebrał, jest najwyżej tyle, ile pytań naraz, a każda
+    /// ma najwyżej limit wpisu katalogu; w JSON-ie bajty idą jako base64, o jedną trzecią dłuższe.
+    /// Razem to więcej niż zapas ponad rozdzielone 85% limitu, który mieści ich najwyżej tyle, ile
+    /// podaje tabela.
+    #[test]
+    fn the_answers_the_program_has_not_taken_have_a_bound() {
+        assert_eq!((CONNECTIONS, STREAMS), (4, 100));
+        let binary = AURA_CATALOG_MESSAGE_LIMIT;
+        let json = binary / 3 * 4;
+        let answers = CONNECTIONS * usize::try_from(STREAMS).unwrap();
+        assert_eq!(answers * binary, 211_200 * 1024);
+        assert_eq!(answers * json, 281_600 * 1024);
+        for (mebibytes, in_binary, in_json) in [(72_usize, 20, 15), (128, 37, 27)] {
+            let limit = mebibytes << 20;
+            let spare = limit - limit * 85 / 100;
+            assert_eq!((spare / binary, spare / json), (in_binary, in_json));
+        }
     }
 
     /// Suma największych wartości mieści się w 85% limitu, a większy kontener daje więcej naraz.

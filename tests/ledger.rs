@@ -55,6 +55,7 @@ use aura_guard::ledger::{
     Serving, Sought, Stale, Standing, View,
 };
 use aura_guard::local::relay::{CATALOG_READS, Installation, RELAY_READS};
+use aura_guard::local::{CONNECTIONS, STREAMS};
 use aura_guard::ratchet::Ratchet;
 use aura_guard::reads::{CATALOG_PLACES, PROGRAM_READS, READS_AT_ONCE};
 use aura_guard::state::StateDir;
@@ -4527,13 +4528,74 @@ async fn a_socket_without_the_relay_answers_none_of_its_paths() {
     assert_eq!(found.into_owned().found.len(), 1);
 }
 
+/// Strażnik mówi każdemu połączeniu gniazda, także bez `Relay`, ile pytań naraz na nim przyjmie.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_of_the_socket_takes_a_bounded_number_of_questions() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let s = shared();
+    for relay in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = socket(&directory, &s, Duration::from_secs(5), relay);
+        let mut stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+        // Początek klienta HTTP/2 z pustą ramką SETTINGS; serwer odpowiada najpierw swoją.
+        stream
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        let settings = async {
+            let mut head = [0; 9];
+            stream.read_exact(&mut head).await.unwrap();
+            assert_eq!(head[3], 4, "the first frame is SETTINGS");
+            let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+            let mut settings = vec![0; usize::try_from(length).unwrap()];
+            stream.read_exact(&mut settings).await.unwrap();
+            settings
+        };
+        let settings = tokio::time::timeout(Duration::from_secs(5), settings)
+            .await
+            .expect("the guard sends its settings");
+        // SETTINGS_MAX_CONCURRENT_STREAMS to ustawienie 3.
+        let streams = settings
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .find(|setting| setting[..2] == [0, 3])
+            .map(|&[_, _, a, b, c, d]| u32::from_be_bytes([a, b, c, d]));
+        assert_eq!(streams, Some(STREAMS), "relay: {relay}");
+    }
+}
+
+/// Połączenie, które ktoś zamknął bez pytania, np. po sprawdzeniu, kto słucha na gnieździe, nie
+/// zajmuje miejsca: następne pytanie dostaje odpowiedź.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_closed_without_a_question_leaves_its_place() {
+    let s = shared();
+    s.refresh().await.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let path = socket(&directory, &s, Duration::from_secs(5), true);
+    for _ in 0..4 * CONNECTIONS {
+        drop(tokio::net::UnixStream::connect(&path).await.unwrap());
+    }
+    let (connection, config) = connect(&path);
+    let ledger = LedgerClient::new(connection, config);
+    let question = ledger.resources(ResourcesRequest {
+        ids: vec![1],
+        ..Default::default()
+    });
+    let found = tokio::time::timeout(Duration::from_secs(5), question)
+        .await
+        .expect("the closed connections leave their places")
+        .unwrap();
+    assert_eq!(found.into_owned().found.len(), 1);
+}
+
 /// Połączenia gniazda są wspólne dla `Ledger` i `Relay`. Program, który zajmie wszystkie długimi
 /// odczytami `Relay`, dostaje dalej odpowiedzi `Ledger` na swoich połączeniach, a jego nowe
 /// połączenie czeka na miejsce: szkodzi sobie. Odczyty strażnika dla wywołań z sieci idą w tym
 /// czasie jak zwykle.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_program_that_holds_every_connection_harms_only_itself() {
-    const CONNECTIONS: usize = 16;
     let s = shared();
     s.refresh().await.unwrap();
     trusted(&s, aura_state(&s) + 1);
@@ -4544,10 +4606,17 @@ async fn a_program_that_holds_every_connection_harms_only_itself() {
         ..Default::default()
     };
 
-    s.aura.0.paging.send_replace(true);
+    // Każde połączenie dostało już odpowiedź, więc ma swoje miejsce.
     let connections: Vec<_> = (0..CONNECTIONS).map(|_| connect(&path)).collect();
+    for (connection, config) in &connections {
+        let ledger = LedgerClient::new(connection.clone(), config.clone());
+        ledger.resources(resources()).await.unwrap();
+    }
+    s.aura.0.paging.send_replace(true);
     let held: Vec<_> = connections
         .iter()
+        .cycle()
+        .take(2 * RELAY_READS)
         .map(|(connection, config)| {
             let client = RelayClient::new(connection.clone(), config.clone());
             tokio::spawn(async move {

@@ -32,13 +32,19 @@ pub mod relay;
 /// Najwięcej pytań naraz; następne czekają w swoim terminie.
 pub const QUESTIONS: usize = 64;
 
-/// Najwięcej połączeń naraz, wspólnie dla `Ledger` i `Relay`. Program, który zajmie wszystkie, np.
-/// długimi odczytami `Relay`, dostaje dalej odpowiedzi `Ledger` na swoich połączeniach (pytania mają
-/// osobne miejsca), a nowe połączenie czeka, aż któreś się zwolni. Do gniazda wchodzi tylko
-/// użytkownik strażnika, więc to ten sam program: szkodzi sobie. Wywołania z sieci mają port
-/// strażnika i własne połączenia, a z miejsc odczytów łańcuchów pytania `Ledger` biorą najwyżej
-/// [`crate::reads::PROGRAM_READS`].
-const CONNECTIONS: usize = 16;
+/// Najwięcej połączeń naraz, wspólnie dla `Ledger` i `Relay`. Program ma jedno, a po restarcie przez
+/// chwilę dwa; reszta to zapas. Program, który zajmie wszystkie, np. długimi odczytami `Relay`,
+/// dostaje dalej odpowiedzi `Ledger` na swoich połączeniach (pytania mają osobne miejsca), a nowe
+/// połączenie czeka, aż któreś się zwolni. Do gniazda wchodzi tylko użytkownik strażnika, więc to
+/// ten sam program: szkodzi sobie. Wywołania z sieci mają port strażnika i własne połączenia,
+/// a z miejsc odczytów łańcuchów pytania `Ledger` biorą najwyżej [`crate::reads::PROGRAM_READS`].
+pub const CONNECTIONS: usize = 4;
+
+/// Najwięcej pytań naraz na jednym połączeniu; następne czekają u klienta. Pytanie liczy się, aż
+/// klient odbierze całą odpowiedź, więc odpowiedzi, które strażnik trzyma dla programu, jest najwyżej
+/// [`CONNECTIONS`] razy tyle. Klient HTTP/2 wysyła do stu pytań, zanim pozna tę liczbę, a nadmiar
+/// dostaje odmowę, więc mniejsza szkodziłaby zwykłemu programowi.
+pub const STREAMS: u32 = 100;
 
 /// Najwięcej bajtów pytania: sto numerów albo jedna nazwa, z zapasem.
 const QUESTION_BYTES: usize = 4096;
@@ -118,7 +124,7 @@ async fn accept(listener: UnixListener, router: Router) -> std::convert::Infalli
                     stream,
                     ConnectionInfo::new(),
                     service.clone(),
-                    ConnectionConfig::new(),
+                    ConnectionConfig::new().with_max_concurrent_streams(STREAMS),
                     std::future::pending(),
                 );
                 connections.spawn(async move {

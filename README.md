@@ -694,7 +694,10 @@ niego nie zależy. Tabela niżej to strażnik komórki. Strażnik wspólnej usł
 4 MiB na odczyty `Relay` w locie: osiem zwykłych (każdy do dwóch stron wiązań; SDK liczy rekordy
 odpowiedzi przed dekodowaniem) i jeden katalogu (do trzech odpowiedzi po 528 KiB). Potrzebuje więc
 co najmniej 72 MiB i ma o trzy połączenia mniej niż w tabeli. Odpowiedzi `Relay` i `Ledger` od końca
-odczytu, jeszcze przed zakodowaniem, aż program obok je odbierze, w tym rachunku nie ma.
+odczytu, jeszcze przed zakodowaniem, aż program obok je odbierze, w tym rachunku nie ma. Jest ich
+najwyżej 400 (4 połączenia po 100 pytań naraz): 206 MiB, gdy każda niesie największy wpis katalogu,
+a w JSON-ie 275 MiB. Zapas strażnika z 72 MiB mieści 20 takich odpowiedzi (15 w JSON-ie), a ze
+128 MiB 37 (27), więc program musi je odbierać.
 
 | Pamięć | Ciała 1 MiB naraz | Ciała 1 MiB naraz jednej tożsamości | Połączenia | Zapamiętane wywołania |
 |---|---|---|---|---|
@@ -733,7 +736,8 @@ w binarce `aura-guard-shared`. Różni się tylko tym, skąd bierze swoje dane:
   własnych miejsc i dziewiąte tylko na katalog, więc nie zabierają ich pytaniom `Ledger` ani
   wywołaniom z sieci. `Relay` ma tylko strażnik wspólnej usługi: gniazdo łącznika komórki
   (`local::serve`) go nie zna.
-- Gniazdo przyjmuje najwyżej 16 połączeń naraz, wspólnie dla `Ledger` i `Relay`. Program, który zajmie
+- Gniazdo przyjmuje najwyżej 4 połączenia naraz, wspólnie dla `Ledger` i `Relay`, a na każdym
+  najwyżej 100 pytań naraz. Programowi wystarcza jedno połączenie. Program, który zajmie
   wszystkie, np. długimi odczytami `Relay`, dostaje dalej odpowiedzi `Ledger` na swoich połączeniach,
   a nowe połączenie czeka, aż któreś się zwolni. Do gniazda wchodzi tylko ten sam użytkownik, więc to
   ten sam program: szkodzi sobie. Wywołania z sieci mają port strażnika i własne połączenia,
