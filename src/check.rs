@@ -289,7 +289,7 @@ pub(crate) async fn before_body<L: Ledger>(
             return Err(Refusal::new(Reason::PolicyUnavailable, unready.to_string()));
         }
     };
-    if ready.service != service.number {
+    if ready.service() != service.number {
         return Err(wrong_answer());
     }
     pinned::admits(

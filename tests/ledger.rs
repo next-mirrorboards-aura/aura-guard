@@ -1351,14 +1351,14 @@ async fn the_gate_follows_the_pin_head_and_content_of_the_service() {
     let first = ready(&state).clone();
     assert_eq!(
         (
-            first.service,
-            first.pin_sequence,
-            first.policy,
-            first.version
+            first.service(),
+            first.pin_sequence(),
+            first.policy(),
+            first.version()
         ),
         (7, 1, 1, 1)
     );
-    assert_eq!(first.policies.policies()[0].owner(), 5);
+    assert_eq!(first.policies().policies()[0].owner(), 5);
     assert_eq!((epoch, s.aura.contents()), (2, 1));
 
     // Ta sama głowa: bez pobrania treści i bez nowej epoki.
@@ -1369,7 +1369,10 @@ async fn the_gate_follows_the_pin_head_and_content_of_the_service() {
     s.aura.to("pinned version 2");
     s.refresh().await.unwrap();
     let (state, epoch) = gate_of(&s).await;
-    assert_eq!((ready(&state).version, epoch, s.aura.contents()), (2, 3, 2));
+    assert_eq!(
+        (ready(&state).version(), epoch, s.aura.contents()),
+        (2, 3, 2)
+    );
 
     s.aura.to("repinned");
     s.refresh().await.unwrap();
@@ -1377,9 +1380,9 @@ async fn the_gate_follows_the_pin_head_and_content_of_the_service() {
     let repinned = ready(&state);
     assert_eq!(
         (
-            repinned.policy,
-            repinned.version,
-            repinned.pin_sequence,
+            repinned.policy(),
+            repinned.version(),
+            repinned.pin_sequence(),
             epoch
         ),
         (2, 1, 2, 4)
@@ -1449,6 +1452,116 @@ async fn the_ratchet_holds_across_a_restart() {
     );
 }
 
+/// Źródło drogi [`aura_policy::pinned::ready`] na wpisach bramki stanu aury, bez zapadki
+/// i bez pamięci: tak samo, jak pyta `x`.
+struct Entries(HashMap<(String, Vec<u8>), Vec<u8>>);
+
+impl Entries {
+    fn of(name: &str) -> Self {
+        Self(
+            state(name)
+                .entries
+                .into_iter()
+                .filter_map(|entry| Some(((entry.store, unhex(&entry.key)), unhex(&entry.value?))))
+                .collect(),
+        )
+    }
+
+    fn get(&self, store: &str, key: &[u8]) -> Option<Vec<u8>> {
+        self.0.get(&(store.to_owned(), key.to_vec())).cloned()
+    }
+}
+
+impl aura_policy::pinned::Source for Entries {
+    type Error = std::convert::Infallible;
+
+    async fn entry(&mut self) -> Result<aura_policy::pinned::Entry, Self::Error> {
+        let key = catalog::entry_key("xboards.echo.v1.Echo", 1);
+        Ok(aura_policy::pinned::Entry::Proven(
+            self.get(catalog::STORE_KEY, &key),
+        ))
+    }
+
+    fn cataloged(&mut self, _cataloged: aura_policy::pinned::Cataloged) {}
+
+    async fn pin(&mut self, service: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+        Ok(self.get(catalog::STORE_KEY, &catalog::pin_key(service)))
+    }
+
+    fn pin_seen(
+        &mut self,
+        _service: u64,
+        _pin: &aura_chain_sdk::proto::aura::catalog::v1::Pin,
+    ) -> Result<(), Unready> {
+        Ok(())
+    }
+
+    async fn head(&mut self, policy: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+        Ok(self.get(policy::STORE_KEY, &policy::head_key(policy)))
+    }
+
+    fn head_seen(
+        &mut self,
+        _service: u64,
+        _policy: u64,
+        _head: &aura_policy::pinned::Head,
+    ) -> Result<(), Unready> {
+        Ok(())
+    }
+
+    fn remembered(&mut self, _at: &aura_policy::pinned::At) -> Option<aura_policy::pinned::Read> {
+        None
+    }
+
+    async fn content(&mut self, policy: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+        Ok(self.get(policy::STORE_KEY, &policy::content_key(policy)))
+    }
+
+    fn remember(&mut self, _at: aura_policy::pinned::At, _read: &aura_policy::pinned::Read) {}
+}
+
+/// Bramka strażnika bez wcześniejszych znaków zapadki to droga `aura_policy::pinned::ready` na
+/// tych samych wpisach aury, ta sama, którą `x` sprawdza wpis zasobu: ten sam wynik w każdym
+/// stanie wektorów, które czyta też test drogi w `aura-policy`.
+#[tokio::test]
+async fn the_gate_is_the_way_of_aura_policy_on_the_same_entries() {
+    let key = [[2].as_slice(), &[7; 32]].concat();
+    for name in [
+        "current",
+        "pinned",
+        "pinned version 2",
+        "repinned",
+        "unpinned",
+        "pinned with another key",
+        "older pin",
+        "content of another hash",
+        "older version",
+        "no catalog entry",
+    ] {
+        let s = setup_for(Duration::from_secs(5), ECHO);
+        s.aura.to(name);
+        s.refresh().await.unwrap();
+        let asked = aura_policy::pinned::Asked {
+            r#type: "xboards.echo.v1.Echo",
+            version: 1,
+            chain_id: CHAIN_ID,
+            client_id: CLIENT,
+        };
+        let service = aura_policy::pinned::Service {
+            number: 7,
+            owner: 5,
+            key: &key,
+        };
+        let way =
+            match aura_policy::pinned::ready(&asked, Some(service), &mut Entries::of(name)).await {
+                Ok(Ok(ready)) => GateState::Ready(ready),
+                Ok(Err(unready)) => GateState::Unready(unready),
+                Err(never) => match never {},
+            };
+        assert_eq!(gate_of(&s).await.0, way, "{name}");
+    }
+}
+
 /// Bez wpisu katalogu wersji, którą strażnik obsługuje, bramka jest niegotowa z tym powodem, a nie
 /// z powodem polityki (FW-311); strażnik pyta o wpis przy każdym nagłówku, dopóki go nie ma.
 #[tokio::test]
@@ -1482,7 +1595,7 @@ async fn a_proven_catalog_entry_is_read_once() {
     ready(&gate_of(&s).await.0);
     s.aura.to("no catalog entry");
     s.refresh().await.unwrap();
-    assert_eq!(ready(&gate_of(&s).await.0).version, 4);
+    assert_eq!(ready(&gate_of(&s).await.0).version(), 4);
     let entry = catalog::entry_key("xboards.echo.v1.Echo", 1);
     let reads = s
         .aura
@@ -1514,7 +1627,7 @@ async fn an_entry_of_the_gate_its_proof_does_not_prove_keeps_the_last_snapshot()
     // Prawdziwe wpisy: odświeżenie przechodzi.
     s.aura.corrupt(None);
     s.refresh().await.unwrap();
-    assert_eq!(ready(&gate_of(&s).await.0).version, 2);
+    assert_eq!(ready(&gate_of(&s).await.0).version(), 2);
 }
 
 /// Treść polityki idzie z aury raz na głowę, także gdy jej wynik to bramka niegotowa (przegląd
@@ -1918,7 +2031,7 @@ async fn the_standing_tells_the_service_and_its_pin() {
     assert_eq!(facts(&s), (7, 1, true));
     s.aura.to("repinned");
     s.refresh().await.unwrap();
-    let repinned = ready(&gate_of(&s).await.0).pin_sequence;
+    let repinned = ready(&gate_of(&s).await.0).pin_sequence();
     assert!(repinned > 1);
     assert_eq!(facts(&s), (7, repinned, true));
     // Odpięcie zostawia wpis z `policy` 0 i podbitym licznikiem: bramka jest gotowa z licznikiem

@@ -540,7 +540,7 @@ fn judge(published: Option<&Published>, judged: &Judged) -> Result<(), Refusal> 
             return Err(Refusal::new(Reason::PolicyUnavailable, unready.to_string()));
         }
     };
-    if ready.service != judged.service {
+    if ready.service() != judged.service {
         return Err(on_stale());
     }
     aura_policy::pinned::admits(
@@ -577,15 +577,105 @@ fn on_stale() -> Refusal {
 pub(crate) mod tests {
     use std::time::SystemTime;
 
-    use aura_policy::Policies;
-
     use super::*;
     use crate::gate::{Bound, Gate};
     use crate::ledger::Expiry;
-    use aura_policy::pinned::{Ready, Unready};
+    use aura_policy::pinned::Unready;
 
-    /// Kanoniczna polityka 1 przestrzeni 1 w wersji 1 z jedną regułą `rule`.
-    fn policies(rule: &[u8]) -> Arc<Policies> {
+    /// Źródło drogi do bramki z jedną polityką: wpis katalogu, przypięcie polityki 1 (licznik 1),
+    /// jej głowa w wersji 1 i treść `content` przestrzeni 1.
+    struct Fixed {
+        content: Vec<u8>,
+    }
+
+    impl aura_policy::pinned::Source for Fixed {
+        type Error = std::convert::Infallible;
+
+        async fn entry(&mut self) -> Result<aura_policy::pinned::Entry, Self::Error> {
+            use buffa::Message;
+
+            let entry = aura_chain_sdk::proto::aura::catalog::v1::Entry {
+                r#type: FIXED_TYPE.to_owned(),
+                version: 1,
+                publisher: "akash1publisher".to_owned(),
+                ..Default::default()
+            };
+            Ok(aura_policy::pinned::Entry::Proven(Some(
+                entry.encode_to_vec(),
+            )))
+        }
+
+        fn cataloged(&mut self, _cataloged: aura_policy::pinned::Cataloged) {}
+
+        async fn pin(&mut self, _service: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+            use buffa::Message;
+
+            let pin = aura_chain_sdk::proto::aura::catalog::v1::Pin {
+                policy: 1,
+                sequence: 1,
+                mirrorboards_chain_id: FIXED_CHAIN.to_owned(),
+                client_id: FIXED_CLIENT.to_owned(),
+                key: FIXED_KEY.to_vec(),
+                ..Default::default()
+            };
+            Ok(Some(pin.encode_to_vec()))
+        }
+
+        fn pin_seen(
+            &mut self,
+            _service: u64,
+            _pin: &aura_chain_sdk::proto::aura::catalog::v1::Pin,
+        ) -> Result<(), aura_policy::pinned::Unready> {
+            Ok(())
+        }
+
+        async fn head(&mut self, _policy: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+            use buffa::Message;
+            use sha2::Digest;
+
+            let head = aura_chain_sdk::proto::aura::policy::v1::PolicyHead {
+                admin: "akash1admin".to_owned(),
+                owner: 1,
+                version: 1,
+                hash: sha2::Sha256::digest(&self.content).to_vec(),
+                ..Default::default()
+            };
+            Ok(Some(head.encode_to_vec()))
+        }
+
+        fn head_seen(
+            &mut self,
+            _service: u64,
+            _policy: u64,
+            _head: &aura_policy::pinned::Head,
+        ) -> Result<(), aura_policy::pinned::Unready> {
+            Ok(())
+        }
+
+        fn remembered(
+            &mut self,
+            _at: &aura_policy::pinned::At,
+        ) -> Option<aura_policy::pinned::Read> {
+            None
+        }
+
+        async fn content(&mut self, _policy: u64) -> Result<Option<Vec<u8>>, Self::Error> {
+            Ok(Some(self.content.clone()))
+        }
+
+        fn remember(&mut self, _at: aura_policy::pinned::At, _read: &aura_policy::pinned::Read) {}
+    }
+
+    const FIXED_TYPE: &str = "xboards.fixed.v1.Fixed";
+    const FIXED_CHAIN: &str = "mirrorboards-fixed";
+    const FIXED_CLIENT: &str = "07-tendermint-0";
+    const FIXED_KEY: [u8; 33] = [2; 33];
+
+    /// Gotowa polityka usługi o numerze `service` w przestrzeni 1: polityka 1 przestrzeni 1
+    /// w wersji 1 z jedną regułą `rule`, złożona drogą strażnika i `x` (`pinned::ready`).
+    fn ready_of(service: u64, rule: &[u8]) -> aura_policy::pinned::Ready {
+        use futures::FutureExt as _;
+
         let mut content = vec![
             0x08,
             0x01,
@@ -597,7 +687,25 @@ pub(crate) mod tests {
             u8::try_from(rule.len()).unwrap(),
         ];
         content.extend_from_slice(rule);
-        Arc::new(Policies::decode(&[&content]).unwrap())
+        let asked = aura_policy::pinned::Asked {
+            r#type: FIXED_TYPE,
+            version: 1,
+            chain_id: FIXED_CHAIN,
+            client_id: FIXED_CLIENT,
+        };
+        let identity = aura_policy::pinned::Service {
+            number: service,
+            owner: 1,
+            key: &FIXED_KEY,
+        };
+        let mut source = Fixed { content };
+        match aura_policy::pinned::ready(&asked, Some(identity), &mut source)
+            .now_or_never()
+            .expect("a source in memory does not wait")
+        {
+            Ok(read) => read.expect("the fixed policy is ready"),
+            Err(never) => match never {},
+        }
     }
 
     /// Zgoda na wywołanie każdej metody dla każdego.
@@ -610,14 +718,7 @@ pub(crate) mod tests {
 
     /// Gotowa bramka usługi 2 z polityką o regule `rule`.
     pub(crate) fn ready(rule: &[u8]) -> GateState {
-        GateState::Ready(Ready {
-            service: 2,
-            pin_sequence: 1,
-            policy: 1,
-            version: 1,
-            hash: [0; 32],
-            policies: policies(rule),
-        })
+        GateState::Ready(ready_of(2, rule))
     }
 
     /// Migawka w epoce `epoch` w stanie `state` z wiązaniem [`Bound::Ours`] o liczniku 1, która

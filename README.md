@@ -217,10 +217,12 @@ licznik, dowód braku po wiązaniu i inna treść tego samego licznika to stan c
 wiązanie gdzie indziej. Stan, który zamyka (wiązanie nie z tym strażnikiem), wchodzi także bez
 zapisu zapadki; nowe wiązanie z tym strażnikiem czeka na zapis.
 
-Kroki od udowodnionych bajtów do bramki gotowej albo niegotowej (wpis katalogu, przypięcie,
-głowa, treść) i ocenę wywołania strażnik bierze z `aura_policy::pinned`, tej samej drogi, której ma
-użyć `x` przed zapisem wpisu zasobu, by wiedzieć, czy strażnik wpuści właściciela; zapadka
-zostaje w strażniku. Wywołanie ocenia jedna kratka `aura-policy` jako `call` metody ze ścieżki żądania,
+Drogę od udowodnionych bajtów do bramki gotowej albo niegotowej (wpis katalogu, przypięcie,
+głowa, treść, w tej kolejności) i ocenę wywołania strażnik bierze z `aura_policy::pinned`
+(`pinned::ready`, `pinned::admits`), tej samej drogi, której ma użyć `x` przed zapisem wpisu
+zasobu, by wiedzieć, czy strażnik wpuści właściciela. Strażnik daje drodze bajty z dowodem,
+zapadkę i pamięć treści; zapadka zostaje w strażniku.
+Wywołanie ocenia jedna kratka `aura-policy` jako `call` metody ze ścieżki żądania,
 bez żadnej normalizacji: ścieżka spoza składni FW-277 to odmowa, a strażnik przekazuje usłudze tę samą
 ścieżkę, którą ocenił. Ocena idzie po usłudze na łańcuchu, przed miejscem wywołania i ciałem.
 Strażnik nie zna ról dzwoniącego w obiektach usługi (do KP6), więc ocenia z rolami nieznanymi:

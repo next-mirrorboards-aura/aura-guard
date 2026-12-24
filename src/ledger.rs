@@ -39,7 +39,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aura_chain_sdk::mirrorlink::{self, Aged, CurrentRootError};
@@ -50,11 +50,11 @@ use aura_chain_sdk::address::{self, Endpoint, Reach};
 use aura_chain_sdk::binding::{self, At, BindingError, Target};
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::market;
+use aura_chain_sdk::proto::aura::catalog::v1::Pin;
 use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
 use aura_chain_sdk::resource::{self, Life, Resource, ResourceError};
 use aura_chain_sdk::serving::{self, Idle};
 use aura_chain_sdk::{catalog, policy};
-use aura_policy::Policies;
 use aura_policy::pinned::{self, Ready, Service, Unready};
 use buffa::Message;
 use bytes::Bytes;
@@ -302,7 +302,7 @@ pub struct Standing {
 /// Każdy inny stan to bramka niegotowa.
 pub fn policy_of(state: &GateState) -> (u64, bool) {
     match state {
-        GateState::Ready(ready) => (ready.pin_sequence, true),
+        GateState::Ready(ready) => (ready.pin_sequence(), true),
         GateState::Unready(Unready::Unpinned { sequence }) => (*sequence, true),
         GateState::Unready(Unready::NotPinned) => (0, true),
         GateState::Unready(_) => (0, false),
@@ -498,9 +498,9 @@ pub struct ProvenLedger<A, M> {
     service_type: String,
     catalog_version: u64,
     target: Target,
-    /// Czy katalog aury miał już wpis typu w wersji strażnika: wpis nie znika ani się nie
+    /// Dowód, że katalog aury miał już wpis typu w wersji strażnika: wpis nie znika ani się nie
     /// zmienia, więc po pierwszym dowodzie bramka go nie czyta.
-    cataloged: AtomicBool,
+    cataloged: OnceLock<pinned::Cataloged>,
     ratchet: Arc<Ratchet>,
     refresh: Duration,
     clock: Clock,
@@ -646,14 +646,109 @@ fn changed(
     })
 }
 
-/// Głowa, z której jest treść polityki: usługa, jej przestrzeń, polityka, wersja i skrót treści.
-type ContentHead = (u64, u64, u64, u64, [u8; 32]);
-
 /// Treść polityki przeczytana z głowy `head`: polityki albo powód, dla którego bramka nie jest
 /// gotowa.
 struct ReadContent {
-    head: ContentHead,
-    read: Result<Arc<Policies>, Unready>,
+    head: pinned::At,
+    read: pinned::Read,
+}
+
+/// Źródło drogi do bramki ([`pinned::ready`]) dla jednego odświeżenia: wpisy aury z dowodem
+/// z nagłówka `header`, zapadka strażnika (znaki idą do `marks`) i pamięć treści ledgera.
+struct GateSource<'a, A, M> {
+    ledger: &'a ProvenLedger<A, M>,
+    header: &'a Header,
+    marks: &'a mut Marks,
+}
+
+impl<A: Aura, M: Mirrorboards> pinned::Source for GateSource<'_, A, M> {
+    type Error = LedgerError;
+
+    // Wpis katalogu wersji, którą strażnik obsługuje (FW-311): czytany przy każdym nagłówku,
+    // dopóki aura go nie dowiedzie, bo wpis może wejść chwilę po komórce.
+    async fn entry(&mut self) -> Result<pinned::Entry, LedgerError> {
+        if let Some(cataloged) = self.ledger.cataloged.get() {
+            return Ok(pinned::Entry::Known(*cataloged));
+        }
+        let key = catalog::entry_key(&self.ledger.service_type, self.ledger.catalog_version);
+        let entry = self
+            .ledger
+            .aura_entry(self.header, catalog::STORE_KEY, &key)
+            .await?;
+        Ok(pinned::Entry::Proven(entry))
+    }
+
+    fn cataloged(&mut self, cataloged: pinned::Cataloged) {
+        let _first = self.ledger.cataloged.set(cataloged);
+    }
+
+    async fn pin(&mut self, service: u64) -> Result<Option<Vec<u8>>, LedgerError> {
+        let key = catalog::pin_key(service);
+        self.ledger
+            .aura_entry(self.header, catalog::STORE_KEY, &key)
+            .await
+    }
+
+    fn pin_seen(&mut self, service: u64, pin: &Pin) -> Result<(), Unready> {
+        let mark = PinMark {
+            sequence: pin.sequence,
+            policy: pin.policy,
+            key: pin.key.clone(),
+            client_id: pin.client_id.clone(),
+        };
+        self.ledger
+            .ratchet
+            .check_pin(&self.ledger.installation, service, &mark)?;
+        self.marks.pin = Some((service, mark));
+        Ok(())
+    }
+
+    async fn head(&mut self, policy: u64) -> Result<Option<Vec<u8>>, LedgerError> {
+        let key = policy::head_key(policy);
+        self.ledger
+            .aura_entry(self.header, policy::STORE_KEY, &key)
+            .await
+    }
+
+    fn head_seen(&mut self, service: u64, policy: u64, head: &pinned::Head) -> Result<(), Unready> {
+        let mark = VersionMark {
+            service,
+            policy,
+            version: head.version,
+            hash: head.hash,
+        };
+        self.ledger
+            .ratchet
+            .check_version(&self.ledger.installation, &mark)?;
+        self.marks.version = Some(mark);
+        Ok(())
+    }
+
+    // Treść tylko przy nowej głowie: ta sama głowa to te same bajty (skrót).
+    fn remembered(&mut self, at: &pinned::At) -> Option<pinned::Read> {
+        self.ledger
+            .content
+            .lock()
+            .expect("the content lock is not poisoned")
+            .as_ref()
+            .filter(|known| known.head == *at)
+            .map(|known| known.read.clone())
+    }
+
+    async fn content(&mut self, policy: u64) -> Result<Option<Vec<u8>>, LedgerError> {
+        self.ledger.content(self.header, policy).await
+    }
+
+    fn remember(&mut self, at: pinned::At, read: &pinned::Read) {
+        *self
+            .ledger
+            .content
+            .lock()
+            .expect("the content lock is not poisoned") = Some(ReadContent {
+            head: at,
+            read: read.clone(),
+        });
+    }
 }
 
 /// Przypięcie, wersja polityki i wiązanie, które odświeżenie udowodniło, do zapadki.
@@ -742,7 +837,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             service_type,
             catalog_version,
             target,
-            cataloged: AtomicBool::new(false),
+            cataloged: OnceLock::new(),
             ratchet,
             refresh,
             clock,
@@ -1223,9 +1318,10 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
     }
 
     /// Bramka polityki usługi `identity` (z tego samego korzenia; `None`, gdy jej nie ma) na
-    /// korzeniu `anchor` z nagłówka aury `header`: wpis katalogu, przypięcie, głowa i treść z aury, zapadka.
-    /// Zewnętrzny błąd to błąd węzła albo dowodu; wewnętrzny to fakt udowodniony. `marks` dostaje
-    /// to, co trzeba zapisać w zapadce, także przy fakcie, który bramki nie otwiera.
+    /// korzeniu `anchor` z nagłówka aury `header`: droga [`pinned::ready`] na wpisach z aury
+    /// z dowodem, z zapadką strażnika i pamięcią treści. Zewnętrzny błąd to błąd węzła albo
+    /// dowodu; wewnętrzny to fakt udowodniony. `marks` dostaje to, co trzeba zapisać w zapadce,
+    /// także przy fakcie, który bramki nie otwiera.
     async fn gate(
         &self,
         header: &Header,
@@ -1233,120 +1329,23 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         identity: Option<Identity>,
         marks: &mut Marks,
     ) -> Result<Result<Ready, Unready>, LedgerError> {
-        // Wpis katalogu wersji, którą strażnik obsługuje (FW-311): bez niego nikt nie wie, co
-        // znaczą metody, więc bramka jest niegotowa. Sprawdzany przy każdym nagłówku, dopóki
-        // aura go nie dowiedzie: wpis może wejść chwilę po komórce.
-        if !self.cataloged.load(Ordering::Acquire) {
-            let entry = self
-                .aura_entry(
-                    header,
-                    catalog::STORE_KEY,
-                    &catalog::entry_key(&self.service_type, self.catalog_version),
-                )
-                .await?;
-            match pinned::read_entry(entry.as_deref(), &self.service_type, self.catalog_version) {
-                Ok(()) => self.cataloged.store(true, Ordering::Release),
-                Err(unready) => return Ok(Err(unready)),
-            }
-        }
-        let Some(identity) = identity else {
-            return Ok(Err(Unready::ServiceUnknown));
+        let asked = pinned::Asked {
+            r#type: &self.service_type,
+            version: self.catalog_version,
+            chain_id: &self.chain_id,
+            client_id: &anchor.client_id,
         };
-        let service = Service {
+        let service = identity.as_ref().map(|identity| Service {
             number: identity.number,
             owner: identity.owner,
             key: &identity.key,
+        });
+        let mut source = GateSource {
+            ledger: self,
+            header,
+            marks,
         };
-        let namespace = match service.namespace() {
-            Ok(namespace) => namespace,
-            Err(unready) => return Ok(Err(unready)),
-        };
-
-        let pin = self
-            .aura_entry(
-                header,
-                catalog::STORE_KEY,
-                &catalog::pin_key(service.number),
-            )
-            .await?;
-        let pin = match pinned::read_pin(pin.as_deref()) {
-            Ok(pin) => pin,
-            Err(unready) => return Ok(Err(unready)),
-        };
-        let mark = PinMark {
-            sequence: pin.sequence,
-            policy: pin.policy,
-            key: pin.key.clone(),
-            client_id: pin.client_id.clone(),
-        };
-        if let Err(unready) = self
-            .ratchet
-            .check_pin(&self.installation, service.number, &mark)
-        {
-            return Ok(Err(unready));
-        }
-        marks.pin = Some((service.number, mark));
-        let id = match pinned::pinned_policy(&pin, &service, &self.chain_id, &anchor.client_id) {
-            Ok(id) => id,
-            Err(unready) => return Ok(Err(unready)),
-        };
-
-        let head = self
-            .aura_entry(header, policy::STORE_KEY, &policy::head_key(id))
-            .await?;
-        let head = match pinned::read_head(head.as_deref(), namespace) {
-            Ok(head) => head,
-            Err(unready) => return Ok(Err(unready)),
-        };
-        let mark = VersionMark {
-            service: service.number,
-            policy: id,
-            version: head.version,
-            hash: head.hash,
-        };
-        if let Err(unready) = self.ratchet.check_version(&self.installation, &mark) {
-            return Ok(Err(unready));
-        }
-        marks.version = Some(mark);
-
-        // Treść tylko przy nowej głowie: ta sama głowa to te same bajty (skrót).
-        let at = (service.number, namespace, id, head.version, head.hash);
-        let known = self
-            .content
-            .lock()
-            .expect("the content lock is not poisoned")
-            .as_ref()
-            .filter(|known| known.head == at)
-            .map(|known| known.read.clone());
-        let read = match known {
-            Some(read) => read,
-            None => {
-                let content = self.content(header, id).await?;
-                let read =
-                    pinned::read_content(content.as_deref(), id, namespace, &head).map(Arc::new);
-                *self
-                    .content
-                    .lock()
-                    .expect("the content lock is not poisoned") = Some(ReadContent {
-                    head: at,
-                    read: read.clone(),
-                });
-                read
-            }
-        };
-        let policies = match read {
-            Ok(policies) => policies,
-            Err(unready) => return Ok(Err(unready)),
-        };
-
-        Ok(Ok(Ready {
-            service: service.number,
-            pin_sequence: pin.sequence,
-            policy: id,
-            version: head.version,
-            hash: head.hash,
-            policies,
-        }))
+        pinned::ready(&asked, service, &mut source).await
     }
 
     /// Wpis `key` magazynu aury `store` z dowodem z L−1 względem AppHash nagłówka L; `None`, gdy

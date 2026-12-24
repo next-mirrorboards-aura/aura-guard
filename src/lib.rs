@@ -20,7 +20,7 @@
 //!    potem podpis wywołania kluczem z delegacji; dopiero wtedy pytanie o odwołanie, a po nim,
 //!    na świeżym zegarze, okres delegacji i okno wywołania;
 //! 6. usługa strażnika na łańcuchu: wpis usługi tej instalacji i tego typu, a potem bramka polityki
-//!    ([`gate`], kroki i ocena z `aura_policy::pinned`): polityka, którą usługa przypięła
+//!    ([`gate`], droga i ocena z `aura_policy::pinned`): polityka, którą usługa przypięła
 //!    w aurze, z tej samej migawki co reszta widoku, ocenia wywołanie metody ścieżką żądania bez
 //!    normalizacji; bez ważnej polityki odmowa (FW-249);
 //!    Pytanie, na które strażnik nie zna odpowiedzi, czeka tylko z miejscem: przed podpisem

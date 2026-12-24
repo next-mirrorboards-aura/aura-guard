@@ -138,7 +138,8 @@ mod tests {
     #[test]
     fn the_guard_takes_the_roles_from_the_one_place_in_aura_policy() {
         // KP6 zmienia tryb ról jednym cięciem w `aura_policy::pinned`: strażnik nie wybiera ról
-        // sam, więc w jego źródłach nie ma żadnego użycia.
+        // sam ani nie ocenia z pominięciem `pinned::admits`, więc w jego źródłach nie ma ról ani
+        // wołania oceny.
         let sources = [
             include_str!("at.rs"),
             include_str!("bin/aura-guard-shared.rs"),
@@ -168,12 +169,13 @@ mod tests {
             include_str!("trust.rs"),
             include_str!("waiting.rs"),
         ];
-        let needle = ["Roles", "::Unknown"].concat();
-        let uses: usize = sources
-            .iter()
-            .map(|source| source.matches(needle.as_str()).count())
-            .sum();
-        assert_eq!(uses, 0);
+        for needle in [["Rol", "es"].concat(), ["decide", "("].concat()] {
+            let uses: usize = sources
+                .iter()
+                .map(|source| source.matches(needle.as_str()).count())
+                .sum();
+            assert_eq!(uses, 0, "{needle}");
+        }
         let files = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
             .unwrap()
             .count();
