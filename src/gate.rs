@@ -155,6 +155,7 @@ mod tests {
             include_str!("life.rs"),
             include_str!("listens.rs"),
             include_str!("local.rs"),
+            include_str!("local/relay.rs"),
             include_str!("memory.rs"),
             include_str!("nonces.rs"),
             include_str!("paced.rs"),

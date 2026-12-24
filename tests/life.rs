@@ -322,6 +322,7 @@ fn header(height: u64) -> Header {
         chain_id: INSTALLATION.to_owned(),
         height,
         time: 0,
+        hash: [0; 32],
         app_hash: vec![0; 32],
     }
 }

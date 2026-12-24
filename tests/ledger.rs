@@ -18,6 +18,8 @@ use aura_chain_sdk::binding::{
     self, At, Leased, ManifestService, NotServing, Place, Placed, SealingKey, Target,
 };
 use aura_chain_sdk::cell::lease::Lease;
+use aura_chain_sdk::chain::Bindings;
+use aura_chain_sdk::light::Checkpoint;
 use aura_chain_sdk::mirrorlink;
 use aura_chain_sdk::proto::akash::escrow::types::v1::{
     AccountState, Balance, State as EscrowState,
@@ -25,8 +27,13 @@ use aura_chain_sdk::proto::akash::escrow::types::v1::{
 use aura_chain_sdk::proto::akash::market::v1::{self as market_v1, lease::State as LeaseState};
 use aura_chain_sdk::proto::aura::catalog::v1::Binding;
 use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::locate_request::Service as Asked;
+use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::mirrorboards_proven_request::Entry as AskedIdentity;
+use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::proven_request::Entry as AskedEntry;
 use aura_chain_sdk::proto::aura::guard::v1::{
-    LedgerClient, Life as Said, LocateRequest, ResourcesRequest,
+    BindingsRequest, CatalogEntry, DeploymentOf, GroupOf, HeaderRequest, LedgerClient,
+    Life as Said, LocateRequest, MirrorboardsProvenRequest, MirrorlinkRoot, ProvenRequest,
+    ProviderAttributes, ProviderCertificate, RelayClient, ResourcesRequest,
+    Revocation as AskedRevocation, UncheckedEntry,
 };
 use aura_chain_sdk::proto::aura::resource::v1 as resource_v1;
 use aura_chain_sdk::proto::cosmos::base::v1beta1::DecCoin;
@@ -40,6 +47,7 @@ use aura_guard::ledger::{
     Aura, AuraNode, CALLERS_PER_ROOT, Expiry, Found, Ledger, LedgerError, Located, MAX_CLOCK_DRIFT,
     Mirrorboards, NotLocated, ProvenLedger, Seen, Serving, Sought, Stale, Standing, View,
 };
+use aura_guard::local::relay::{Installation, RELAY_READS};
 use aura_guard::ratchet::Ratchet;
 use aura_guard::reads::READS_AT_ONCE;
 use aura_guard::state::StateDir;
@@ -49,7 +57,9 @@ use buffa::Message as _;
 use connectrpc::ErrorCode;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
 use mirrorboards_chain_sdk::delegation::Revocation;
-use mirrorboards_chain_sdk::identity::{REVOCATIONS_PREFIX, identity_key, name_key, numbers_key};
+use mirrorboards_chain_sdk::identity::{
+    REVOCATIONS_PREFIX, identity_key, name_key, numbers_key, revocation_key,
+};
 use mirrorboards_chain_sdk::proof::Op;
 use mirrorboards_chain_sdk::proof::Proven;
 use mirrorboards_chain_sdk::proto::mirrorboards::identity::v1::__buffa::oneof::service::Entry;
@@ -68,6 +78,8 @@ const ECHO: &str = "mania/echo";
 const ABSENT: &str = "mania/nope";
 /// Chain-id aury instalacji.
 const INSTALLATION: &str = "aura-test";
+/// Skrót nagłówka aury z atrapy lekkiego klienta.
+const HEADER_HASH: [u8; 32] = [0x48; 32];
 /// Wysokość nagłówka Mirrorboards w rekordzie „current”; dowody są z wysokości o jeden niższej.
 const HEIGHT: u64 = 10;
 const MAX_AGE: u64 = 60;
@@ -316,6 +328,9 @@ struct AuraState {
     latest: watch::Sender<Result<Header, String>>,
     /// Czy pytanie o nagłówek czeka, aż test je puści.
     hold: watch::Sender<bool>,
+    /// Czy pytania o stronę wiązań czekają, aż test je puści, i ile ich teraz czeka.
+    paging: watch::Sender<bool>,
+    pages: AtomicUsize,
 }
 
 impl FakeAura {
@@ -338,6 +353,8 @@ impl FakeAura {
             corrupt: Mutex::new(None),
             latest: watch::Sender::new(Err("no trusted aura header yet".to_owned())),
             hold: watch::Sender::new(false),
+            paging: watch::Sender::new(false),
+            pages: AtomicUsize::new(0),
         }))
     }
 
@@ -347,6 +364,7 @@ impl FakeAura {
             chain_id: INSTALLATION.to_owned(),
             height,
             time: i128::from(self.0.time.load(Ordering::SeqCst)),
+            hash: [0; 32],
             app_hash: Vec::new(),
         }));
     }
@@ -431,6 +449,10 @@ impl FakeAura {
             resource::STORE_KEY,
             market::MARKET_STORE,
             market::ESCROW_STORE,
+            market::DEPLOYMENT_STORE,
+            market::PROVIDER_STORE,
+            market::AUDIT_STORE,
+            market::CERTIFICATE_STORE,
         ]);
         for ((store, key), entry) in &*self.0.market.lock().unwrap() {
             stores.store(store).insert(key.clone(), entry.clone());
@@ -516,6 +538,7 @@ impl Aura for FakeAura {
                 .unwrap()
                 .unwrap_or(u64::try_from(state.height).unwrap() + 1),
             time: i128::from(self.0.time.load(Ordering::SeqCst)),
+            hash: HEADER_HASH,
             app_hash: self
                 .0
                 .app_hash
@@ -569,6 +592,20 @@ impl Aura for FakeAura {
         self.0.contents.fetch_add(1, Ordering::SeqCst);
         self.proven(policy::STORE_KEY, &policy::content_key(id), height)
             .await
+    }
+
+    /// Strona z usługą 7, a jako klucz następnej strony to, od czego pytano.
+    async fn bindings(&self, after: &[u8]) -> Result<Bindings, LedgerError> {
+        self.0.pages.fetch_add(1, Ordering::SeqCst);
+        let mut paging = self.0.paging.subscribe();
+        drop(paging.wait_for(|held| !*held).await);
+        self.0.pages.fetch_sub(1, Ordering::SeqCst);
+        let delay = *self.0.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        Ok(Bindings {
+            services: vec![7],
+            next: after.to_vec(),
+        })
     }
 }
 
@@ -1349,6 +1386,7 @@ async fn the_aura_node_gives_the_header_of_the_light_client() {
         chain_id: INSTALLATION.to_owned(),
         height: 12,
         time: 1_800_000_000_000_000_000,
+        hash: [6; 32],
         app_hash: vec![7; 32],
     };
     let _previous = sender.send_replace(Ok(header.clone()));
@@ -2661,12 +2699,25 @@ async fn a_binding_that_changes_during_a_question_is_not_in_its_answer() {
     assert_eq!(said(located), (5, first + 2, first + 1));
 }
 
-/// Klient gniazda, na którym strażnik odpowiada z `ledger`, każde pytanie najwyżej `timeout`.
-fn over_the_socket(
+/// Punkt kontrolny instalacji w kopercie strażnika testów gniazda.
+fn installation() -> Installation {
+    Installation {
+        mirrorboards_chain_id: CHAIN_ID.to_owned(),
+        checkpoint: Checkpoint {
+            chain_id: INSTALLATION.to_owned(),
+            height: 3,
+            hash: [0x33; 32],
+        },
+    }
+}
+
+/// Połączenie z gniazdem, na którym strażnik odpowiada z `ledger`, każde pytanie najwyżej
+/// `timeout`.
+fn socket(
     directory: &tempfile::TempDir,
     s: &Setup,
     timeout: Duration,
-) -> LedgerClient<SharedHttp2Connection> {
+) -> (SharedHttp2Connection, ClientConfig) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let owner = std::fs::Permissions::from_mode(0o700);
@@ -2676,13 +2727,34 @@ fn over_the_socket(
     tokio::spawn(aura_guard::local::serve(
         listener,
         Arc::clone(&s.ledger),
+        installation(),
         timeout,
     ));
     let uri: http::Uri = "http://guard".parse().unwrap();
-    LedgerClient::new(
-        Http2Connection::lazy_unix(&path, uri.clone()).shared(8),
+    (
+        Http2Connection::lazy_unix(&path, uri.clone()).shared(16),
         ClientConfig::new(uri),
     )
+}
+
+/// Klient `Ledger` gniazda z [`socket`].
+fn over_the_socket(
+    directory: &tempfile::TempDir,
+    s: &Setup,
+    timeout: Duration,
+) -> LedgerClient<SharedHttp2Connection> {
+    let (connection, config) = socket(directory, s, timeout);
+    LedgerClient::new(connection, config)
+}
+
+/// Klient `Relay` gniazda z [`socket`].
+fn relay_over_the_socket(
+    directory: &tempfile::TempDir,
+    s: &Setup,
+    timeout: Duration,
+) -> RelayClient<SharedHttp2Connection> {
+    let (connection, config) = socket(directory, s, timeout);
+    RelayClient::new(connection, config)
 }
 
 /// Pytanie, na które aura nie odpowiada w terminie, kończy się odmową `unavailable`.
@@ -2996,5 +3068,589 @@ async fn a_shared_guard_serves_only_the_binding_of_its_place() {
             Some(what) => Bound::Elsewhere { sequence, what },
         };
         assert_eq!(bound_of(&s).await.0, bound, "{bound}");
+    }
+}
+
+/// Nagłówek aury, któremu lekki klient ufa teraz, na wysokości `height`.
+fn trusted(s: &Setup, height: u64) {
+    let _previous = s.aura.0.latest.send_replace(Ok(Header {
+        chain_id: INSTALLATION.to_owned(),
+        height,
+        time: 0,
+        hash: [0; 32],
+        app_hash: Vec::new(),
+    }));
+}
+
+/// Wysokość bieżącego stanu atrapy aury.
+fn aura_state(s: &Setup) -> u64 {
+    u64::try_from(s.aura.0.state.lock().unwrap().height).unwrap()
+}
+
+/// `Relay.Header` daje nagłówek żywej migawki, któremu lekki klient nadal ufa, z chain-id obu
+/// łańcuchów i punktem instalacji. Bez migawki, gdy lekki klient odmawia, gdy ufa innej aurze
+/// i gdy migawka minęła swój koniec życia, odmawia `unavailable`, nigdy starym nagłówkiem.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_gives_the_header_of_the_live_snapshot_and_the_installation() {
+    let s = shared();
+    let directory = tempfile::tempdir().unwrap();
+    let client = relay_over_the_socket(&directory, &s, Duration::from_secs(5));
+    let header = || client.header(HeaderRequest::default());
+    let refused = |answer: Result<_, connectrpc::ConnectError>| {
+        assert_eq!(
+            answer.map(|_| ()).unwrap_err().code,
+            connectrpc::ErrorCode::Unavailable
+        );
+    };
+
+    refused(header().await);
+    s.refresh().await.unwrap();
+    refused(header().await);
+    let height = aura_state(&s) + 1;
+    trusted(&s, height);
+    let answer = header().await.unwrap().into_owned();
+    let app_hash = s.aura.stores().1.root();
+    assert_eq!(
+        (
+            answer.aura_chain_id.as_str(),
+            answer.mirrorboards_chain_id.as_str(),
+            answer.height,
+            answer.time,
+            answer.hash.as_slice(),
+            answer.app_hash.as_slice(),
+        ),
+        (
+            INSTALLATION,
+            CHAIN_ID,
+            height,
+            u64::try_from(s.aura.0.time.load(Ordering::SeqCst) / SECOND).unwrap(),
+            HEADER_HASH.as_slice(),
+            app_hash.as_slice(),
+        )
+    );
+    let checkpoint = answer.installation_checkpoint.as_option().unwrap();
+    assert_eq!(
+        (checkpoint.height, checkpoint.hash.as_slice()),
+        (3, [0x33; 32].as_slice())
+    );
+
+    let _previous = s
+        .aura
+        .0
+        .latest
+        .send_replace(Err("the trust in the aura header expired".to_owned()));
+    refused(header().await);
+    let _previous = s.aura.0.latest.send_replace(Ok(Header {
+        chain_id: "aura-elsewhere".to_owned(),
+        height,
+        time: 0,
+        hash: [0; 32],
+        app_hash: Vec::new(),
+    }));
+    refused(header().await);
+    trusted(&s, height);
+    header().await.unwrap();
+    s.clock.advance(Duration::from_secs(MAX_AGE + 1));
+    refused(header().await);
+}
+
+/// Każdy wariant zamkniętej listy idzie do węzła aury pod kluczem, który buduje SDK, na
+/// wysokości z pytania, a odpowiedź to wpis z dowodem węzła tak, jak przyszedł: dowodzi go AppHash
+/// nagłówka z `Header`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_reads_an_entry_of_the_closed_list_under_the_key_of_the_sdk() {
+    let s = shared();
+    s.aura.resource(4, resource_of(7, 0, CHAIN_ID, CLIENT));
+    s.refresh().await.unwrap();
+    let state = aura_state(&s);
+    trusted(&s, state + 1);
+    let directory = tempfile::tempdir().unwrap();
+    let client = relay_over_the_socket(&directory, &s, Duration::from_secs(5));
+
+    let owner = "akash1s3x2yhc4qf59gf53hwsnhkh7gqa3eryxutp665";
+    let lease = Lease::parse(LEASE).unwrap();
+    let kind = "xboards.echo.v1.Echo";
+    for (entry, store, key) in [
+        (
+            AskedEntry::Binding(7),
+            catalog::STORE_KEY,
+            binding::key(7).to_vec(),
+        ),
+        (
+            AskedEntry::Lease(LEASE.to_owned()),
+            market::MARKET_STORE,
+            market::lease_key(&lease),
+        ),
+        (
+            AskedEntry::Escrow(Box::new(DeploymentOf {
+                owner: owner.to_owned(),
+                dseq: 7,
+                ..Default::default()
+            })),
+            market::ESCROW_STORE,
+            market::escrow_key(owner, 7).unwrap(),
+        ),
+        (
+            AskedEntry::Resource(4),
+            resource::STORE_KEY,
+            resource::key(4).to_vec(),
+        ),
+        (
+            AskedEntry::CatalogLatest(kind.to_owned()),
+            catalog::STORE_KEY,
+            catalog::latest_key(kind),
+        ),
+        (
+            AskedEntry::CatalogEntry(Box::new(CatalogEntry {
+                r#type: kind.to_owned(),
+                version: 2,
+                ..Default::default()
+            })),
+            catalog::STORE_KEY,
+            catalog::entry_key(kind, 2),
+        ),
+        (
+            AskedEntry::Provider(owner.to_owned()),
+            market::PROVIDER_STORE,
+            market::provider_key(owner).unwrap(),
+        ),
+        (
+            AskedEntry::Attributes(Box::new(ProviderAttributes {
+                provider: owner.to_owned(),
+                auditor: owner.to_owned(),
+                ..Default::default()
+            })),
+            market::AUDIT_STORE,
+            market::attributes_key(owner, owner).unwrap(),
+        ),
+        (
+            AskedEntry::Certificate(Box::new(ProviderCertificate {
+                owner: owner.to_owned(),
+                serial: vec![1, 0],
+                ..Default::default()
+            })),
+            market::CERTIFICATE_STORE,
+            market::certificate_key(owner, &[1, 0]).unwrap(),
+        ),
+        (
+            AskedEntry::Deployment(Box::new(DeploymentOf {
+                owner: owner.to_owned(),
+                dseq: 7,
+                ..Default::default()
+            })),
+            market::DEPLOYMENT_STORE,
+            market::deployment_key(owner, 7).unwrap(),
+        ),
+        (
+            AskedEntry::MirrorlinkRoot(Box::<MirrorlinkRoot>::default()),
+            mirrorlink::STORE_KEY,
+            mirrorlink::current_root_key().to_vec(),
+        ),
+        (
+            AskedEntry::Group(Box::new(GroupOf {
+                owner: owner.to_owned(),
+                dseq: 7,
+                gseq: 1,
+                ..Default::default()
+            })),
+            market::DEPLOYMENT_STORE,
+            market::group_key(owner, 7, 1).unwrap(),
+        ),
+    ] {
+        let request = ProvenRequest {
+            height: state,
+            entry: Some(entry),
+            ..Default::default()
+        };
+        let answer = client.proven(request).await.unwrap().into_owned();
+        let asked = s.aura.asked();
+        assert_eq!(
+            asked.last().unwrap(),
+            &(store.to_owned(), key.clone(), i64::try_from(state).unwrap()),
+            "{store}"
+        );
+        let wanted = s.aura.stores().1.proven(store, &key);
+        assert_eq!(answer, unchecked(&wanted), "{store}");
+    }
+
+    // Wpis z dowodem obecności i wpis z dowodem braku przechodzą sprawdzenie wołającego.
+    let app_hash = s.aura.stores().1.root();
+    for (id, present) in [(4, true), (5, false)] {
+        let answer = client
+            .proven(ProvenRequest {
+                height: state,
+                entry: Some(AskedEntry::Resource(id)),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        let ops: Vec<Op> = answer
+            .proof
+            .iter()
+            .map(|op| Op {
+                kind: op.r#type.clone(),
+                key: op.key.clone(),
+                data: op.data.clone(),
+            })
+            .collect();
+        let key = resource::key(id);
+        let checked = if present {
+            mirrorboards_chain_sdk::proof::verify_membership(
+                &app_hash,
+                resource::STORE_KEY,
+                &ops,
+                &key,
+                &answer.value,
+            )
+        } else {
+            mirrorboards_chain_sdk::proof::verify_non_membership(
+                &app_hash,
+                resource::STORE_KEY,
+                &ops,
+                &key,
+            )
+        };
+        assert_eq!(
+            (checked, answer.value.is_empty()),
+            (Ok(()), !present),
+            "{id}"
+        );
+    }
+}
+
+/// `UncheckedEntry` z wpisu z dowodem.
+fn unchecked(proven: &Proven) -> UncheckedEntry {
+    UncheckedEntry {
+        value: proven.value.clone(),
+        proof: proven
+            .ops
+            .iter()
+            .map(|op| aura_chain_sdk::proto::aura::catalog::v1::ProofOp {
+                r#type: op.kind.clone(),
+                key: op.key.clone(),
+                data: op.data.clone(),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Wysokość wpisu aury jest od 1 do najnowszego zaufanego nagłówka − 1. Pytanie spoza listy albo
+/// spoza kształtu to `invalid_argument` bez pytania węzła, a wyższy stan, odmowa lekkiego klienta
+/// i węzeł bez odpowiedzi w terminie to `unavailable`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_refuses_an_entry_off_the_list_out_of_its_shape_or_above_the_trust() {
+    let s = shared();
+    s.refresh().await.unwrap();
+    let state = aura_state(&s);
+    trusted(&s, state + 1);
+    let directory = tempfile::tempdir().unwrap();
+    let client = relay_over_the_socket(&directory, &s, Duration::from_millis(500));
+    let ask = |height: u64, entry: Option<AskedEntry>| {
+        client.proven(ProvenRequest {
+            height,
+            entry,
+            ..Default::default()
+        })
+    };
+    let code = |answer: Result<_, connectrpc::ConnectError>| answer.map(|_| ()).unwrap_err().code;
+    let owner = "akash1s3x2yhc4qf59gf53hwsnhkh7gqa3eryxutp665";
+    let of = |owner: &str, dseq| {
+        Box::new(DeploymentOf {
+            owner: owner.to_owned(),
+            dseq,
+            ..Default::default()
+        })
+    };
+    let group = |dseq, gseq| {
+        Box::new(GroupOf {
+            owner: owner.to_owned(),
+            dseq,
+            gseq,
+            ..Default::default()
+        })
+    };
+    let asked = s.aura.asked().len();
+    for (name, height, entry) in [
+        ("no entry", state, None),
+        ("state 0", 0, Some(AskedEntry::Binding(7))),
+        ("binding 0", state, Some(AskedEntry::Binding(0))),
+        ("resource 0", state, Some(AskedEntry::Resource(0))),
+        (
+            "no lease",
+            state,
+            Some(AskedEntry::Lease("akash1owner/7".to_owned())),
+        ),
+        (
+            "escrow of no account",
+            state,
+            Some(AskedEntry::Escrow(of("cosmos1x", 7))),
+        ),
+        ("escrow 0", state, Some(AskedEntry::Escrow(of(owner, 0)))),
+        (
+            "deployment 0",
+            state,
+            Some(AskedEntry::Deployment(of(owner, 0))),
+        ),
+        (
+            "deployment of no account",
+            state,
+            Some(AskedEntry::Deployment(of("", 7))),
+        ),
+        (
+            "not a type",
+            state,
+            Some(AskedEntry::CatalogLatest("Echo".to_owned())),
+        ),
+        (
+            "version 0",
+            state,
+            Some(AskedEntry::CatalogEntry(Box::new(CatalogEntry {
+                r#type: "xboards.echo.v1.Echo".to_owned(),
+                version: 0,
+                ..Default::default()
+            }))),
+        ),
+        (
+            "provider of no account",
+            state,
+            Some(AskedEntry::Provider("akash1".to_owned())),
+        ),
+        (
+            "auditor of no account",
+            state,
+            Some(AskedEntry::Attributes(Box::new(ProviderAttributes {
+                provider: owner.to_owned(),
+                auditor: "akash1".to_owned(),
+                ..Default::default()
+            }))),
+        ),
+        (
+            "serial with a zero first",
+            state,
+            Some(AskedEntry::Certificate(Box::new(ProviderCertificate {
+                owner: owner.to_owned(),
+                serial: vec![0, 1],
+                ..Default::default()
+            }))),
+        ),
+        ("group 0", state, Some(AskedEntry::Group(group(7, 0)))),
+        (
+            "group of deployment 0",
+            state,
+            Some(AskedEntry::Group(group(0, 1))),
+        ),
+    ] {
+        assert_eq!(
+            code(ask(height, entry).await),
+            connectrpc::ErrorCode::InvalidArgument,
+            "{name}"
+        );
+    }
+    assert_eq!(s.aura.asked().len(), asked, "the node is not asked");
+
+    let binding = || Some(AskedEntry::Binding(7));
+    for height in [state + 1, u64::MAX] {
+        assert_eq!(
+            code(ask(height, binding()).await),
+            connectrpc::ErrorCode::Unavailable
+        );
+    }
+    assert_eq!(
+        s.aura.asked().len(),
+        asked,
+        "no state at or above the header is asked"
+    );
+    ask(state, binding()).await.unwrap();
+    let _previous = s
+        .aura
+        .0
+        .latest
+        .send_replace(Err("the trust in the aura header expired".to_owned()));
+    assert_eq!(
+        code(ask(state, binding()).await),
+        connectrpc::ErrorCode::Unavailable
+    );
+    trusted(&s, state + 1);
+    s.aura.delay(Duration::from_secs(3600));
+    let late = tokio::time::timeout(Duration::from_secs(10), ask(state, binding()))
+        .await
+        .expect("the guard answers at its deadline");
+    assert_eq!(code(late), connectrpc::ErrorCode::Unavailable);
+}
+
+/// Wpis tożsamości i odwołanie idą do węzła Mirrorboards pod kluczem SDK na wysokości z pytania,
+/// bez górnej granicy; tożsamość 0, klucz pusty albo dłuższy niż 64 bajty i stan 0 to
+/// `invalid_argument`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_reads_an_identity_and_a_revocation_of_mirrorboards() {
+    let s = shared();
+    s.refresh().await.unwrap();
+    trusted(&s, aura_state(&s) + 1);
+    let directory = tempfile::tempdir().unwrap();
+    let client = relay_over_the_socket(&directory, &s, Duration::from_secs(5));
+    let ask = |height: u64, entry: Option<AskedIdentity>| {
+        client.mirrorboards_proven(MirrorboardsProvenRequest {
+            height,
+            entry,
+            ..Default::default()
+        })
+    };
+    let revocation = |identity, key: Vec<u8>| {
+        Some(AskedIdentity::Revocation(Box::new(AskedRevocation {
+            identity,
+            key,
+            ..Default::default()
+        })))
+    };
+
+    let height = 1 << 40;
+    let answer = ask(height, Some(AskedIdentity::Identity(7)))
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        s.node.asked().last().unwrap(),
+        &(identity_key(7), i64::try_from(height).unwrap())
+    );
+    let identity = Identity::decode_from_slice(&answer.value).unwrap();
+    assert_eq!((identity.number, identity.name.as_str()), (7, ECHO));
+    s.node.answer(
+        revocation_key(7, &[5; 64]),
+        Proven {
+            value: Vec::new(),
+            ops: Vec::new(),
+        },
+    );
+    ask(height, revocation(7, vec![5; 64])).await.unwrap();
+    assert_eq!(
+        s.node.asked().last().unwrap(),
+        &(revocation_key(7, &[5; 64]), i64::try_from(height).unwrap())
+    );
+
+    let asked = s.node.asked().len();
+    for (name, height, entry) in [
+        ("no entry", height, None),
+        ("state 0", 0, Some(AskedIdentity::Identity(7))),
+        (
+            "state beyond i64",
+            u64::MAX,
+            Some(AskedIdentity::Identity(7)),
+        ),
+        ("identity 0", height, Some(AskedIdentity::Identity(0))),
+        ("revocation of identity 0", height, revocation(0, vec![5])),
+        ("no key", height, revocation(7, Vec::new())),
+        ("a key of 65 bytes", height, revocation(7, vec![5; 65])),
+    ] {
+        let code = ask(height, entry).await.map(|_| ()).unwrap_err().code;
+        assert_eq!(code, connectrpc::ErrorCode::InvalidArgument, "{name}");
+    }
+    assert_eq!(s.node.asked().len(), asked, "the node is not asked");
+
+    // Bez nagłówka, któremu lekki klient ufa, strażnik nie czyta też Mirrorboards.
+    let _previous = s
+        .aura
+        .0
+        .latest
+        .send_replace(Err("the trust in the aura header expired".to_owned()));
+    let code = ask(height, Some(AskedIdentity::Identity(7)))
+        .await
+        .map(|_| ())
+        .unwrap_err()
+        .code;
+    assert_eq!(code, connectrpc::ErrorCode::Unavailable);
+    assert_eq!(s.node.asked().len(), asked, "the node is not asked");
+    trusted(&s, aura_state(&s) + 1);
+
+    // Dowodu dłuższego niż każdy magazyn strażnik nie przekazuje.
+    let op = Op {
+        kind: "ics23:iavl".to_owned(),
+        key: vec![1],
+        data: vec![2],
+    };
+    for (ops, passes) in [
+        (mirrorboards_chain_sdk::proof::MAX_DEPTH, true),
+        (mirrorboards_chain_sdk::proof::MAX_DEPTH + 1, false),
+    ] {
+        s.node.answer(
+            identity_key(9),
+            Proven {
+                value: vec![3],
+                ops: vec![op.clone(); ops],
+            },
+        );
+        let answer = ask(height, Some(AskedIdentity::Identity(9))).await;
+        match answer {
+            Ok(answer) => assert!(passes && answer.into_owned().proof.len() == ops),
+            Err(error) => assert!(!passes && error.code == connectrpc::ErrorCode::Unavailable),
+        }
+    }
+}
+
+/// Strona wiązań idzie od węzła aury z kluczem z pytania; klucz dłuższy niż 64 bajty to
+/// `invalid_argument`, a bez zaufanego nagłówka `unavailable`. Odczyty z sieci mają najwyżej
+/// osiem miejsc, osobnych od pytań `Ledger`: zajęte nie wstrzymują odczytów strażnika.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_relay_pages_the_bindings_in_its_own_places() {
+    let s = shared();
+    s.refresh().await.unwrap();
+    trusted(&s, aura_state(&s) + 1);
+    let directory = tempfile::tempdir().unwrap();
+    let client = relay_over_the_socket(&directory, &s, Duration::from_secs(10));
+    let other = tempfile::tempdir().unwrap();
+    let ledger = over_the_socket(&other, &s, Duration::from_secs(10));
+    let page = |after: Vec<u8>| {
+        client.bindings(BindingsRequest {
+            after,
+            ..Default::default()
+        })
+    };
+
+    let answer = page(vec![3; 64]).await.unwrap().into_owned();
+    assert_eq!((answer.services, answer.next), (vec![7], vec![3; 64]));
+    let code = page(vec![3; 65]).await.map(|_| ()).unwrap_err().code;
+    assert_eq!(code, connectrpc::ErrorCode::InvalidArgument);
+    let _previous = s
+        .aura
+        .0
+        .latest
+        .send_replace(Err("the trust in the aura header expired".to_owned()));
+    let code = page(Vec::new()).await.map(|_| ()).unwrap_err().code;
+    assert_eq!(code, connectrpc::ErrorCode::Unavailable);
+    trusted(&s, aura_state(&s) + 1);
+
+    const PLACES: usize = 8;
+    assert_eq!(RELAY_READS, PLACES);
+    s.aura.0.paging.send_replace(true);
+    let waiting: Vec<_> = (0..=PLACES)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .bindings(BindingsRequest::default())
+                    .await
+                    .map(|answer| answer.into_owned().services)
+            })
+        })
+        .collect();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while s.aura.0.pages.load(Ordering::SeqCst) < PLACES && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(s.aura.0.pages.load(Ordering::SeqCst), PLACES);
+    let found = ledger
+        .resources(ResourcesRequest {
+            ids: vec![1],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(found.into_owned().found.len(), 1);
+    s.aura.0.paging.send_replace(false);
+    for waited in waiting {
+        assert_eq!(waited.await.unwrap().unwrap(), vec![7]);
     }
 }

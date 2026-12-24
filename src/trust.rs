@@ -121,6 +121,8 @@ pub struct Header {
     pub height: u64,
     /// Czas nagłówka w nanosekundach od epoki Unix.
     pub time: i128,
+    /// Skrót nagłówka, który sprawdził lekki klient.
+    pub hash: [u8; 32],
     /// AppHash nagłówka: korzeń stanu po bloku o jeden niższym.
     pub app_hash: Vec<u8>,
 }
@@ -131,6 +133,11 @@ impl Header {
             chain_id: trusted.chain_id().to_owned(),
             height: trusted.height(),
             time: trusted.time().unix_timestamp_nanos(),
+            hash: trusted
+                .hash()
+                .as_bytes()
+                .try_into()
+                .expect("the light client checked a SHA-256 header hash"),
             app_hash: trusted.app_hash().to_vec(),
         }
     }

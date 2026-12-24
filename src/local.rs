@@ -1,5 +1,7 @@
 //! Odczyt aury dla tego, kto stoi obok strażnika (`aura.guard.v1.Ledger`): serwera wspólnej usługi
-//! i łącznika komórki. Pytają strażnika, więc nie mają własnego lekkiego klienta.
+//! i łącznika komórki. Pytają strażnika, więc nie mają własnego lekkiego klienta. Na tym samym
+//! gnieździe strażnik wspólnej usługi daje też odczyty z dowodem do sprawdzenia przez wołającego
+//! ([`relay`]).
 //!
 //! Usługa jest tylko na gnieździe uniksowym, nigdy na porcie: do portu na `127.0.0.1` wejdzie każdy
 //! proces tej samej maszyny albo poda, a dostęp do gniazda daje jego katalog. Odpowiedź jest zawsze
@@ -24,6 +26,9 @@ use crate::ledger::{
     RESOURCES_PER_QUESTION, Seen, Sought,
 };
 use crate::state::own_dir;
+use relay::{Installation, Relay};
+
+pub mod relay;
 
 /// Najwięcej pytań naraz; następne czekają w swoim terminie.
 pub const QUESTIONS: usize = 64;
@@ -37,10 +42,11 @@ const QUESTION_BYTES: usize = 4096;
 /// Odstęp po nieudanym przyjęciu połączenia, np. bez wolnych deskryptorów.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);
 
-/// Gniazdo pod ścieżką `path` w katalogu strażnika, do którego nie wejdzie nikt inny. Gniazdo
-/// poprzedniego procesu usuwa; niczego innego pod tą ścieżką nie rusza.
+/// Gniazdo pod ścieżką `path` w katalogu strażnika, do którego nie wejdzie nikt inny, tylko dla
+/// użytkownika strażnika (`0600`). Gniazdo poprzedniego procesu usuwa; niczego innego pod tą
+/// ścieżką nie rusza.
 pub fn listen(path: &Path) -> Result<UnixListener, String> {
-    use std::os::unix::fs::FileTypeExt as _;
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 
     let named = |why: String| format!("the ledger socket {}: {why}", path.display());
     let dir = path
@@ -56,27 +62,36 @@ pub fn listen(path: &Path) -> Result<UnixListener, String> {
         }
         Ok(_) => return Err(named("something other than a socket is there".to_owned())),
     }
-    UnixListener::bind(path).map_err(|error| named(error.to_string()))
+    let listener = UnixListener::bind(path).map_err(|error| named(error.to_string()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| named(error.to_string()))?;
+    Ok(listener)
 }
 
-/// Odpowiada na `listener` z `ledger`, każde pytanie najwyżej `timeout`; kończy się dopiero, gdy ktoś
-/// ją porzuci.
+/// Odpowiada na `listener` z `ledger` usługami `Ledger` i `Relay` instalacji `installation`, każde
+/// pytanie najwyżej `timeout`; kończy się dopiero, gdy ktoś ją porzuci.
 pub async fn serve<A: Aura, M: Mirrorboards>(
     listener: UnixListener,
     ledger: Arc<ProvenLedger<A, M>>,
+    installation: Installation,
     timeout: Duration,
 ) -> std::convert::Infallible {
-    let service = ConnectRpcService::new(Router::new().add_service(Arc::new(Answers {
+    let relay = Relay::new(Arc::clone(&ledger), installation, timeout);
+    let answers = Answers {
         ledger,
         timeout,
         questions: Semaphore::new(QUESTIONS),
-    })))
-    .with_compression(connectrpc::CompressionRegistry::new())
-    .with_limits(
-        Limits::default()
-            .with_max_request_body_size(QUESTION_BYTES)
-            .with_max_message_size(QUESTION_BYTES),
-    );
+    };
+    let router = Router::new()
+        .add_service(Arc::new(answers))
+        .add_service(Arc::new(relay));
+    let service = ConnectRpcService::new(router)
+        .with_compression(connectrpc::CompressionRegistry::new())
+        .with_limits(
+            Limits::default()
+                .with_max_request_body_size(QUESTION_BYTES)
+                .with_max_message_size(QUESTION_BYTES),
+        );
     let places = Arc::new(Semaphore::new(CONNECTIONS));
     // Koniec tej obsługi kończy jej połączenia.
     let mut connections = tokio::task::JoinSet::new();

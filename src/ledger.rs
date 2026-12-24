@@ -38,6 +38,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
+use std::num::{NonZeroI64, NonZeroU64};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -49,6 +50,7 @@ use crate::trust::{Header, Latest};
 use aura_chain_sdk::address::{self, Endpoint, Reach};
 use aura_chain_sdk::binding::{self, At, BindingError, Target};
 use aura_chain_sdk::cell::lease::Lease;
+use aura_chain_sdk::chain::Bindings;
 use aura_chain_sdk::market;
 use aura_chain_sdk::proto::aura::catalog::v1::Pin;
 use aura_chain_sdk::proto::aura::mirrorlink::v1::{CurrentRoot, Root};
@@ -433,6 +435,10 @@ pub trait Aura: Send + Sync + 'static {
         id: u64,
         height: i64,
     ) -> impl Future<Output = Result<Proven, LedgerError>> + Send;
+
+    /// Strona numerów usług z wiązaniem od klucza `after`, bez dowodu, w odpowiedzi najwyżej
+    /// [`AURA_CONTENT_MESSAGE_LIMIT`] bajtów (sto wiązań po kilkaset bajtów).
+    fn bindings(&self, after: &[u8]) -> impl Future<Output = Result<Bindings, LedgerError>> + Send;
 }
 
 /// Węzeł Mirrorboards: wpisy magazynu tożsamości z dowodem. Strażnik mu nie ufa.
@@ -1542,6 +1548,88 @@ pub enum NotLocated {
 /// Najwięcej zasobów w jednym pytaniu.
 pub const RESOURCES_PER_QUESTION: usize = 100;
 
+/// Odczyty dla programu wspólnej usługi, który sam sprawdza dowody (`aura.guard.v1.Relay`,
+/// [`crate::local`]). Każdy wymaga żywej migawki i nagłówka, któremu lekki klient nadal ufa; wpisy
+/// i strony idą od węzłów bez sprawdzenia: sprawdza je wołający.
+impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
+    /// Najnowszy nagłówek lekkiego klienta, gdy żyje migawka i gdy lekki klient nadal ufa aurze
+    /// tej instalacji. Lekki klient po odmowie publikuje błąd, więc odmowa przychodzi od razu, także
+    /// przy żywej migawce.
+    fn trusting(&self) -> Result<(Arc<Snapshot>, Header), LedgerError> {
+        let snapshot = self.snapshot()?;
+        let latest = self.aura.latest().borrow().clone().map_err(error)?;
+        if latest.chain_id != self.installation {
+            return Err(error(format!(
+                "the light client trusts aura {}, not the installation",
+                latest.chain_id
+            )));
+        }
+        Ok((snapshot, latest))
+    }
+
+    /// Nagłówek aury żywej migawki: ten, z którego są `Resources` i `Locate`, z aury instalacji
+    /// (sprawdza to pobranie korzenia).
+    pub fn relay_header(&self) -> Result<Header, LedgerError> {
+        let (snapshot, _) = self.trusting()?;
+        Ok(snapshot.anchor.header.clone())
+    }
+
+    /// Wpis `key` magazynu aury `store` na wysokości stanu `height` z dowodem od węzła, bez
+    /// sprawdzenia. Wysokość jest niższa niż najnowszy nagłówek lekkiego klienta: wyższego stanu
+    /// żaden zaufany nagłówek jeszcze nie dowodzi.
+    pub async fn relay_aura(
+        &self,
+        store: &'static str,
+        key: &[u8],
+        height: NonZeroU64,
+    ) -> Result<Proven, LedgerError> {
+        let (_, latest) = self.trusting()?;
+        let height = height.get();
+        if height >= latest.height {
+            return Err(error(format!(
+                "aura state {height} is not below the latest trusted header {}",
+                latest.height
+            )));
+        }
+        let height = i64::try_from(height).map_err(|_| error("an aura height beyond i64"))?;
+        bounded(self.aura.proven(store, key, height).await?)
+    }
+
+    /// Wpis `key` magazynu tożsamości Mirrorboards na wysokości `height` z dowodem od węzła, bez
+    /// sprawdzenia. Korzeń, który go dowodzi, wołający czyta z aury sam, więc górnej granicy tu
+    /// nie ma.
+    pub async fn relay_mirrorboards(
+        &self,
+        key: &[u8],
+        height: NonZeroI64,
+    ) -> Result<Proven, LedgerError> {
+        self.trusting()?;
+        bounded(self.desk.mirrorboards.proven(key, height.get()).await?)
+    }
+
+    /// Strona numerów usług z wiązaniem od klucza `after`, bez dowodu.
+    pub async fn relay_bindings(&self, after: &[u8]) -> Result<Bindings, LedgerError> {
+        self.trusting()?;
+        self.aura.bindings(after).await
+    }
+}
+
+/// Dowód, który strażnik przekazuje dalej: ścieżka ma najwyżej `proof::MAX_DEPTH` operacji.
+fn bounded(proven: Proven) -> Result<Proven, LedgerError> {
+    if proven.ops.len() > proof::MAX_DEPTH {
+        tracing::warn!(
+            operations = proven.ops.len(),
+            "a node gave a proof longer than any store has"
+        );
+        return Err(error(format!(
+            "a proof of {} operations, more than {}",
+            proven.ops.len(),
+            proof::MAX_DEPTH
+        )));
+    }
+    Ok(proven)
+}
+
 /// Odczyty aury dla tego, kto stoi obok strażnika ([`crate::local`]): każdy z jednej żywej migawki.
 impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
     /// Zasoby o numerach `ids` w ich kolejności, wszystkie z jednego stanu. Jeden nieudany odczyt to
@@ -2168,6 +2256,13 @@ impl Aura for AuraNode {
     async fn policy_content(&self, id: u64, height: i64) -> Result<Proven, LedgerError> {
         self.contents
             .proven(policy::STORE_KEY, &policy::content_key(id), height)
+            .await
+            .map_err(|failure| error(format!("aura: {failure}")))
+    }
+
+    async fn bindings(&self, after: &[u8]) -> Result<Bindings, LedgerError> {
+        self.contents
+            .bindings(after)
             .await
             .map_err(|failure| error(format!("aura: {failure}")))
     }

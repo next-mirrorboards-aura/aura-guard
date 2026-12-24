@@ -8,7 +8,11 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::locate_request::Service;
-use aura_chain_sdk::proto::aura::guard::v1::{LedgerClient, LocateRequest, ResourcesRequest};
+use aura_chain_sdk::proto::aura::guard::v1::__buffa::oneof::proven_request::Entry;
+use aura_chain_sdk::proto::aura::guard::v1::{
+    BindingsRequest, HeaderRequest, LedgerClient, LocateRequest, MirrorboardsProvenRequest,
+    ProvenRequest, RelayClient, ResourcesRequest,
+};
 use aura_guard::local;
 use connectrpc::ErrorCode;
 use connectrpc::client::{ClientConfig, Http2Connection, SharedHttp2Connection};
@@ -41,6 +45,8 @@ async fn the_socket_is_in_a_directory_of_the_guard_alone() {
     let path = dir.path().join("guard.sock");
     drop(local::listen(&path).unwrap());
     assert!(path.exists(), "the socket of a stopped guard stays");
+    let socket = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(socket & 0o777, 0o600, "{socket:o}");
     let _listener = local::listen(&path).unwrap();
     for wrong in [0o710, 0o701, 0o750, 0o705] {
         mode(dir.path(), wrong);
@@ -190,6 +196,70 @@ async fn the_process_of_a_shared_guard_answers_only_from_a_live_state() {
         );
     }
 
+    // Relay: bez żywego stanu każde pytanie w kształcie odmawia, a pytania spoza kształtu odpadają
+    // przed stanem.
+    let uri: http::Uri = "http://guard".parse().unwrap();
+    let relay = RelayClient::new(
+        Http2Connection::lazy_unix(files.socket.path().join("guard.sock"), uri.clone()).shared(8),
+        ClientConfig::new(uri),
+    );
+    let socket = std::fs::metadata(files.socket.path().join("guard.sock")).unwrap();
+    assert_eq!(socket.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        relay
+            .header(HeaderRequest::default())
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unavailable
+    );
+    let proven = |height: u64, entry: Option<Entry>| {
+        relay.proven(ProvenRequest {
+            height,
+            entry,
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        proven(5, Some(Entry::Binding(7))).await.unwrap_err().code,
+        ErrorCode::Unavailable
+    );
+    for (height, entry) in [
+        (5, None),
+        (0, Some(Entry::Binding(7))),
+        (5, Some(Entry::Binding(0))),
+    ] {
+        assert_eq!(
+            proven(height, entry).await.unwrap_err().code,
+            ErrorCode::InvalidArgument
+        );
+    }
+    let identity = |height: u64| {
+        relay.mirrorboards_proven(MirrorboardsProvenRequest {
+            height,
+            entry: None,
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        identity(5).await.unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+    let page = |after: Vec<u8>| {
+        relay.bindings(BindingsRequest {
+            after,
+            ..Default::default()
+        })
+    };
+    assert_eq!(
+        page(Vec::new()).await.unwrap_err().code,
+        ErrorCode::Unavailable
+    );
+    assert_eq!(
+        page(vec![0; 65]).await.unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+
     let pid = rustix::process::Pid::from_raw(child.id().unwrap().cast_signed()).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(30), child.wait())
@@ -214,4 +284,35 @@ async fn the_process_does_not_start_where_its_key_is_not_its_own() {
     refused("aura-mainnet", &files, "runs only on aura-localnet").await;
     mode(&files.key.path().join("key"), 0o640);
     refused("aura-localnet", &files, "others than the guard may use it").await;
+}
+
+/// Strażnik komórki nie zna `Relay`: tylko gniazdo strażnika wspólnej usługi je podaje, a czyta
+/// dla niego ledger. Liczą się typ i ścieżka modułu, nie nazwa pliku na liście źródeł.
+#[test]
+fn only_the_shared_guard_knows_the_relay() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let knows = ["ledger.rs", "local.rs", "local/relay.rs", "shared.rs"];
+    let mut files = vec![src.clone()];
+    let mut read = 0;
+    while let Some(path) = files.pop() {
+        if path.is_dir() {
+            files.extend(
+                std::fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path()),
+            );
+            continue;
+        }
+        let name = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mentions = text.contains("Relay") || text.contains("relay::");
+        assert_eq!(mentions, knows.contains(&name.as_str()), "{name}");
+        read += 1;
+    }
+    assert!(read > knows.len());
 }

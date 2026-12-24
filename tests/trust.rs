@@ -242,6 +242,7 @@ impl Test {
             chain_id: CHAIN.to_owned(),
             height,
             time: time(height).unix_timestamp_nanos(),
+            hash: self.checkpoint(height).hash,
             app_hash: self.root.clone(),
         }
     }
