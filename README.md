@@ -623,7 +623,7 @@ a usługa go czyta) i koperta `aura_guard`. Zmienna z przedrostkiem `AURA_GUARD_
 albo `KOREA_CALLER_`, której strażnik nie przyjmuje, to odmowa startu: skrót podanych zmiennych
 wiąże konfigurację strażnika z najmem (`aura_chain_sdk::cell::guard_config`, FW-306, FW-316).
 Odmową jest też każda inna zmienna `AURA_*` i `KOREA_*`, której skrót nie obejmuje i której nie ma
-z powodem na liście SDK (`guard_config::OUTSIDE_THE_HASH`).
+z powodem na liście SDK (`GuardOf::outside`).
 Zmienne, wymagane, adresy (`IP:port` w postaci kanonicznej) i trzy punkty łańcuchów, które wpisuje
 provider, przypina plik `aura-chain-sdk/testdata/cell/guard-environment.json`; test
 `every_variable_of_the_guard_is_in_the_file_of_the_sdk` porównuje go z kopertami strażnika.

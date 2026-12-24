@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use aura_chain_sdk::address::{Endpoint, LOCALNET, Reach};
 use aura_chain_sdk::binding::{ManifestService, Place, Placed, SealingKey};
 use aura_chain_sdk::cell::connections::CONNECTOR_LIST;
-use aura_chain_sdk::cell::guard_config::{GUARD_CONFIG_PREFIXES, GuardConfig};
+use aura_chain_sdk::cell::guard_config::{GUARD_CONFIG_PREFIXES, GuardConfig, GuardOf};
 use aura_chain_sdk::cell::guard_envelope::{self, DEFAULT_CALLS_PER_IDENTITY, DEFAULT_MAX_CALLS};
 use aura_chain_sdk::cell::lease::Lease;
 use aura_chain_sdk::checkpoint::OperatorKey;
@@ -65,8 +65,9 @@ impl Common {
     /// Koperty `aura_guard` i `korea_caller` ze zmiennych `variables` i punkt kontrolny. Odmawia, gdy
     /// koperta ma zmienną, której strażnik nie zna (`unknown` niesie też te spoza tych dwóch), i gdy
     /// wartość koperty `aura_guard` nie ma swojego jedynego zapisu ([`read_guard`]). `memory` to limit
-    /// pamięci kontenera ze zmiennej o podanej nazwie.
+    /// pamięci kontenera ze zmiennej o podanej nazwie, a `of` mówi, czyj to strażnik.
     fn read(
+        of: GuardOf,
         variables: &Variables,
         unknown: Vec<String>,
         (name, memory): (&str, u64),
@@ -89,7 +90,7 @@ impl Common {
         let checkpoint = checkpoint(&guard)?;
         let operator = guard.operator.as_deref().map(operator_key).transpose()?;
         let workload_digest = workload_digest(&guard)?;
-        let config_hash = config_hash(variables)?;
+        let config_hash = config_hash(of, variables)?;
         let memory = usize::try_from(memory)
             .map_err(|error| error.to_string())
             .and_then(|memory| {
@@ -118,6 +119,7 @@ impl Config {
     pub fn read(variables: &Variables) -> Result<Self, String> {
         let cell = CellEnvelope::read(variables).map_err(|error| error.to_string())?;
         let common = Common::read(
+            GuardOf::Cell,
             variables,
             server_unknown(variables),
             ("AURA_CELL_GUARD_MEMORY", cell.guard_memory),
@@ -290,6 +292,7 @@ impl SharedConfig {
     pub fn read(variables: &Variables) -> Result<Self, String> {
         let shared = SharedEnvelope::read(variables).map_err(|error| error.to_string())?;
         let common = Common::read(
+            GuardOf::Shared,
             variables,
             SharedEnvelope::unknown(variables),
             ("AURA_SHARED_MEMORY", shared.memory),
@@ -395,11 +398,11 @@ fn bytes_32(name: &str, text: &str) -> Result<[u8; 32], String> {
     Ok(bytes)
 }
 
-/// Skrót jawnej konfiguracji z podanych zmiennych kopert strażnika, z wartościami bez przycinania,
-/// tak jak liczy go nadawca z koperty w SDL. Zmienną z rodziny `AURA_*` albo `KOREA_*`, której SDK
-/// nie zna, odrzuca z nazwą. Wartości zmiennych poza skrótem nie czyta: zapis spoza UTF-8 nie
-/// zatrzymuje strażnika (L1 przeglądu kodu S4).
-fn config_hash(variables: &Variables) -> Result<[u8; 32], String> {
+/// Skrót jawnej konfiguracji strażnika `of` z podanych zmiennych jego kopert, z wartościami bez
+/// przycinania, tak jak liczy go nadawca z koperty w SDL. Zmienną z rodziny `AURA_*` albo `KOREA_*`,
+/// której SDK nie zna, odrzuca z nazwą. Wartości zmiennych poza skrótem nie czyta: zapis spoza UTF-8
+/// nie zatrzymuje strażnika (L1 przeglądu kodu S4).
+fn config_hash(of: GuardOf, variables: &Variables) -> Result<[u8; 32], String> {
     let mut pairs = Vec::new();
     for (name, value) in variables.pairs() {
         let covered = GUARD_CONFIG_PREFIXES
@@ -414,13 +417,13 @@ fn config_hash(variables: &Variables) -> Result<[u8; 32], String> {
         };
         pairs.push((name, value));
     }
-    GuardConfig::from_pairs(pairs)
+    GuardConfig::from_pairs(of, pairs)
         .map(|config| config.hash())
         .map_err(|error| error.to_string())
 }
 
-/// Zmienne łącznika inne niż lista połączeń, rosnąco: każda to odmowa startu. Lista jest w skrócie
-/// konfiguracji, a zapisu jej wartości strażnik nie sprawdza, bo sam jej nie używa.
+/// Zmienne łącznika inne niż lista połączeń, rosnąco: każda to odmowa startu. Listę strażnik ma tylko
+/// w skrócie konfiguracji i sprawdza jej zapis ([`read_guard`]); używa jej łącznik.
 fn connector_unknown(variables: &Variables) -> Vec<String> {
     variables
         .names()
@@ -466,7 +469,7 @@ mod tests {
     use korea::envelope::{Envelope as _, Variables};
 
     use aura_chain_sdk::cell::connections::CONNECTOR_LIST;
-    use aura_chain_sdk::cell::guard_config::GuardConfig;
+    use aura_chain_sdk::cell::guard_config::{GuardConfig, GuardOf};
 
     use super::{Config, GuardEnvelope, SharedConfig, checkpoint, read_guard, workload_digest};
     use korea::caller::CallerEnvelope;
@@ -1119,7 +1122,12 @@ mod tests {
     #[test]
     fn the_config_hash_is_of_the_given_variables_of_the_guard() {
         let hash = Config::read(&variables(&[])).unwrap().common.config_hash;
-        assert_eq!(hash, GuardConfig::from_pairs(pairs()).unwrap().hash());
+        assert_eq!(
+            hash,
+            GuardConfig::from_pairs(GuardOf::Cell, pairs())
+                .unwrap()
+                .hash()
+        );
         assert_eq!(
             Config::read(&with("AURA_CELL_LEASE", OTHER_LEASE))
                 .unwrap()
@@ -1156,12 +1164,14 @@ mod tests {
     }
 
     /// Zmienna `AURA_*` albo `KOREA_*`, której skrót nie obejmuje i której nie ma na liście SDK, to
-    /// odmowa z jej nazwą: zmieniłaby komórkę, a wiązanie nie.
+    /// odmowa z jej nazwą: zmieniłaby komórkę, a wiązanie nie. Zmienne wspólnej usługi są w komórce
+    /// takie same.
     #[test]
     fn a_variable_neither_in_the_hash_nor_on_the_list_is_refused() {
         for name in [
             "AURA_CONNECTOR_OTHER",
             "AURA_NEW_SETTING",
+            "AURA_SHARED_PLACE",
             "KOREA_NEW_SETTING",
         ] {
             let error = Config::read(&beside(name, "1")).unwrap_err();
@@ -1314,8 +1324,8 @@ mod tests {
         let file: File =
             serde_json::from_slice(&std::fs::read(path).expect("plik SDK")).expect("plik SDK");
 
-        // Każda zmienna, którą strażnik czyta: koperty `aura_guard` i `korea_caller` i adres
-        // nasłuchu serwera.
+        // Każda zmienna, którą strażnik przyjmuje: koperty `aura_guard` i `korea_caller`, adres
+        // nasłuchu serwera i lista połączeń łącznika.
         let guard = |field: &korea::envelope::Field| field.variable(GuardEnvelope::KIND);
         let mut known: Vec<String> = GuardEnvelope::FIELDS
             .iter()
@@ -1325,7 +1335,7 @@ mod tests {
                     .iter()
                     .map(|field| field.variable(CallerEnvelope::KIND)),
             )
-            .chain([super::SERVER_LISTEN.to_owned()])
+            .chain([super::SERVER_LISTEN.to_owned(), CONNECTOR_LIST.to_owned()])
             .collect();
         known.sort();
         let mut listed: Vec<String> = file
