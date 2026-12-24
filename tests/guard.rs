@@ -3657,7 +3657,7 @@ async fn streams_of_one_key_end_each_with_its_own_delegation() {
     let (chain, echo, guard) = pair().await;
     let began = now().seconds;
     let mut streams = Vec::new();
-    for lasts in [3600, 3, 7200, 5] {
+    for lasts in [3600, 8, 7200, 6] {
         let delegation = delegation_of(1, &MANIA, began - 60, began + lasts);
         streams.push((lasts, watched(&guard, delegation).await));
     }
@@ -4180,4 +4180,126 @@ async fn a_lifecycle_call_comes_only_as_uncompressed_application_proto() {
 
     guarding.stop().await;
     service.stop().await;
+}
+
+/// Strumień kluczem `device` z delegacji `delegation`.
+async fn watched_by(
+    guard: &Running,
+    delegation: Vec<u8>,
+    device: [u8; 32],
+) -> tokio::task::JoinHandle<connectrpc::ConnectError> {
+    let mut signing = Signing::new(HttpClient::plaintext_http2_only(), delegation);
+    signing.key = device;
+    let client = EchoClient::new(
+        signing,
+        ClientConfig::new(guard.uri()).with_protocol(Protocol::Connect),
+    );
+    let mut stream = client.watch(follow()).await.unwrap();
+    tokio::spawn(async move {
+        loop {
+            match stream.message().await {
+                Ok(message) => assert!(message.is_some(), "the service ended the stream"),
+                Err(error) => return error,
+            }
+        }
+    })
+}
+
+/// Odwołanie klucza kończy każdy jego strumień, a strumień innego klucza tej samej tożsamości trwa.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_revocation_ends_every_stream_of_the_key_and_no_other() {
+    const OTHER: [u8; 32] = [0x34; 32];
+    for revoked in [DEVICE, OTHER] {
+        let (chain, echo, guard) = pair().await;
+        let now = now().seconds;
+        let of = |key: [u8; 32], ends: i64| {
+            let content = DelegationContent {
+                chain_id: CHAIN_ID.to_owned(),
+                identity: 1,
+                kind: DelegationKind::DELEGATION_KIND_CLIENT.into(),
+                key: public(&key),
+                not_before: at(now - 60).into(),
+                not_after: at(now + ends).into(),
+                ..Default::default()
+            };
+            delegation::sign(&content, &MANIA).unwrap()
+        };
+        let (mut ending, mut staying) = (Vec::new(), Vec::new());
+        for ends in [3600, 7200, 7200, 9000] {
+            for key in [DEVICE, OTHER] {
+                let stream = watched_by(&guard, of(key, ends), key).await;
+                if key == revoked {
+                    &mut ending
+                } else {
+                    &mut staying
+                }
+                .push(stream);
+            }
+        }
+        chain.state(10);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(ending.iter().chain(&staying).all(|s| !s.is_finished()));
+        chain.revoke(1, &public(&revoked));
+        let before = chain.queries();
+        chain.state(11);
+        for stream in ending {
+            rejected(
+                &ended(stream).await,
+                ErrorCode::Unauthenticated,
+                "delegation_revoked",
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(staying.iter().all(|s| !s.is_finished()));
+        assert_eq!(chain.queries() - before, 4);
+        staying.iter().for_each(|stream| stream.abort());
+        guard.stop().await;
+        echo.stop().await;
+    }
+}
+
+/// Usługa, która się przeniosła: strumień ze starego miejsca się kończy, z nowego trwa.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_place_is_asked_for_each_delegation_of_it() {
+    for _ in 0..6 {
+        let (chain, echo, guard) = pair().await;
+        chain.place(4, Ok(runs_on(CALLER_LEASE, 3)));
+        let old = watched(&guard, calling()).await;
+        chain.place(4, Ok(runs_on(LEASE, 4)));
+        let new = watched(&guard, service_delegation(4, &CALLER, INSTALLATION, LEASE)).await;
+        chain.state(10);
+        rejected(
+            &ended(old).await,
+            ErrorCode::FailedPrecondition,
+            "caller_unbound",
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!new.is_finished());
+        new.abort();
+        guard.stop().await;
+        echo.stop().await;
+    }
+}
+
+/// Wymieniony klucz tożsamości: strumień ze starą delegacją się kończy, z nową trwa.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delegation_ends_with_the_key_that_signed_it() {
+    for _ in 0..6 {
+        let (chain, echo, guard) = pair().await;
+        let now = now().seconds;
+        let old = watched(&guard, delegation()).await;
+        chain.change(1, |identity| identity.key = public(&STRANGER));
+        let new = watched(&guard, delegation_of(1, &STRANGER, now - 60, now + 3600)).await;
+        chain.state(10);
+        rejected(
+            &ended(old).await,
+            ErrorCode::Unauthenticated,
+            "delegation_invalid",
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!new.is_finished());
+        new.abort();
+        guard.stop().await;
+        echo.stop().await;
+    }
 }
