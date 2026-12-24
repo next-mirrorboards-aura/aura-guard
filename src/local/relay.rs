@@ -27,12 +27,12 @@ use tokio::net::UnixListener;
 use tokio::sync::Semaphore;
 
 use crate::config::Common;
-use crate::ledger::{Asked, Aura, LedgerError, Mirrorboards, ProvenLedger};
+use crate::ledger::{Aura, AuraEntry, LedgerError, Mirrorboards, ProvenLedger};
 
 /// Najwięcej odczytów z sieci naraz, poza odczytami katalogu.
 pub const RELAY_READS: usize = 8;
 
-/// Najwięcej odczytów katalogu ([`Asked::Catalog`]) naraz: ich odpowiedzi są tak duże, że mają
+/// Najwięcej odczytów katalogu ([`AuraEntry::Catalog`]) naraz: ich odpowiedzi są tak duże, że mają
 /// własne miejsce, a pozostałych nie wstrzymują.
 pub const CATALOG_READS: usize = 1;
 
@@ -156,13 +156,13 @@ impl<A: Aura, M: Mirrorboards> proto::Relay for Relay<A, M> {
         let request = request.to_owned_message();
         let height = NonZeroU64::new(request.height)
             .ok_or_else(|| ConnectError::invalid_argument("aura state 0 has no entries"))?;
-        let asked = asked(request.entry).map_err(ConnectError::invalid_argument)?;
-        let places = match asked {
-            Asked::Catalog(_) => &self.catalog,
-            Asked::Entry(..) => &self.reads,
+        let entry = aura_entry(request.entry).map_err(ConnectError::invalid_argument)?;
+        let places = match entry {
+            AuraEntry::Catalog(_) => &self.catalog,
+            AuraEntry::Stored(..) => &self.reads,
         };
         let proven = self
-            .within(places, self.ledger.relay_aura(&asked, height))
+            .within(places, self.ledger.relay_aura(&entry, height))
             .await?;
         Ok(proto::ProvenResponse {
             entry: unchecked(proven).into(),
@@ -220,16 +220,18 @@ impl<A: Aura, M: Mirrorboards> proto::Relay for Relay<A, M> {
 }
 
 /// Wpis aury wariantu `entry`; spoza listy albo spoza kształtu to powód odmowy.
-fn asked(entry: Option<Entry>) -> Result<Asked, &'static str> {
+fn aura_entry(entry: Option<Entry>) -> Result<AuraEntry, &'static str> {
     let wrong = |_| "an entry out of its shape";
     let from_one = |number: u64| (number != 0).then_some(number).ok_or("a number is from 1");
     let (store, key) = match entry.ok_or("an entry of the closed list")? {
         Entry::CatalogLatest(r#type) => {
-            return Ok(Asked::Catalog(catalog::latest_key(service_type(&r#type)?)));
+            return Ok(AuraEntry::Catalog(catalog::latest_key(service_type(
+                &r#type,
+            )?)));
         }
         Entry::CatalogEntry(of) => {
             let (r#type, version) = (service_type(&of.r#type)?, from_one(of.version)?);
-            return Ok(Asked::Catalog(catalog::entry_key(r#type, version)));
+            return Ok(AuraEntry::Catalog(catalog::entry_key(r#type, version)));
         }
         Entry::Binding(service) => (
             catalog::STORE_KEY,
@@ -270,7 +272,7 @@ fn asked(entry: Option<Entry>) -> Result<Asked, &'static str> {
         ),
         Entry::Group(_) => return Err("a number is from 1"),
     };
-    Ok(Asked::Entry(store, key))
+    Ok(AuraEntry::Stored(store, key))
 }
 
 /// Pełna nazwa typu usługi w katalogu.

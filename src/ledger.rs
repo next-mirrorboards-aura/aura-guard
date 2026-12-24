@@ -1683,12 +1683,12 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         Ok(snapshot.anchor.header.clone())
     }
 
-    /// Wpis aury `asked` na wysokości stanu `height` z dowodem od węzła, bez
+    /// Wpis aury `entry` na wysokości stanu `height` z dowodem od węzła, bez
     /// sprawdzenia. Wysokość jest niższa niż najnowszy nagłówek lekkiego klienta: wyższego stanu
     /// żaden zaufany nagłówek jeszcze nie dowodzi.
     pub async fn relay_aura(
         &self,
-        asked: &Asked,
+        entry: &AuraEntry,
         height: NonZeroU64,
     ) -> Result<Proven, LedgerError> {
         let (_, latest) = self.trusting()?;
@@ -1700,9 +1700,9 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
             )));
         }
         let height = i64::try_from(height).map_err(|_| error("an aura height beyond i64"))?;
-        bounded(match asked {
-            Asked::Catalog(key) => self.aura.catalog(key, height).await?,
-            Asked::Entry(store, key) => self.aura.proven(store, key, height).await?,
+        bounded(match entry {
+            AuraEntry::Catalog(key) => self.aura.catalog(key, height).await?,
+            AuraEntry::Stored(store, key) => self.aura.proven(store, key, height).await?,
         })
     }
 
@@ -1728,13 +1728,13 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
 /// Wpis aury, o który program obok pyta przez [`ProvenLedger::relay_aura`]. Wariant mówi, ile
 /// może mieć odpowiedź węzła.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Asked {
+pub enum AuraEntry {
     /// Wpis magazynu `catalog` pod kluczem wpisu typu albo jego najnowszej wersji. Dowód braku niesie
     /// sąsiednie wpisy, a przed najnowszymi wersjami leży ostatni wpis typu, więc odpowiedź o wersji,
     /// której nie ma, też może mieć jego rozmiar ([`Aura::catalog`]).
     Catalog(Vec<u8>),
     /// Wpis magazynu pod kluczem ([`Aura::proven`]).
-    Entry(&'static str, Vec<u8>),
+    Stored(&'static str, Vec<u8>),
 }
 
 /// Dowód, który strażnik przekazuje dalej: ścieżka ma najwyżej `proof::MAX_DEPTH` operacji.
