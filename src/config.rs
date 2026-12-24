@@ -2,7 +2,8 @@
 //! obok koperty `korea_server`, którą czyta serwer. Kopert nie wolno uzupełniać zmiennymi, których
 //! strażnik nie zna: skrót podanych zmiennych wiąże pakiet sekretów
 //! (`aura_chain_sdk::cell::guard_config`), więc nieznana zmienna z przedrostkiem strażnika to
-//! odmowa startu (M3 przeglądu planu K17 S3). Najem komórki i usługę jej manifestu strażnik czyta
+//! odmowa startu (M3 przeglądu planu K17 S3), tak samo jak każda inna `AURA_*` i `KOREA_*`, której
+//! nie ma ani w skrócie, ani na liście SDK z powodem. Najem komórki i usługę jej manifestu strażnik czyta
 //! z tych samych zmiennych co komórka (`AURA_CELL_LEASE` i `AURA_CELL_MANIFEST_SERVICE`, koperta
 //! [`CellEnvelope`]), których nie obejmuje skrót: najem wiąże raport komórki i pakiet, a oba
 //! porównuje strażnik z wiązaniem usługi na łańcuchu (FW-316, K18.6). Usługę manifestu wystawia
@@ -13,6 +14,7 @@ use std::path::PathBuf;
 
 use aura_chain_sdk::address::{Endpoint, LOCALNET, Reach};
 use aura_chain_sdk::binding::{ManifestService, Place, Placed, SealingKey};
+use aura_chain_sdk::cell::connections::CONNECTOR_LIST;
 use aura_chain_sdk::cell::guard_config::{GUARD_CONFIG_PREFIXES, GuardConfig};
 use aura_chain_sdk::cell::guard_envelope::{self, DEFAULT_CALLS_PER_IDENTITY, DEFAULT_MAX_CALLS};
 use aura_chain_sdk::cell::lease::Lease;
@@ -72,6 +74,7 @@ impl Common {
         let unknown: Vec<String> = [
             GuardEnvelope::unknown(variables),
             CallerEnvelope::unknown(variables),
+            connector_unknown(variables),
             unknown,
         ]
         .concat();
@@ -253,7 +256,7 @@ fn calls(calls: u64) -> usize {
 fn read_guard(variables: &Variables) -> Result<GuardEnvelope, String> {
     let mut pairs = Vec::new();
     for (name, value) in variables.pairs() {
-        if !name.starts_with(guard_envelope::PREFIX) {
+        if !guard_envelope::is_envelope_name(name) {
             continue;
         }
         let value = value
@@ -392,23 +395,39 @@ fn bytes_32(name: &str, text: &str) -> Result<[u8; 32], String> {
 }
 
 /// Skrót jawnej konfiguracji z podanych zmiennych kopert strażnika, z wartościami bez przycinania,
-/// tak jak liczy go nadawca z koperty w SDL. Zmiennych spoza przedrostków strażnika nie czyta:
-/// ich wartość spoza UTF-8 nie zatrzymuje strażnika (L1 przeglądu kodu S4).
+/// tak jak liczy go nadawca z koperty w SDL. Zmienną z rodziny `AURA_*` albo `KOREA_*`, której SDK
+/// nie zna, odrzuca z nazwą. Wartości zmiennych poza skrótem nie czyta: zapis spoza UTF-8 nie
+/// zatrzymuje strażnika (L1 przeglądu kodu S4).
 fn config_hash(variables: &Variables) -> Result<[u8; 32], String> {
     let mut pairs = Vec::new();
     for (name, value) in variables.pairs() {
-        if !GUARD_CONFIG_PREFIXES
+        let covered = GUARD_CONFIG_PREFIXES
             .iter()
-            .any(|prefix| name.starts_with(prefix))
-        {
-            continue;
-        }
-        let value = value
-            .to_str()
-            .ok_or_else(|| format!("{name} is not UTF-8"))?;
+            .any(|prefix| name.starts_with(prefix));
+        let value = if covered {
+            value
+                .to_str()
+                .ok_or_else(|| format!("{name} is not UTF-8"))?
+        } else {
+            ""
+        };
         pairs.push((name, value));
     }
-    Ok(GuardConfig::from_pairs(pairs).hash())
+    GuardConfig::from_pairs(pairs)
+        .map(|config| config.hash())
+        .map_err(|error| error.to_string())
+}
+
+/// Zmienne łącznika inne niż lista połączeń, rosnąco: każda to odmowa startu. Lista jest w skrócie
+/// konfiguracji, a zapisu jej wartości strażnik nie sprawdza, bo sam jej nie używa.
+fn connector_unknown(variables: &Variables) -> Vec<String> {
+    variables
+        .names()
+        .filter(|name| {
+            name.starts_with(guard_envelope::CONNECTOR_PREFIX) && *name != CONNECTOR_LIST
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Zmienna serwera strażnika, którą przyjmuje: adres nasłuchu.
@@ -445,6 +464,7 @@ fn checkpoint(envelope: &GuardEnvelope) -> Result<Checkpoint, String> {
 mod tests {
     use korea::envelope::{Envelope as _, Variables};
 
+    use aura_chain_sdk::cell::connections::CONNECTOR_LIST;
     use aura_chain_sdk::cell::guard_config::GuardConfig;
 
     use super::{Config, GuardEnvelope, SharedConfig, checkpoint, read_guard, workload_digest};
@@ -760,6 +780,11 @@ mod tests {
                 (other, old)
             }
         }))
+    }
+
+    /// Zmienne strażnika i obok nich `name`, której wśród nich nie ma.
+    fn beside(name: &'static str, value: &'static str) -> Variables {
+        Variables::from_pairs(pairs().into_iter().chain([(name, value)]))
     }
 
     /// Konfiguracja ze wszystkich kopert strażnika: punkt i plik tokenu; zmienne spoza
@@ -1083,7 +1108,7 @@ mod tests {
     #[test]
     fn the_config_hash_is_of_the_given_variables_of_the_guard() {
         let hash = Config::read(&variables(&[])).unwrap().common.config_hash;
-        assert_eq!(hash, GuardConfig::from_pairs(pairs()).hash());
+        assert_eq!(hash, GuardConfig::from_pairs(pairs()).unwrap().hash());
         assert_eq!(
             Config::read(&with("AURA_CELL_LEASE", OTHER_LEASE))
                 .unwrap()
@@ -1114,6 +1139,28 @@ mod tests {
             let config = Config::read(&with(name, value)).unwrap();
             assert_ne!(config.common.config_hash, hash, "{name}");
         }
+        let list = r#"[{"methods":["/a.v1.A/B"],"name":"files","resource":9,"service":7,"target":"mania/xs3"}]"#;
+        let config = Config::read(&beside(CONNECTOR_LIST, list)).unwrap();
+        assert_ne!(config.common.config_hash, hash);
+    }
+
+    /// Zmienna `AURA_*` albo `KOREA_*`, której skrót nie obejmuje i której nie ma na liście SDK, to
+    /// odmowa z jej nazwą: zmieniłaby komórkę, a wiązanie nie.
+    #[test]
+    fn a_variable_neither_in_the_hash_nor_on_the_list_is_refused() {
+        for name in [
+            "AURA_CONNECTOR_OTHER",
+            "AURA_NEW_SETTING",
+            "KOREA_NEW_SETTING",
+        ] {
+            let error = Config::read(&beside(name, "1")).unwrap_err();
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        for name in ["AURA_CELL_PORT", "HOME", "AURAMA"] {
+            Config::read(&beside(name, "1")).unwrap();
+        }
+        let error = SharedConfig::read(&shared(&[("AURA_NEW_SETTING", Some("1"))])).unwrap_err();
+        assert!(error.contains("AURA_NEW_SETTING"), "{error}");
     }
 
     /// Zmienna spoza przedrostków strażnika z wartością spoza UTF-8 nie zatrzymuje strażnika,
