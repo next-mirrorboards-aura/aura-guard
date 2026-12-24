@@ -57,7 +57,7 @@ use aura_guard::ledger::{
 use aura_guard::local::relay::{CATALOG_READS, Installation, RELAY_READS};
 use aura_guard::local::{CONNECTIONS, STREAMS};
 use aura_guard::ratchet::Ratchet;
-use aura_guard::reads::{CATALOG_PLACES, PROGRAM_READS, READS_AT_ONCE};
+use aura_guard::reads::{CATALOG_PLACES, PROGRAM_READS_OF_EACH, READS_AT_ONCE};
 use aura_guard::state::StateDir;
 use aura_guard::trust::{Header, Latest};
 use aura_policy::pinned::Unready;
@@ -1294,8 +1294,8 @@ async fn the_reads_of_both_chains_share_one_bound() {
     assert_eq!(asked() - before, 2 * OF_EACH, "the rest asks after them");
 }
 
-/// Program obok ma naraz najwyżej [`PROGRAM_READS`] odczytów: gdy aura milczy, a on pyta o tysiące
-/// zasobów, dzwoniący z sieci dostaje swój odczyt od razu.
+/// Program obok ma naraz najwyżej [`PROGRAM_READS_OF_EACH`] odczytów zasobów: gdy aura milczy, a on
+/// pyta o ich tysiące, dzwoniący z sieci dostaje swój odczyt od razu.
 #[tokio::test(start_paused = true)]
 async fn the_resources_of_the_program_leave_the_callers_their_places() {
     let s = shared();
@@ -1310,7 +1310,7 @@ async fn the_resources_of_the_program_leave_the_callers_their_places() {
     }));
     let caller = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(s.aura.asked().len() - before, PROGRAM_READS);
+        assert_eq!(s.aura.asked().len() - before, PROGRAM_READS_OF_EACH);
         tokio::time::timeout(Duration::from_secs(1), view.identity_by_number(8))
             .await
             .expect("a caller does not wait for the program")
@@ -1323,7 +1323,7 @@ async fn the_resources_of_the_program_leave_the_callers_their_places() {
 }
 
 /// To samo dla pytań o miejsce: gdy węzeł Mirrorboards milczy, dostaje od programu
-/// [`PROGRAM_READS`] pytań, a dzwoniącym zostaje cała reszta miejsc.
+/// [`PROGRAM_READS_OF_EACH`] pytań, a dzwoniącym zostaje cała reszta miejsc.
 #[tokio::test(start_paused = true)]
 async fn the_questions_of_the_program_about_a_place_leave_the_callers_their_places() {
     let s = located();
@@ -1341,11 +1341,11 @@ async fn the_questions_of_the_program_about_a_place_leave_the_callers_their_plac
     }));
     let asking = async {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        callers(&view, READS_AT_ONCE - PROGRAM_READS).await;
+        callers(&view, READS_AT_ONCE - PROGRAM_READS_OF_EACH).await;
     };
     let counting = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(s.node.asked().len() - before, PROGRAM_READS);
+        assert_eq!(s.node.asked().len() - before, PROGRAM_READS_OF_EACH);
         tokio::time::sleep(Duration::from_secs(2)).await;
         assert_eq!(s.node.asked().len() - before, READS_AT_ONCE);
     };
@@ -1356,32 +1356,52 @@ async fn the_questions_of_the_program_about_a_place_leave_the_callers_their_plac
     }
 }
 
-/// Pytania programu, które czekają na jego miejsce, nie trzymają wspólnych, a o tożsamość, o którą
-/// pytają, dzwoniący pyta sam: dostaje ją od razu, choć każde miejsce programu jest zajęte.
+/// Gdy węzeł Mirrorboards milczy, a pytania o miejsce zajęły wszystkie swoje miejsca, program dalej
+/// czyta zasoby: pytają tylko aurę.
 #[tokio::test(start_paused = true)]
-async fn a_caller_does_not_wait_for_the_questions_of_the_program_about_its_identity() {
+async fn a_silent_mirrorboards_node_does_not_hold_the_resources_of_the_program() {
+    let s = located();
+    s.refresh().await.unwrap();
+    let before = s.node.asked().len();
+    s.node.0.silent.store(true, Ordering::SeqCst);
+    let sought = Sought::Number(8);
+    let places = futures::future::join_all((0..64).map(|_| s.ledger.locate(&sought)));
+    let resources = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(s.node.asked().len() - before, 1, "one read of one service");
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            Arc::clone(&s.ledger).resources(&[1]),
+        )
+        .await
+        .expect("the resources do not wait for the Mirrorboards node")
+        .unwrap()
+    };
+    tokio::select! {
+        _ = places => panic!("the node is silent, so no place is known yet"),
+        (_, found) = resources => assert_eq!(found.len(), 1),
+    }
+}
+
+/// Pytania programu, które czekają na jego miejsce, nie trzymają wspólnych: gdy aura milczy, a pytań
+/// o miejsce usługi jest tyle, ile wspólnych miejsc, dzwoniący dostaje swój odczyt od razu.
+#[tokio::test(start_paused = true)]
+async fn the_waiting_questions_of_the_program_hold_no_shared_place() {
     let s = located();
     s.refresh().await.unwrap();
     let view = s.ledger.view().await.unwrap();
     s.aura.delay(Duration::from_secs(3600));
-    let ids: Vec<u64> = (1..=PROGRAM_READS as u64).collect();
-    let resources = Arc::clone(&s.ledger).resources(&ids);
-    let places = async {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let sought = Sought::Number(8);
-        let asked = (0..READS_AT_ONCE).map(|_| s.ledger.locate(&sought));
-        futures::future::join_all(asked).await
-    };
+    let sought = Sought::Number(7);
+    let places = futures::future::join_all((0..READS_AT_ONCE).map(|_| s.ledger.locate(&sought)));
     let caller = async {
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         tokio::time::timeout(Duration::from_secs(1), view.identity_by_number(8))
             .await
             .expect("a caller does not wait for the program")
             .unwrap()
     };
     tokio::select! {
-        _ = resources => panic!("aura is silent, so the program has no answer yet"),
-        _ = places => panic!("the places of the program are taken"),
+        _ = places => panic!("aura is silent, so the program has no answer yet"),
         identity = caller => assert_eq!(identity.unwrap().name, SEALED),
     }
 }

@@ -76,7 +76,7 @@ use tokio::sync::{Notify, OnceCell, OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::gate::{Bound, Gate, GateState};
 use crate::ratchet::{BindingMark, PinMark, Raised, Ratchet, VersionMark};
-use crate::reads::{CATALOG_PLACES, PROGRAM_READS, READS_AT_ONCE, Reads, Recent, Value};
+use crate::reads::{CATALOG_PLACES, PROGRAM_READS_OF_EACH, READS_AT_ONCE, Reads, Recent, Value};
 
 /// Domyślny odstęp pobrań korzenia z aury w tle: odstęp kroków updatera kopii na localnecie.
 pub const ROOT_REFRESH: Duration = Duration::from_secs(3);
@@ -588,8 +588,7 @@ fn elsewhere(bound: &Target, own: &Target) -> Option<&'static str> {
 pub struct ProvenLedger<A, M> {
     aura: Arc<A>,
     desk: Arc<Desk<M>>,
-    /// Miejsca programu obok ([`PROGRAM_READS`]), brane zawsze przed wspólnymi z [`Desk::slots`].
-    program: Arc<Semaphore>,
+    program: Program,
     /// Dzwoniący, których strażnik czyta na każdym nowym korzeniu sam.
     recent: Arc<Recent>,
     chain_id: String,
@@ -947,7 +946,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
                 timeout,
                 slots: Arc::new(Semaphore::new(READS_AT_ONCE)),
             }),
-            program: Arc::new(Semaphore::new(PROGRAM_READS)),
+            program: Program::new(),
             recent: Arc::new(Recent::default()),
             chain_id,
             installation,
@@ -1755,17 +1754,46 @@ fn bounded(proven: Proven) -> Result<Proven, LedgerError> {
     Ok(proven)
 }
 
-/// Odczyty aury dla tego, kto stoi obok strażnika ([`crate::local`]): każdy z jednej żywej migawki.
-impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
-    /// Miejsce programu obok. Kto je bierze, nie trzyma jeszcze żadnego wspólnego, więc kolejka
-    /// programu nie zajmuje miejsc dzwoniącym.
-    async fn program_place(&self) -> OwnedSemaphorePermit {
-        Arc::clone(&self.program)
+/// Miejsca programu obok, osobne dla każdego z jego pytań ([`PROGRAM_READS_OF_EACH`]) i brane
+/// zawsze przed wspólnymi z [`Desk::slots`]. Kto je bierze, nie trzyma jeszcze żadnego wspólnego,
+/// więc kolejka programu nie zajmuje miejsc dzwoniącym.
+#[derive(Debug)]
+struct Program {
+    /// Odczyty zasobów: pytają tylko aurę.
+    resources: Arc<Semaphore>,
+    /// Pytania o miejsce usługi: zaczynają od węzła Mirrorboards.
+    services: Arc<Semaphore>,
+}
+
+impl Program {
+    fn new() -> Self {
+        let places = || Arc::new(Semaphore::new(PROGRAM_READS_OF_EACH));
+        Self {
+            resources: places(),
+            services: places(),
+        }
+    }
+
+    /// Miejsce na odczyt zasobu.
+    async fn resource(&self) -> OwnedSemaphorePermit {
+        Self::place(&self.resources).await
+    }
+
+    /// Miejsce na pytanie o miejsce usługi.
+    async fn service(&self) -> OwnedSemaphorePermit {
+        Self::place(&self.services).await
+    }
+
+    async fn place(places: &Arc<Semaphore>) -> OwnedSemaphorePermit {
+        Arc::clone(places)
             .acquire_owned()
             .await
             .expect("the semaphore is never closed")
     }
+}
 
+/// Odczyty aury dla tego, kto stoi obok strażnika ([`crate::local`]): każdy z jednej żywej migawki.
+impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
     /// Zasoby o numerach `ids` w ich kolejności, wszystkie z jednego stanu. Jeden nieudany odczyt to
     /// błąd całej odpowiedzi.
     pub async fn resources(
@@ -1816,7 +1844,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
     /// Miejsce programu trzyma całe pytanie, a nie każdy jego odczyt: do odczytu tożsamości może
     /// dołączyć dzwoniący, a on w kolejce programu nie stoi.
     pub async fn locate(&self, sought: &Sought) -> Result<Located, NotLocated> {
-        let _program = self.program_place().await;
+        let _program = self.program.service().await;
         let snapshot = self.snapshot()?;
         let anchor = &snapshot.anchor;
         let seen = self.seen(anchor)?;
@@ -1901,7 +1929,7 @@ impl<A: Aura, M: Mirrorboards> ProvenLedger<A, M> {
         id: u64,
     ) -> Result<Option<Arc<Resource>>, LedgerError> {
         let height = below(header)?;
-        let program = self.program_place().await;
+        let program = self.program.resource().await;
         let slot = self.desk.slot().await;
         let proven = self
             .aura

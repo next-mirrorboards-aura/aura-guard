@@ -19,10 +19,15 @@ use crate::memory::{CATALOG_READ, READ};
 /// Najwięcej odczytów obu łańcuchów naraz, od pytania do końca sprawdzenia dowodu; następne czekają.
 pub const READS_AT_ONCE: usize = 32;
 
-/// Najwięcej odczytów naraz dla programu obok strażnika ([`crate::local`]). To część
-/// [`READS_AT_ONCE`]: miejsce programu pytanie bierze, zanim stanie w kolejce do wspólnych, więc przed
-/// dzwoniącymi z sieci stoi w niej najwyżej tyle jego odczytów, a reszta miejsc zostaje dla nich.
-pub const PROGRAM_READS: usize = 8;
+/// Najwięcej odczytów naraz dla programu obok strażnika ([`crate::local`]): po połowie na zasoby,
+/// które daje sama aura, i na miejsca usług, które zaczynają się od węzła Mirrorboards. Milczący
+/// węzeł jednego łańcucha nie wstrzymuje więc pytań o drugi. To część [`READS_AT_ONCE`]: miejsce
+/// programu pytanie bierze, zanim stanie w kolejce do wspólnych, więc przed dzwoniącymi z sieci stoi
+/// w niej najwyżej tyle jego odczytów, a reszta miejsc zostaje dla nich.
+pub const PROGRAM_READS: usize = 2 * PROGRAM_READS_OF_EACH;
+
+/// Najwięcej odczytów naraz dla jednego z dwóch pytań programu.
+pub const PROGRAM_READS_OF_EACH: usize = 4;
 
 /// Miejsca z [`READS_AT_ONCE`], które odczyt wpisu katalogu dla bramki bierze naraz: jego odpowiedź
 /// jest większa od zwykłej, a rachunek pamięci zostaje ten sam. Wpis czyta tylko bramka, która go
