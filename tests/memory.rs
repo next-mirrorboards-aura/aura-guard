@@ -7,11 +7,15 @@
 //! Ile pamięci zajął, mówi jądro, więc samą granicę sprawdza tylko Linux; gdzie indziej test pilnuje,
 //! że strażnik przeżył i odpowiadał.
 //!
+//! Czas niczego tu nie rozstrzyga: zajęta maszyna robi to samo wolniej, więc test czeka na kolejne
+//! kroki, a nie przez umówioną chwilę. Kończy go tylko strażnik, który przez [`STUCK`] stoi.
+//!
 //! Obciążenie biegnie tylko w budowie `--release` ([`UNOPTIMIZED`]):
 //! `cargo test --release -p aura-guard --test memory`.
 
 mod common;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Child, Command, Stdio};
@@ -54,6 +58,13 @@ const LOAD: Duration = Duration::from_secs(5);
 const ENTRY: u64 = 3;
 /// Najwyższy blok; każdy zmienia cały zbiór walidatorów.
 const BLOCKS: u64 = 48;
+/// Tyle bloków powstaje przed obciążeniem; następne czekają na jego początek ([`LOADED`]), więc długi
+/// zryw ich nie zużyje.
+const BEFORE_LOAD: u64 = BLOCKS / 2;
+/// Tym pytaniem test mówi węzłowi aury, że obciążenie trwa.
+const LOADED: &str = "/loaded";
+/// Po tylu bez następnego kroku test uznaje, że strażnik stanął.
+const STUCK: Duration = Duration::from_secs(600);
 /// Odstęp między blokami.
 const BLOCK_TIME: Duration = Duration::from_millis(500);
 /// Pamięć, którą plan zostawia na procesy z bibliotekami i wolumeny; pomiar zaczyna się po starcie
@@ -215,8 +226,8 @@ fn a_process_of_the_test() {
 }
 
 /// Węzeł aury ze zbiorami po [`MAX_VALIDATORS`] walidatorów, innymi w każdym następnym bloku.
-/// Następny blok ma [`BLOCK_TIME`] po tym, jak strażnik wziął ostatni. Jest w osobnym procesie, bo
-/// sam zajmuje więcej niż strażnik.
+/// Następny blok ma [`BLOCK_TIME`] po tym, jak strażnik wziął ostatni, a od [`BEFORE_LOAD`] także
+/// dopiero, gdy trwa obciążenie. Jest w osobnym procesie, bo sam zajmuje więcej niż strażnik.
 async fn answering() {
     let staking = staking("unbonding of 21 days: the cap of 14 days");
     let aura = Chain::new(INSTALLATION, 1_800_000_000);
@@ -234,10 +245,11 @@ async fn answering() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     println!("\nready {} {hash} {now}", listener.local_addr().unwrap());
 
+    let loaded = Rc::new(Cell::new(false));
     let rising = async {
         for height in ENTRY..BLOCKS {
             let commit = format!("/commit?height={height}");
-            while !node.asked().contains(&commit) {
+            while !node.asked().contains(&commit) || (height >= BEFORE_LOAD && !loaded.get()) {
                 tokio::time::sleep(BLOCK_TIME / 20).await;
             }
             tokio::time::sleep(BLOCK_TIME).await;
@@ -248,7 +260,7 @@ async fn answering() {
     let serving = async {
         loop {
             let (stream, _) = listener.accept().await.unwrap();
-            tokio::task::spawn_local(answer(node.clone(), stream));
+            tokio::task::spawn_local(answer(node.clone(), loaded.clone(), stream));
         }
     };
     tokio::task::LocalSet::new()
@@ -261,8 +273,8 @@ async fn answering() {
         .await;
 }
 
-/// Odpowiada na zapytania HTTP z `stream` jak CometBFT RPC węzła `node`.
-async fn answer(node: Rc<Node>, stream: TcpStream) {
+/// Odpowiada na zapytania HTTP z `stream` jak CometBFT RPC węzła `node`; [`LOADED`] ustawia `loaded`.
+async fn answer(node: Rc<Node>, loaded: Rc<Cell<bool>>, stream: TcpStream) {
     use tokio::io::AsyncBufReadExt as _;
 
     let mut stream = tokio::io::BufReader::new(stream);
@@ -274,6 +286,10 @@ async fn answer(node: Rc<Node>, stream: TcpStream) {
             }
         }
         let path = request.split(' ').nth(1).unwrap();
+        if path == LOADED {
+            loaded.set(true);
+            return;
+        }
         let answer = (&*node).get(path, usize::MAX).await.unwrap();
         let head = format!(
             "HTTP/1.1 {} -\r\ncontent-length: {}\r\n\r\n",
@@ -498,13 +514,19 @@ async fn burst(guard: &Process, connections: usize, body: (usize, usize)) -> usi
 /// Połączenie z `guard`, na którym strażnik powiększył już okno: ciała wysłane wcześniej mogłyby się
 /// nie zmieścić w tym, od którego HTTP/2 zaczyna (RFC 9113, 6.9.2).
 async fn connection(guard: &Process) -> TcpStream {
+    // Połączenie, które nie doczekało się miejsca, strażnik kończy, a następne czeka od nowa.
     let ready = async {
-        let mut stream = TcpStream::connect(&guard.ready).await.unwrap();
-        stream.write_all(&frames::preface()).await.unwrap();
-        while frames::next(&mut stream).await.expect("a connection").0 != 8 {}
-        stream
+        loop {
+            let mut stream = TcpStream::connect(&guard.ready).await.unwrap();
+            let _ = stream.write_all(&frames::preface()).await;
+            while let Some((kind, ..)) = frames::next(&mut stream).await {
+                if kind == 8 {
+                    return stream;
+                }
+            }
+        }
     };
-    tokio::time::timeout(PATIENCE, ready)
+    tokio::time::timeout(STUCK, ready)
         .await
         .expect("the guard opens a connection")
 }
@@ -519,7 +541,7 @@ async fn refusals(mut stream: TcpStream, count: u32) -> u32 {
     let mut waiting: BTreeSet<u32> = (0..count).map(|index| 1 + 2 * index).collect();
     let mut goodbyes = Vec::new();
     while !waiting.is_empty() || !goodbyes.is_empty() {
-        let next = tokio::time::timeout(PATIENCE, frames::next(&mut stream)).await;
+        let next = tokio::time::timeout(STUCK, frames::next(&mut stream)).await;
         let Some((kind, id, payload)) = next.expect("the guard answers") else {
             break;
         };
@@ -617,7 +639,7 @@ async fn loaded(threads: &'static str, limit: usize) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
-    tokio::time::timeout(PATIENCE, entered)
+    tokio::time::timeout(STUCK, entered)
         .await
         .expect("the guard enters aura");
     let peak = Arc::new(AtomicUsize::new(0));
@@ -673,6 +695,10 @@ async fn loaded(threads: &'static str, limit: usize) {
         tokio::spawn(call(guard.uri(), delegation, wait, over.clone(), passed))
     });
     let callers: Vec<_> = callers.collect();
+    let node = aura.ready.split(' ').next().unwrap();
+    let mut told = TcpStream::connect(node).await.unwrap();
+    let request = format!("GET {LOADED} HTTP/1.1\r\n\r\n");
+    told.write_all(request.as_bytes()).await.unwrap();
     // Zajęta maszyna potrzebuje więcej czasu na te same bloki i wywołania, więc obciążenie na nie
     // czeka.
     tokio::time::sleep(LOAD).await;
@@ -685,9 +711,13 @@ async fn loaded(threads: &'static str, limit: usize) {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    tokio::time::timeout(3 * PATIENCE, follows)
-        .await
-        .expect("the guard follows aura and serves every identity under the load");
+    if tokio::time::timeout(STUCK, follows).await.is_err() {
+        panic!(
+            "the guard follows aura and serves every identity under the load: block {} after {entered}, \
+             passed {by_identity:?}",
+            guard.height.load(Ordering::Relaxed)
+        );
+    }
     over.store(true, Ordering::Relaxed);
     for caller in callers {
         caller.await.unwrap();
